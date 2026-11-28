@@ -1,5 +1,5 @@
 import { Trash2, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   TASK_PRIORITY_LABELS,
   UI_COPY,
@@ -30,7 +30,7 @@ type Props = {
   columns: BoardColumnDto[];
   labels: LabelDto[];
   onClose: () => void;
-  onDraftChange: (draft: TaskDraft) => void;
+  onDraftChange: (patch: Partial<TaskDraft>) => void;
   onConfirmCreate: (draft: TaskDraft) => Promise<void>;
   onConfirmSave: () => Promise<void>;
   onPatch: (
@@ -65,21 +65,37 @@ export function TaskDetailDrawer({
   const [descriptionMd, setDescriptionMd] = useState("");
   const [tab, setTab] = useState<"all" | "activity" | "comments">("all");
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const hydratedKeyRef = useRef<string | null>(null);
+  const titleInputId = useId();
 
   const isCreate = mode === "create";
-  const source = isCreate ? draft : null;
 
+  // Hydrate local text once per drawer mount / edit target. Do not re-sync on
+  // every draft patch — that resets controlled inputs mid-IME and can leave
+  // 确定 looking dead (title wiped / button effectively inert).
   useEffect(() => {
     if (isCreate && draft) {
-      setTitle(draft.title);
-      setDescriptionMd(draft.descriptionMd);
-      setTab("all");
+      if (hydratedKeyRef.current !== "create") {
+        hydratedKeyRef.current = "create";
+        setTitle(draft.title);
+        setDescriptionMd(draft.descriptionMd);
+        setTab("all");
+        setError(null);
+        setBusy(false);
+      }
       return;
     }
-    if (task) {
-      setTitle(task.title);
-      setDescriptionMd(task.descriptionMd);
-      setTab("all");
+    if (!isCreate && task) {
+      const key = `edit:${task.id}`;
+      if (hydratedKeyRef.current !== key) {
+        hydratedKeyRef.current = key;
+        setTitle(task.title);
+        setDescriptionMd(task.descriptionMd);
+        setTab("all");
+        setError(null);
+        setBusy(false);
+      }
     }
   }, [isCreate, draft, task]);
 
@@ -92,17 +108,18 @@ export function TaskDetailDrawer({
   const dueAt = isCreate ? draft!.dueAt : task!.dueAt;
   const labelIds = isCreate ? draft!.labelIds : task!.labelIds;
   const column = columns.find((c) => c.id === columnId);
-
-  const updateDraft = (patch: Partial<TaskDraft>) => {
-    if (!draft) return;
-    onDraftChange({ ...draft, ...patch });
-  };
+  const canSubmit = title.trim().length > 0;
 
   const handleConfirm = async () => {
     if (busy) return;
     const trimmed = title.trim();
-    if (!trimmed) return;
+    if (!trimmed) {
+      setError("请填写工作项标题");
+      document.getElementById(titleInputId)?.focus();
+      return;
+    }
     setBusy(true);
+    setError(null);
     try {
       if (isCreate && draft) {
         await onConfirmCreate({
@@ -121,6 +138,8 @@ export function TaskDetailDrawer({
         }
         await onConfirmSave();
       }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "操作失败，请重试");
     } finally {
       setBusy(false);
     }
@@ -130,8 +149,11 @@ export function TaskDetailDrawer({
     if (!onDelete || busy) return;
     if (!window.confirm("确定删除此工作项？此操作不可撤销。")) return;
     setBusy(true);
+    setError(null);
     try {
       await onDelete();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "删除失败，请重试");
     } finally {
       setBusy(false);
     }
@@ -172,12 +194,14 @@ export function TaskDetailDrawer({
 
       <div className="task-drawer-body">
         <input
-          className="task-drawer-title"
+          id={titleInputId}
+          className={`task-drawer-title${error && !title.trim() ? " is-invalid" : ""}`}
           value={title}
           placeholder="工作项标题"
+          aria-invalid={!!error && !title.trim()}
           onChange={(e) => {
             setTitle(e.target.value);
-            if (isCreate) updateDraft({ title: e.target.value });
+            if (error) setError(null);
           }}
           onBlur={() => {
             if (isCreate || !task) return;
@@ -190,10 +214,7 @@ export function TaskDetailDrawer({
           className="task-drawer-desc"
           placeholder="添加描述…"
           value={descriptionMd}
-          onChange={(e) => {
-            setDescriptionMd(e.target.value);
-            if (isCreate) updateDraft({ descriptionMd: e.target.value });
-          }}
+          onChange={(e) => setDescriptionMd(e.target.value)}
           onBlur={() => {
             if (isCreate || !task) return;
             if (descriptionMd !== task.descriptionMd) {
@@ -211,7 +232,7 @@ export function TaskDetailDrawer({
               onChange={(e) => {
                 const next = e.target.value;
                 if (isCreate) {
-                  updateDraft({ columnId: next });
+                  onDraftChange({ columnId: next });
                 } else if (task) {
                   void onPatch(task.id, { columnId: next });
                 }
@@ -238,7 +259,7 @@ export function TaskDetailDrawer({
               onChange={(e) => {
                 const next = e.target.value as TaskPriority;
                 if (isCreate) {
-                  updateDraft({ priority: next });
+                  onDraftChange({ priority: next });
                 } else if (task) {
                   void onPatch(task.id, { priority: next });
                 }
@@ -252,7 +273,10 @@ export function TaskDetailDrawer({
                 ),
               )}
             </select>
-            <PriorityIcon priority={priority} size={14} />
+            <span className="priority-inline" title={UI_COPY.priority}>
+              <PriorityIcon priority={priority} size={14} />
+              <span>{TASK_PRIORITY_LABELS[priority]}</span>
+            </span>
           </label>
 
           <div className="prop-row">
@@ -262,7 +286,7 @@ export function TaskDetailDrawer({
               value={startAt?.slice(0, 10) ?? ""}
               onChange={(next) => {
                 if (isCreate) {
-                  updateDraft({ startAt: next });
+                  onDraftChange({ startAt: next });
                 } else if (task) {
                   void onPatch(task.id, { startAt: next });
                 }
@@ -277,7 +301,7 @@ export function TaskDetailDrawer({
               value={dueAt?.slice(0, 10) ?? ""}
               onChange={(next) => {
                 if (isCreate) {
-                  updateDraft({ dueAt: next });
+                  onDraftChange({ dueAt: next });
                 } else if (task) {
                   void onPatch(task.id, { dueAt: next });
                 }
@@ -300,7 +324,7 @@ export function TaskDetailDrawer({
                           ? labelIds.filter((id) => id !== label.id)
                           : [...labelIds, label.id];
                         if (isCreate) {
-                          updateDraft({ labelIds: next });
+                          onDraftChange({ labelIds: next });
                         } else if (task) {
                           void onPatch(task.id, { labelIds: next });
                         }
@@ -364,13 +388,15 @@ export function TaskDetailDrawer({
       </div>
 
       <footer className="task-drawer-footer">
+        {error ? <p className="task-drawer-error">{error}</p> : null}
         <button
           type="button"
           className="btn-primary"
-          disabled={busy || !title.trim()}
+          disabled={busy}
+          aria-disabled={!canSubmit || busy}
           onClick={() => void handleConfirm()}
         >
-          {UI_COPY.confirm}
+          {busy ? "提交中…" : UI_COPY.confirm}
         </button>
       </footer>
     </aside>

@@ -1,11 +1,12 @@
 import { useDraggable } from "@dnd-kit/core";
 import { CSS } from "@dnd-kit/utilities";
 import { useState } from "react";
-import type {
-  BoardColumnDto,
-  BoardColumnKey,
-  LabelDto,
-  TaskDto,
+import {
+  TASK_PRIORITY_LABELS,
+  type BoardColumnDto,
+  type BoardColumnKey,
+  type LabelDto,
+  type TaskDto,
 } from "@goosefs/types";
 import { PriorityIcon } from "../icons/PriorityIcon";
 import { StateIcon } from "../icons/StateIcon";
@@ -97,11 +98,13 @@ export function TaskCard({
         <span className="task-card-title">{task.title}</span>
       </div>
       <div className="task-card-meta">
-        {task.priority !== "none" ? (
-          <span className="task-meta-chip" title="优先级">
-            <PriorityIcon priority={task.priority} size={13} />
-          </span>
-        ) : null}
+        <span
+          className={`task-meta-chip priority-inline${task.priority === "none" ? " is-none" : ""}`}
+          title="优先级"
+        >
+          <PriorityIcon priority={task.priority} size={13} />
+          <span>{TASK_PRIORITY_LABELS[task.priority]}</span>
+        </span>
         {taskLabels.map((label) => (
           <span key={label.id} className="task-label-chip" title={label.name}>
             <span
