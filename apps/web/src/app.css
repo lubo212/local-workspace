@@ -1048,6 +1048,14 @@
 .date-field:focus-within {
   border-color: var(--accent-primary);
 }
+.date-field.is-invalid {
+  border-color: var(--danger-overdue);
+  background: color-mix(in srgb, var(--danger-overdue) 6%, var(--bg-surface));
+}
+.date-field.is-invalid:hover,
+.date-field.is-invalid:focus-within {
+  border-color: var(--danger-overdue);
+}
 .date-field-input {
   border: none;
   background: transparent;

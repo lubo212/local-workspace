@@ -48,6 +48,25 @@ type Props = {
   onDelete?: () => Promise<void>;
 };
 
+const DATE_RANGE_ERROR = "到期日不能早于开始日期";
+
+function dayKey(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const day = value.slice(0, 10);
+  return day || null;
+}
+
+/** Both set and due calendar day is before start → invalid. */
+function isDueBeforeStart(
+  startAt: string | null | undefined,
+  dueAt: string | null | undefined,
+): boolean {
+  const start = dayKey(startAt);
+  const due = dayKey(dueAt);
+  if (!start || !due) return false;
+  return due < start;
+}
+
 export function TaskDetailDrawer({
   mode,
   task,
@@ -63,25 +82,31 @@ export function TaskDetailDrawer({
 }: Props) {
   const [title, setTitle] = useState("");
   const [descriptionMd, setDescriptionMd] = useState("");
+  const [startAt, setStartAt] = useState<string | null>(null);
+  const [dueAt, setDueAt] = useState<string | null>(null);
   const [tab, setTab] = useState<"all" | "activity" | "comments">("all");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [dateInvalid, setDateInvalid] = useState(false);
   const hydratedKeyRef = useRef<string | null>(null);
   const titleInputId = useId();
+  const startDateId = useId();
+  const dueDateId = useId();
 
   const isCreate = mode === "create";
 
-  // Hydrate local text once per drawer mount / edit target. Do not re-sync on
-  // every draft patch — that resets controlled inputs mid-IME and can leave
-  // 确定 looking dead (title wiped / button effectively inert).
+  // Hydrate local fields once per drawer mount / edit target.
   useEffect(() => {
     if (isCreate && draft) {
       if (hydratedKeyRef.current !== "create") {
         hydratedKeyRef.current = "create";
         setTitle(draft.title);
         setDescriptionMd(draft.descriptionMd);
+        setStartAt(draft.startAt);
+        setDueAt(draft.dueAt);
         setTab("all");
         setError(null);
+        setDateInvalid(false);
         setBusy(false);
       }
       return;
@@ -92,8 +117,11 @@ export function TaskDetailDrawer({
         hydratedKeyRef.current = key;
         setTitle(task.title);
         setDescriptionMd(task.descriptionMd);
+        setStartAt(task.startAt);
+        setDueAt(task.dueAt);
         setTab("all");
         setError(null);
+        setDateInvalid(false);
         setBusy(false);
       }
     }
@@ -104,28 +132,110 @@ export function TaskDetailDrawer({
 
   const columnId = isCreate ? draft!.columnId : task!.columnId;
   const priority = isCreate ? draft!.priority : task!.priority;
-  const startAt = isCreate ? draft!.startAt : task!.startAt;
-  const dueAt = isCreate ? draft!.dueAt : task!.dueAt;
   const labelIds = isCreate ? draft!.labelIds : task!.labelIds;
   const column = columns.find((c) => c.id === columnId);
   const canSubmit = title.trim().length > 0;
+
+  const showDateRangeError = (focus: "start" | "due" = "due") => {
+    setError(DATE_RANGE_ERROR);
+    setDateInvalid(true);
+    const id = focus === "start" ? startDateId : dueDateId;
+    requestAnimationFrame(() => {
+      document.getElementById(id)?.focus();
+    });
+  };
+
+  const clearDateError = () => {
+    if (dateInvalid || error === DATE_RANGE_ERROR) {
+      setDateInvalid(false);
+      if (error === DATE_RANGE_ERROR) setError(null);
+    }
+  };
+
+  const handleStartChange = async (next: string | null) => {
+    setStartAt(next);
+    clearDateError();
+    if (isCreate) {
+      onDraftChange({ startAt: next });
+      if (isDueBeforeStart(next, dueAt)) {
+        showDateRangeError("start");
+      }
+      return;
+    }
+    if (!task) return;
+    if (isDueBeforeStart(next, dueAt)) {
+      showDateRangeError("start");
+      return;
+    }
+    try {
+      await onPatch(task.id, { startAt: next });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "更新失败，请重试";
+      setError(message);
+      if (message.includes(DATE_RANGE_ERROR)) {
+        setDateInvalid(true);
+        requestAnimationFrame(() => {
+          document.getElementById(startDateId)?.focus();
+        });
+      }
+    }
+  };
+
+  const handleDueChange = async (next: string | null) => {
+    setDueAt(next);
+    clearDateError();
+    if (isCreate) {
+      onDraftChange({ dueAt: next });
+      if (isDueBeforeStart(startAt, next)) {
+        showDateRangeError("due");
+      }
+      return;
+    }
+    if (!task) return;
+    if (isDueBeforeStart(startAt, next)) {
+      showDateRangeError("due");
+      return;
+    }
+    try {
+      await onPatch(task.id, { dueAt: next });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "更新失败，请重试";
+      setError(message);
+      if (message.includes(DATE_RANGE_ERROR)) {
+        setDateInvalid(true);
+        requestAnimationFrame(() => {
+          document.getElementById(dueDateId)?.focus();
+        });
+      }
+    }
+  };
 
   const handleConfirm = async () => {
     if (busy) return;
     const trimmed = title.trim();
     if (!trimmed) {
       setError("请填写工作项标题");
+      setDateInvalid(false);
       document.getElementById(titleInputId)?.focus();
+      return;
+    }
+    if (isDueBeforeStart(startAt, dueAt)) {
+      showDateRangeError("due");
       return;
     }
     setBusy(true);
     setError(null);
+    setDateInvalid(false);
     try {
       if (isCreate && draft) {
         await onConfirmCreate({
           ...draft,
           title: trimmed,
           descriptionMd,
+          startAt,
+          dueAt,
         });
       } else if (task) {
         const patch: Parameters<typeof onPatch>[1] = {};
@@ -133,13 +243,28 @@ export function TaskDetailDrawer({
         if (descriptionMd !== task.descriptionMd) {
           patch.descriptionMd = descriptionMd;
         }
+        // Persist dates that were blocked earlier by invalid range
+        if ((startAt ?? null) !== (task.startAt ?? null)) {
+          patch.startAt = startAt;
+        }
+        if ((dueAt ?? null) !== (task.dueAt ?? null)) {
+          patch.dueAt = dueAt;
+        }
         if (Object.keys(patch).length) {
           await onPatch(task.id, patch);
         }
         await onConfirmSave();
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "操作失败，请重试");
+      const message =
+        err instanceof Error ? err.message : "操作失败，请重试";
+      setError(message);
+      if (message.includes(DATE_RANGE_ERROR)) {
+        setDateInvalid(true);
+        requestAnimationFrame(() => {
+          document.getElementById(dueDateId)?.focus();
+        });
+      }
     } finally {
       setBusy(false);
     }
@@ -201,7 +326,7 @@ export function TaskDetailDrawer({
           aria-invalid={!!error && !title.trim()}
           onChange={(e) => {
             setTitle(e.target.value);
-            if (error) setError(null);
+            if (error && error !== DATE_RANGE_ERROR) setError(null);
           }}
           onBlur={() => {
             if (isCreate || !task) return;
@@ -282,30 +407,22 @@ export function TaskDetailDrawer({
           <div className="prop-row">
             <span>{UI_COPY.startDate}</span>
             <DateField
+              id={startDateId}
               aria-label={UI_COPY.startDate}
               value={startAt?.slice(0, 10) ?? ""}
-              onChange={(next) => {
-                if (isCreate) {
-                  onDraftChange({ startAt: next });
-                } else if (task) {
-                  void onPatch(task.id, { startAt: next });
-                }
-              }}
+              invalid={dateInvalid}
+              onChange={(next) => void handleStartChange(next)}
             />
           </div>
 
           <div className="prop-row">
             <span>{UI_COPY.dueDate}</span>
             <DateField
+              id={dueDateId}
               aria-label={UI_COPY.dueDate}
               value={dueAt?.slice(0, 10) ?? ""}
-              onChange={(next) => {
-                if (isCreate) {
-                  onDraftChange({ dueAt: next });
-                } else if (task) {
-                  void onPatch(task.id, { dueAt: next });
-                }
-              }}
+              invalid={dateInvalid}
+              onChange={(next) => void handleDueChange(next)}
             />
           </div>
 
@@ -393,7 +510,7 @@ export function TaskDetailDrawer({
           type="button"
           className="btn-primary"
           disabled={busy}
-          aria-disabled={!canSubmit || busy}
+          aria-disabled={!canSubmit || busy || dateInvalid}
           onClick={() => void handleConfirm()}
         >
           {busy ? "提交中…" : UI_COPY.confirm}
