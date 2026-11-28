@@ -1,3 +1,4 @@
+import { randomBytes, scryptSync } from "node:crypto";
 import { UI_COPY } from "@goosefs/types";
 import { count } from "drizzle-orm";
 import type { WorkbenchDb } from "./client.js";
@@ -19,6 +20,14 @@ function nowIso(): string {
 
 function id(): string {
   return crypto.randomUUID();
+}
+
+/** 演示账号默认密码 demo（可用 AUTH_BOOTSTRAP_PASSWORD 覆盖写入哈希） */
+function demoPasswordHash(): string {
+  const password = process.env.AUTH_BOOTSTRAP_PASSWORD ?? "demo";
+  const salt = randomBytes(16);
+  const hash = scryptSync(password, salt, 64);
+  return `scrypt$${salt.toString("base64")}$${hash.toString("base64")}`;
 }
 
 /** 空库时写入演示用户 / 默认工作区 / 项目 / 标签 / 样例任务 */
@@ -44,7 +53,7 @@ export function seedDemoIfEmpty(db: WorkbenchDb): {
     .values({
       id: userId,
       account: "demo",
-      passwordHash: "phase2-demo-not-for-auth",
+      passwordHash: demoPasswordHash(),
       createdAt,
     })
     .run();

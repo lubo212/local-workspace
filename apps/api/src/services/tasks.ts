@@ -1,5 +1,6 @@
 import {
   boardColumns,
+  projects,
   taskLabels,
   tasks,
   type WorkbenchDb,
@@ -9,8 +10,9 @@ import type {
   MoveTaskBody,
   PatchTaskBody,
   TaskDto,
+  TaskPriority,
 } from "@goosefs/types";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, asc, eq, isNull } from "drizzle-orm";
 import { appendActivity } from "./activity.js";
 import {
   getTaskRow,
@@ -19,6 +21,103 @@ import {
   nextSortInColumn,
 } from "./board.js";
 import { newId, nowIso } from "../lib/util.js";
+
+export type ListTasksQuery = {
+  overdue?: boolean;
+  projectId?: string;
+  labelId?: string;
+  priority?: TaskPriority;
+};
+
+/** 逾期：有到期日、未完成、未删除，且不在「取消」列 */
+export function listTasks(
+  db: WorkbenchDb,
+  workspaceId: string,
+  query: ListTasksQuery = {},
+): TaskDto[] {
+  const projectRows = db
+    .select()
+    .from(projects)
+    .where(eq(projects.workspaceId, workspaceId))
+    .all();
+  const projectIds = new Set(
+    query.projectId
+      ? projectRows.filter((p) => p.id === query.projectId).map((p) => p.id)
+      : projectRows.map((p) => p.id),
+  );
+  if (projectIds.size === 0) return [];
+
+  const cancelledColumnIds = new Set(
+    db
+      .select()
+      .from(boardColumns)
+      .where(
+        and(
+          eq(boardColumns.workspaceId, workspaceId),
+          eq(boardColumns.key, "cancelled"),
+        ),
+      )
+      .all()
+      .map((c) => c.id),
+  );
+
+  let taskRows = db
+    .select()
+    .from(tasks)
+    .where(isNull(tasks.deletedAt))
+    .orderBy(asc(tasks.sortOrder), asc(tasks.createdAt))
+    .all()
+    .filter((row) => projectIds.has(row.projectId));
+
+  if (query.priority) {
+    taskRows = taskRows.filter((row) => row.priority === query.priority);
+  }
+
+  if (query.overdue) {
+    const now = nowIso();
+    taskRows = taskRows.filter(
+      (row) =>
+        row.dueAt != null &&
+        row.dueAt < now &&
+        row.completedAt == null &&
+        !cancelledColumnIds.has(row.columnId),
+    );
+  }
+
+  if (query.labelId) {
+    const withLabel = new Set(
+      db
+        .select()
+        .from(taskLabels)
+        .where(eq(taskLabels.labelId, query.labelId))
+        .all()
+        .map((r) => r.taskId),
+    );
+    taskRows = taskRows.filter((row) => withLabel.has(row.id));
+  }
+
+  const labelMap = loadTaskLabelMap(
+    db,
+    taskRows.map((t) => t.id),
+  );
+  const childCountByParent = new Map<string, number>();
+  for (const row of taskRows) {
+    if (row.parentId) {
+      childCountByParent.set(
+        row.parentId,
+        (childCountByParent.get(row.parentId) ?? 0) + 1,
+      );
+    }
+  }
+
+  return taskRows.map((row) =>
+    mapTask(
+      row,
+      labelMap.get(row.id) ?? [],
+      childCountByParent.get(row.id) ?? 0,
+    ),
+  );
+}
 
 function replaceLabels(
   db: WorkbenchDb,

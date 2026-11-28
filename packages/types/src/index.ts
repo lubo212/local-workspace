@@ -47,4 +47,11 @@ export const UI_COPY = {
   commentPlaceholder: "写一条评论…（支持 Markdown）",
   noActivity: "暂无活动",
   noComments: "暂无评论",
+  login: "登录",
+  logout: "退出登录",
+  account: "账号",
+  password: "密码",
+  filterLabels: "标签筛选",
+  filterOverdue: "仅逾期",
+  clearFilters: "清除筛选",
 } as const;

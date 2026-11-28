@@ -9,6 +9,10 @@ import {
   type WorkbenchDb,
 } from "@goosefs/db";
 import { eq } from "drizzle-orm";
+import {
+  purgeExpiredSessions,
+  upgradeStubPasswords,
+} from "./services/auth.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, "../../..");
@@ -28,6 +32,7 @@ let cached: {
 export function getDb(): {
   db: WorkbenchDb;
   workspaceId: string;
+  /** 工作区属主；评论等业务仍可被请求鉴权用户覆盖 */
   userId: string;
 } {
   if (cached) return cached;
@@ -45,6 +50,9 @@ export function getDb(): {
   if (seeded) {
     console.log(`演示数据已写入: ${databasePath}`);
   }
+
+  upgradeStubPasswords(db);
+  purgeExpiredSessions(db);
 
   const ws = db
     .select()

@@ -159,3 +159,22 @@ export const PatchCommentBodySchema = z.object({
   bodyMd: z.string(),
 });
 export type PatchCommentBody = z.infer<typeof PatchCommentBodySchema>;
+
+export const LoginBodySchema = z.object({
+  account: z.string().min(1).max(80),
+  password: z.string().min(1).max(200),
+});
+export type LoginBody = z.infer<typeof LoginBodySchema>;
+
+export const AuthUserDtoSchema = z.object({
+  id: z.string(),
+  account: z.string(),
+});
+export type AuthUserDto = z.infer<typeof AuthUserDtoSchema>;
+
+export const AuthSessionDtoSchema = z.object({
+  token: z.string(),
+  expiresAt: z.string(),
+  user: AuthUserDtoSchema,
+});
+export type AuthSessionDto = z.infer<typeof AuthSessionDtoSchema>;

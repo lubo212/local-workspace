@@ -7,6 +7,7 @@ import {
   CreateLabelBodySchema,
   CreateProjectBodySchema,
   CreateTaskBodySchema,
+  LoginBodySchema,
   MoveTaskBodySchema,
   PatchCommentBodySchema,
   PatchLabelBodySchema,
@@ -19,6 +20,14 @@ import { eq } from "drizzle-orm";
 import { getDb } from "./db.js";
 import { apiError, newId, nowIso, slugify } from "./lib/util.js";
 import { listActivities } from "./services/activity.js";
+import {
+  type AuthUser,
+  bearerFromHeader,
+  login,
+  logout,
+  refreshSession,
+  resolveSession,
+} from "./services/auth.js";
 import {
   archiveProject,
   getBoard,
@@ -48,10 +57,15 @@ import { createLabel, deleteLabel, patchLabel } from "./services/labels.js";
 import {
   createTask,
   getTask,
+  listTasks,
   moveTask,
   patchTask,
   softDeleteTask,
 } from "./services/tasks.js";
+
+type AppVariables = {
+  authUser: AuthUser;
+};
 
 const ErrorSchema = z
   .object({
@@ -172,8 +186,29 @@ const CommentSchema = z
   })
   .openapi("TaskComment");
 
+const PUBLIC_API_PATHS = new Set([
+  "/api/v1/health",
+  "/api/v1/auth/login",
+  "/api/v1/openapi.json",
+]);
+
 export function createApp() {
-  const app = new OpenAPIHono();
+  const app = new OpenAPIHono<{ Variables: AppVariables }>();
+
+  app.use("/api/v1/*", async (c, next) => {
+    const path = new URL(c.req.url).pathname;
+    if (PUBLIC_API_PATHS.has(path)) {
+      return next();
+    }
+    const { db } = getDb();
+    const token = bearerFromHeader(c.req.header("authorization"));
+    const user = resolveSession(db, token);
+    if (!user) {
+      return c.json(apiError("unauthorized", "请先登录"), 401);
+    }
+    c.set("authUser", user);
+    return next();
+  });
 
   app.openapi(
     createRoute({
@@ -205,6 +240,123 @@ export function createApp() {
         },
         200,
       ),
+  );
+
+  const AuthUserSchema = z
+    .object({
+      id: z.string(),
+      account: z.string(),
+    })
+    .openapi("AuthUser");
+
+  const AuthSessionSchema = z
+    .object({
+      token: z.string(),
+      expiresAt: z.string(),
+      user: AuthUserSchema,
+    })
+    .openapi("AuthSession");
+
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/api/v1/auth/login",
+      tags: ["鉴权"],
+      summary: "账号密码登录",
+      request: {
+        body: {
+          content: {
+            "application/json": { schema: LoginBodySchema },
+          },
+        },
+      },
+      responses: {
+        200: {
+          description: "登录成功",
+          content: { "application/json": { schema: AuthSessionSchema } },
+        },
+        401: {
+          description: "账号或密码错误",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => {
+      const body = c.req.valid("json");
+      const { db } = getDb();
+      const session = login(db, body.account, body.password);
+      if (!session) {
+        return c.json(apiError("unauthorized", "账号或密码错误"), 401);
+      }
+      return c.json(session, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/api/v1/auth/logout",
+      tags: ["鉴权"],
+      summary: "退出登录",
+      responses: {
+        204: { description: "已退出" },
+      },
+    }),
+    (c) => {
+      const { db } = getDb();
+      logout(db, bearerFromHeader(c.req.header("authorization")));
+      return c.body(null, 204);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/api/v1/auth/refresh",
+      tags: ["鉴权"],
+      summary: "刷新会话",
+      responses: {
+        200: {
+          description: "新会话",
+          content: { "application/json": { schema: AuthSessionSchema } },
+        },
+        401: {
+          description: "会话无效",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => {
+      const { db } = getDb();
+      const session = refreshSession(
+        db,
+        bearerFromHeader(c.req.header("authorization")),
+      );
+      if (!session) {
+        return c.json(apiError("unauthorized", "会话无效或已过期"), 401);
+      }
+      return c.json(session, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get",
+      path: "/api/v1/auth/me",
+      tags: ["鉴权"],
+      summary: "当前用户",
+      responses: {
+        200: {
+          description: "当前用户",
+          content: { "application/json": { schema: AuthUserSchema } },
+        },
+        401: {
+          description: "未登录",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => c.json(c.get("authUser"), 200),
   );
 
   app.openapi(
@@ -448,6 +600,49 @@ export function createApp() {
   app.openapi(
     createRoute({
       method: "get",
+      path: "/api/v1/tasks",
+      tags: ["任务"],
+      summary: "任务列表（支持逾期/项目/标签/优先级筛选）",
+      request: {
+        query: z.object({
+          overdue: z
+            .enum(["true", "false", "1", "0"])
+            .optional()
+            .openapi({ description: "仅逾期：due_at < now 且未完成，排除取消列" }),
+          project_id: z.string().optional(),
+          label_id: z.string().optional(),
+          priority: TaskPrioritySchema.optional(),
+        }),
+      },
+      responses: {
+        200: {
+          description: "任务列表",
+          content: {
+            "application/json": {
+              schema: z.object({ tasks: z.array(TaskSchema) }),
+            },
+          },
+        },
+      },
+    }),
+    (c) => {
+      const q = c.req.valid("query");
+      const { db, workspaceId } = getDb();
+      const overdue =
+        q.overdue === "true" || q.overdue === "1" ? true : undefined;
+      const tasks = listTasks(db, workspaceId, {
+        overdue,
+        projectId: q.project_id,
+        labelId: q.label_id,
+        priority: q.priority,
+      });
+      return c.json({ tasks }, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get",
       path: "/api/v1/tasks/{taskId}",
       tags: ["任务"],
       summary: "任务详情",
@@ -662,7 +857,8 @@ export function createApp() {
     }),
     (c) => {
       const { taskId } = c.req.valid("param");
-      const { db, userId } = getDb();
+      const { db } = getDb();
+      const userId = c.get("authUser").id;
       try {
         return c.json(
           { comments: listComments(db, taskId, userId) },
@@ -707,7 +903,8 @@ export function createApp() {
     (c) => {
       const { taskId } = c.req.valid("param");
       const body = c.req.valid("json");
-      const { db, userId } = getDb();
+      const { db } = getDb();
+      const userId = c.get("authUser").id;
       try {
         return c.json(createComment(db, taskId, userId, body), 201);
       } catch (err) {
@@ -758,7 +955,8 @@ export function createApp() {
     (c) => {
       const { taskId, commentId } = c.req.valid("param");
       const body = c.req.valid("json");
-      const { db, userId } = getDb();
+      const { db } = getDb();
+      const userId = c.get("authUser").id;
       try {
         return c.json(
           patchComment(db, taskId, commentId, userId, body),
@@ -804,7 +1002,8 @@ export function createApp() {
     }),
     (c) => {
       const { taskId, commentId } = c.req.valid("param");
-      const { db, userId } = getDb();
+      const { db } = getDb();
+      const userId = c.get("authUser").id;
       try {
         if (!softDeleteComment(db, taskId, commentId, userId)) {
           return c.json(apiError("not_found", "评论不存在"), 404);
@@ -850,7 +1049,8 @@ export function createApp() {
     }),
     (c) => {
       const { taskId, commentId, emoji } = c.req.valid("param");
-      const { db, userId } = getDb();
+      const { db } = getDb();
+      const userId = c.get("authUser").id;
       try {
         return c.json(
           addReaction(db, taskId, commentId, userId, decodeURIComponent(emoji)),
@@ -895,7 +1095,8 @@ export function createApp() {
     }),
     (c) => {
       const { taskId, commentId, emoji } = c.req.valid("param");
-      const { db, userId } = getDb();
+      const { db } = getDb();
+      const userId = c.get("authUser").id;
       try {
         return c.json(
           removeReaction(
@@ -1232,8 +1433,9 @@ export function createApp() {
     openapi: "3.1.0",
     info: {
       title: "个人工作台 API",
-      version: "0.3.0",
-      description: "个人工作台 REST（项目 / 看板 / 任务 / 活动 / 评论）",
+      version: "0.4.0",
+      description:
+        "个人工作台 REST（鉴权 / 项目 / 看板 / 任务筛选 / 活动 / 评论 / 标签 / 日记）。不含 /sync（Phase 8）。",
     },
   });
 
