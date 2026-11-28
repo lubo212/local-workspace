@@ -428,31 +428,47 @@ export function TaskDetailDrawer({
 
           <div className="prop-row prop-row-labels">
             <span>{UI_COPY.labels}</span>
-            <div className="label-toggle-list">
+            <div className="label-toggle-list" role="group" aria-label={UI_COPY.labels}>
+              {labels.length === 0 ? (
+                <span className="label-toggle-empty">暂无标签，可在设置中添加</span>
+              ) : null}
               {labels.map((label) => {
                 const checked = labelIds.includes(label.id);
                 return (
-                  <label key={label.id} className="label-toggle">
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => {
-                        const next = checked
-                          ? labelIds.filter((id) => id !== label.id)
-                          : [...labelIds, label.id];
-                        if (isCreate) {
-                          onDraftChange({ labelIds: next });
-                        } else if (task) {
-                          void onPatch(task.id, { labelIds: next });
-                        }
-                      }}
-                    />
+                  <button
+                    key={label.id}
+                    type="button"
+                    className={`label-chip${checked ? " is-selected" : ""}`}
+                    aria-pressed={checked}
+                    title={label.name}
+                    onClick={() => {
+                      const next = checked
+                        ? labelIds.filter((id) => id !== label.id)
+                        : [...labelIds, label.id];
+                      if (isCreate) {
+                        onDraftChange({ labelIds: next });
+                        return;
+                      }
+                      if (task) {
+                        void onPatch(task.id, { labelIds: next }).catch(
+                          (err) => {
+                            setError(
+                              err instanceof Error
+                                ? err.message
+                                : "更新标签失败",
+                            );
+                          },
+                        );
+                      }
+                    }}
+                  >
                     <span
                       className="task-label-dot"
                       style={{ background: label.color }}
+                      aria-hidden
                     />
                     {label.name}
-                  </label>
+                  </button>
                 );
               })}
             </div>
