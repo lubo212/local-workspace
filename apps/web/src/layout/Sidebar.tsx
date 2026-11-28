@@ -7,7 +7,7 @@ import {
 } from "lucide-react";
 import { NavLink } from "react-router-dom";
 import { UI_COPY } from "@goosefs/types";
-import { DEFAULT_WORKSPACE, DEMO_PROJECTS } from "../data/workspace";
+import { useProjects } from "../hooks/useProjects";
 
 type Props = {
   collapsed: boolean;
@@ -15,6 +15,8 @@ type Props = {
 };
 
 export function Sidebar({ collapsed, onToggleCollapsed }: Props) {
+  const { projects } = useProjects();
+
   return (
     <aside
       className={`sidebar${collapsed ? " is-collapsed" : ""}`}
@@ -51,9 +53,7 @@ export function Sidebar({ collapsed, onToggleCollapsed }: Props) {
       {!collapsed ? (
         <div className="workspace-chip" title="v1 仅默认工作区，无切换">
           <span className="workspace-dot" aria-hidden />
-          <span className="workspace-name">
-            {DEFAULT_WORKSPACE.name}
-          </span>
+          <span className="workspace-name">{UI_COPY.defaultWorkspace}</span>
         </div>
       ) : null}
 
@@ -74,7 +74,7 @@ export function Sidebar({ collapsed, onToggleCollapsed }: Props) {
             {!collapsed ? <span>{UI_COPY.projects}</span> : null}
           </NavLink>
           <ul className="project-list">
-            {DEMO_PROJECTS.map((project) => (
+            {projects.map((project) => (
               <li key={project.id}>
                 <NavLink
                   to={`/projects/${project.id}/board`}

@@ -1,0 +1,102 @@
+import { z } from "zod";
+import {
+  BoardColumnKeySchema,
+  TaskPrioritySchema,
+  TaskTypeSchema,
+} from "./enums.js";
+
+export const LabelDtoSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  color: z.string(),
+  sortOrder: z.number().int(),
+});
+export type LabelDto = z.infer<typeof LabelDtoSchema>;
+
+export const ProjectDtoSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  slug: z.string(),
+  sortOrder: z.number().int(),
+  archived: z.boolean(),
+});
+export type ProjectDto = z.infer<typeof ProjectDtoSchema>;
+
+export const BoardColumnDtoSchema = z.object({
+  id: z.string(),
+  key: BoardColumnKeySchema,
+  name: z.string(),
+  sortOrder: z.number().int(),
+});
+export type BoardColumnDto = z.infer<typeof BoardColumnDtoSchema>;
+
+export const TaskDtoSchema = z.object({
+  id: z.string(),
+  projectId: z.string(),
+  parentId: z.string().nullable(),
+  columnId: z.string(),
+  title: z.string(),
+  descriptionMd: z.string(),
+  priority: TaskPrioritySchema,
+  startAt: z.string().nullable(),
+  dueAt: z.string().nullable(),
+  taskType: TaskTypeSchema,
+  depth: z.number().int().min(0).max(4),
+  sortOrder: z.number().int(),
+  completedAt: z.string().nullable(),
+  updatedAt: z.string(),
+  labelIds: z.array(z.string()),
+  childCount: z.number().int().optional(),
+});
+export type TaskDto = z.infer<typeof TaskDtoSchema>;
+
+export const WorkspaceDtoSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+});
+export type WorkspaceDto = z.infer<typeof WorkspaceDtoSchema>;
+
+export const BoardResponseSchema = z.object({
+  project: ProjectDtoSchema,
+  columns: z.array(BoardColumnDtoSchema),
+  tasks: z.array(TaskDtoSchema),
+  labels: z.array(LabelDtoSchema),
+});
+export type BoardResponse = z.infer<typeof BoardResponseSchema>;
+
+export const CreateProjectBodySchema = z.object({
+  name: z.string().min(1).max(120),
+  slug: z.string().min(1).max(80).optional(),
+});
+export type CreateProjectBody = z.infer<typeof CreateProjectBodySchema>;
+
+export const CreateTaskBodySchema = z.object({
+  title: z.string().min(1).max(500),
+  columnId: z.string().optional(),
+  parentId: z.string().nullable().optional(),
+  priority: TaskPrioritySchema.optional(),
+  labelIds: z.array(z.string()).optional(),
+  startAt: z.string().nullable().optional(),
+  dueAt: z.string().nullable().optional(),
+  descriptionMd: z.string().optional(),
+});
+export type CreateTaskBody = z.infer<typeof CreateTaskBodySchema>;
+
+export const PatchTaskBodySchema = z.object({
+  title: z.string().min(1).max(500).optional(),
+  descriptionMd: z.string().optional(),
+  priority: TaskPrioritySchema.optional(),
+  startAt: z.string().nullable().optional(),
+  dueAt: z.string().nullable().optional(),
+  columnId: z.string().optional(),
+  labelIds: z.array(z.string()).optional(),
+  parentId: z.string().nullable().optional(),
+});
+export type PatchTaskBody = z.infer<typeof PatchTaskBodySchema>;
+
+export const MoveTaskBodySchema = z.object({
+  columnId: z.string().optional(),
+  parentId: z.string().nullable().optional(),
+  sortOrder: z.number().int().optional(),
+});
+export type MoveTaskBody = z.infer<typeof MoveTaskBodySchema>;
