@@ -1,15 +1,42 @@
+import { useEffect, useState } from "react";
 import { Navigate, useParams } from "react-router-dom";
-import { BOARD_COLUMN_SEED, UI_COPY } from "@goosefs/types";
-import { PlaceholderCanvas } from "../components/PlaceholderCanvas";
+import type { BoardResponse } from "@goosefs/types";
+import { UI_COPY } from "@goosefs/types";
+import { api } from "../api/client";
+import { BoardCanvas } from "../components/board/BoardCanvas";
 import { ViewSwitch } from "../components/ViewSwitch";
-import { getProjectById } from "../data/workspace";
 import { MainHeader } from "../layout/MainHeader";
 
 export function ProjectBoardPage() {
   const { projectId = "" } = useParams();
-  const project = getProjectById(projectId);
+  const [board, setBoard] = useState<BoardResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
 
-  if (!project) {
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    void api
+      .board(projectId)
+      .then((data) => {
+        if (!cancelled) setBoard(data);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setBoard(null);
+          setError(err instanceof Error ? err.message : "加载看板失败");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId]);
+
+  if (!loading && error?.includes("不存在")) {
     return <Navigate to="/projects" replace />;
   }
 
@@ -18,25 +45,20 @@ export function ProjectBoardPage() {
       <MainHeader
         items={[
           { label: UI_COPY.projects, to: "/projects" },
-          { label: project.name, to: `/projects/${project.id}/board` },
+          {
+            label: board?.project.name ?? "…",
+            to: board ? `/projects/${board.project.id}/board` : undefined,
+          },
           { label: UI_COPY.board },
         ]}
-        trailing={<ViewSwitch projectId={project.id} />}
+        trailing={
+          board ? <ViewSwitch projectId={board.project.id} /> : undefined
+        }
       />
-      <div className="page-body is-fill">
-        <PlaceholderCanvas
-          title={`${project.name} · ${UI_COPY.board}`}
-          body="五列看板画布将在 Phase 2 实现（积压 / 待办 / 进行中 / 完毕 / 取消）。"
-          hint="顶栏为面包屑；视图切换在右侧。列内「+ 新工作项」与拖拽改状态尚未接入。"
-        />
-        <div className="column-strip" aria-label="默认看板列预览">
-          {BOARD_COLUMN_SEED.map((col) => (
-            <div key={col.key} className="column-strip-item">
-              <span className="column-strip-name">{col.name}</span>
-              <span className="column-strip-key">{col.key}</span>
-            </div>
-          ))}
-        </div>
+      <div className="page-body is-fill is-board">
+        {loading ? <p className="page-lead">加载看板…</p> : null}
+        {error && !board ? <p className="page-error">{error}</p> : null}
+        {board ? <BoardCanvas board={board} onBoardChange={setBoard} /> : null}
       </div>
     </>
   );

@@ -1,6 +1,34 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { Scalar } from "@scalar/hono-api-reference";
-import { UI_COPY } from "@goosefs/types";
+import { projects, workspaces } from "@goosefs/db";
+import {
+  BoardColumnKeySchema,
+  CreateProjectBodySchema,
+  CreateTaskBodySchema,
+  MoveTaskBodySchema,
+  PatchTaskBodySchema,
+  TaskPrioritySchema,
+  UI_COPY,
+} from "@goosefs/types";
+import { eq } from "drizzle-orm";
+import { getDb } from "./db.js";
+import { apiError, newId, nowIso, slugify } from "./lib/util.js";
+import {
+  getBoard,
+  getProject,
+  listLabels,
+  listProjects,
+  listWorkspaceColumns,
+} from "./services/board.js";
+import { listCalendarTasks } from "./services/calendar.js";
+import {
+  createJournalEntry,
+  listJournalByDay,
+  listJournalDays,
+  softDeleteJournalEntry,
+  todayInShanghai,
+} from "./services/journal.js";
+import { createTask, getTask, moveTask, patchTask } from "./services/tasks.js";
 
 const ErrorSchema = z
   .object({
@@ -12,80 +40,625 @@ const ErrorSchema = z
   })
   .openapi("ApiError");
 
-const HealthSchema = z
+const LabelSchema = z
   .object({
-    status: z.string(),
-    message: z.string(),
-    product: z.string(),
+    id: z.string(),
+    name: z.string(),
+    color: z.string(),
+    sortOrder: z.number().int(),
   })
-  .openapi("Health");
+  .openapi("Label");
+
+const ProjectSchema = z
+  .object({
+    id: z.string(),
+    name: z.string(),
+    slug: z.string(),
+    sortOrder: z.number().int(),
+    archived: z.boolean(),
+  })
+  .openapi("Project");
+
+const ColumnSchema = z
+  .object({
+    id: z.string(),
+    key: BoardColumnKeySchema,
+    name: z.string(),
+    sortOrder: z.number().int(),
+  })
+  .openapi("BoardColumn");
+
+const TaskSchema = z
+  .object({
+    id: z.string(),
+    projectId: z.string(),
+    parentId: z.string().nullable(),
+    columnId: z.string(),
+    title: z.string(),
+    descriptionMd: z.string(),
+    priority: TaskPrioritySchema,
+    startAt: z.string().nullable(),
+    dueAt: z.string().nullable(),
+    taskType: z.string(),
+    depth: z.number().int(),
+    sortOrder: z.number().int(),
+    completedAt: z.string().nullable(),
+    updatedAt: z.string(),
+    labelIds: z.array(z.string()),
+    childCount: z.number().int().optional(),
+  })
+  .openapi("Task");
+
+function badRequest(message: string) {
+  return apiError("bad_request", message);
+}
+
+function notFound(message: string) {
+  return apiError("not_found", message);
+}
 
 export function createApp() {
   const app = new OpenAPIHono();
 
-  const healthRoute = createRoute({
-    method: "get",
-    path: "/api/v1/health",
-    tags: ["系统"],
-    summary: "健康检查",
-    responses: {
-      200: {
-        description: "服务正常",
-        content: {
-          "application/json": {
-            schema: HealthSchema,
+  app.openapi(
+    createRoute({
+      method: "get",
+      path: "/api/v1/health",
+      tags: ["系统"],
+      summary: "健康检查",
+      responses: {
+        200: {
+          description: "服务正常",
+          content: {
+            "application/json": {
+              schema: z.object({
+                status: z.string(),
+                message: z.string(),
+                product: z.string(),
+              }),
+            },
           },
         },
       },
-    },
-  });
+    }),
+    (c) =>
+      c.json(
+        {
+          status: "ok",
+          message: "服务正常",
+          product: UI_COPY.productName,
+        },
+        200,
+      ),
+  );
 
-  app.openapi(healthRoute, (c) => {
-    return c.json(
-      {
-        status: "ok",
-        message: "服务正常",
-        product: UI_COPY.productName,
-      },
-      200,
-    );
-  });
-
-  const workspaceRoute = createRoute({
-    method: "get",
-    path: "/api/v1/workspace",
-    tags: ["工作区"],
-    summary: "获取默认工作区",
-    responses: {
-      501: {
-        description: "Phase 0 占位",
-        content: {
-          "application/json": {
-            schema: ErrorSchema,
+  app.openapi(
+    createRoute({
+      method: "get",
+      path: "/api/v1/workspace",
+      tags: ["工作区"],
+      summary: "获取默认工作区",
+      responses: {
+        200: {
+          description: "默认工作区",
+          content: {
+            "application/json": {
+              schema: z.object({
+                id: z.string(),
+                name: z.string(),
+              }),
+            },
           },
         },
       },
+    }),
+    (c) => {
+      const { db, workspaceId } = getDb();
+      const row = db
+        .select()
+        .from(workspaces)
+        .where(eq(workspaces.id, workspaceId))
+        .get();
+      if (!row) {
+        throw new Error("工作区不存在");
+      }
+      return c.json({ id: row.id, name: row.name }, 200);
     },
-  });
+  );
 
-  app.openapi(workspaceRoute, (c) => {
-    return c.json(
-      {
-        error: {
-          code: "not_implemented",
-          message: "工作区接口将在后续阶段实现",
+  app.openapi(
+    createRoute({
+      method: "get",
+      path: "/api/v1/projects",
+      tags: ["项目"],
+      summary: "项目列表",
+      responses: {
+        200: {
+          description: "项目列表",
+          content: {
+            "application/json": {
+              schema: z.object({ projects: z.array(ProjectSchema) }),
+            },
+          },
         },
       },
-      501,
-    );
-  });
+    }),
+    (c) => {
+      const { db, workspaceId } = getDb();
+      return c.json({ projects: listProjects(db, workspaceId) }, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/api/v1/projects",
+      tags: ["项目"],
+      summary: "创建项目",
+      request: {
+        body: {
+          content: {
+            "application/json": {
+              schema: CreateProjectBodySchema,
+            },
+          },
+        },
+      },
+      responses: {
+        201: {
+          description: "已创建",
+          content: {
+            "application/json": { schema: ProjectSchema },
+          },
+        },
+        400: {
+          description: "参数错误",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => {
+      const body = c.req.valid("json");
+      const { db, workspaceId } = getDb();
+      const createdAt = nowIso();
+      const slug = body.slug?.trim() || slugify(body.name);
+      const id = newId();
+      try {
+        db.insert(projects)
+          .values({
+            id,
+            workspaceId,
+            name: body.name.trim(),
+            slug,
+            sortOrder: listProjects(db, workspaceId).length,
+            archived: 0,
+            createdAt,
+            updatedAt: createdAt,
+          })
+          .run();
+      } catch {
+        return c.json(apiError("conflict", "项目 slug 已存在"), 400);
+      }
+      const project = getProject(db, workspaceId, id);
+      return c.json(project!, 201);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get",
+      path: "/api/v1/projects/{projectId}/board",
+      tags: ["看板"],
+      summary: "项目看板聚合",
+      request: {
+        params: z.object({ projectId: z.string() }),
+      },
+      responses: {
+        200: {
+          description: "看板数据",
+          content: {
+            "application/json": {
+              schema: z.object({
+                project: ProjectSchema,
+                columns: z.array(ColumnSchema),
+                tasks: z.array(TaskSchema),
+                labels: z.array(LabelSchema),
+              }),
+            },
+          },
+        },
+        404: {
+          description: "项目不存在",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => {
+      const { projectId } = c.req.valid("param");
+      const { db, workspaceId } = getDb();
+      const board = getBoard(db, workspaceId, projectId);
+      if (!board) {
+        return c.json(apiError("not_found", "项目不存在"), 404);
+      }
+      return c.json(board, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/api/v1/projects/{projectId}/tasks",
+      tags: ["任务"],
+      summary: "创建任务",
+      request: {
+        params: z.object({ projectId: z.string() }),
+        body: {
+          content: {
+            "application/json": { schema: CreateTaskBodySchema },
+          },
+        },
+      },
+      responses: {
+        201: {
+          description: "已创建",
+          content: { "application/json": { schema: TaskSchema } },
+        },
+        400: {
+          description: "参数错误",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+        404: {
+          description: "项目不存在",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => {
+      const { projectId } = c.req.valid("param");
+      const body = c.req.valid("json");
+      const { db, workspaceId } = getDb();
+      if (!getProject(db, workspaceId, projectId)) {
+        return c.json(apiError("not_found", "项目不存在"), 404);
+      }
+      const cols = listWorkspaceColumns(db, workspaceId);
+      const todo = cols.find((col) => col.key === "todo");
+      if (!todo) {
+        return c.json(apiError("internal", "缺少待办列"), 400);
+      }
+      try {
+        const task = createTask(db, projectId, todo.id, body);
+        return c.json(task, 201);
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && "status" in err
+            ? (err as { status: number }).status
+            : 400;
+        const message =
+          err instanceof Error ? err.message : "创建任务失败";
+        if (status === 404) {
+          return c.json(notFound(message), 404);
+        }
+        return c.json(badRequest(message), 400);
+      }
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get",
+      path: "/api/v1/tasks/{taskId}",
+      tags: ["任务"],
+      summary: "任务详情",
+      request: { params: z.object({ taskId: z.string() }) },
+      responses: {
+        200: {
+          description: "任务",
+          content: { "application/json": { schema: TaskSchema } },
+        },
+        404: {
+          description: "不存在",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => {
+      const { taskId } = c.req.valid("param");
+      const { db } = getDb();
+      const task = getTask(db, taskId);
+      if (!task) return c.json(apiError("not_found", "任务不存在"), 404);
+      return c.json(task, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "patch",
+      path: "/api/v1/tasks/{taskId}",
+      tags: ["任务"],
+      summary: "更新任务字段",
+      request: {
+        params: z.object({ taskId: z.string() }),
+        body: {
+          content: {
+            "application/json": { schema: PatchTaskBodySchema },
+          },
+        },
+      },
+      responses: {
+        200: {
+          description: "已更新",
+          content: { "application/json": { schema: TaskSchema } },
+        },
+        400: {
+          description: "参数错误",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+        404: {
+          description: "不存在",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => {
+      const { taskId } = c.req.valid("param");
+      const body = c.req.valid("json");
+      const { db } = getDb();
+      try {
+        return c.json(patchTask(db, taskId, body), 200);
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && "status" in err
+            ? (err as { status: number }).status
+            : 400;
+        const message =
+          err instanceof Error ? err.message : "更新任务失败";
+        if (status === 404) {
+          return c.json(notFound(message), 404);
+        }
+        return c.json(badRequest(message), 400);
+      }
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/api/v1/tasks/{taskId}/move",
+      tags: ["任务"],
+      summary: "移动任务（拖拽 / 状态菜单）",
+      request: {
+        params: z.object({ taskId: z.string() }),
+        body: {
+          content: {
+            "application/json": { schema: MoveTaskBodySchema },
+          },
+        },
+      },
+      responses: {
+        200: {
+          description: "已移动",
+          content: { "application/json": { schema: TaskSchema } },
+        },
+        400: {
+          description: "参数错误",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+        404: {
+          description: "不存在",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => {
+      const { taskId } = c.req.valid("param");
+      const body = c.req.valid("json");
+      const { db } = getDb();
+      try {
+        return c.json(moveTask(db, taskId, body), 200);
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && "status" in err
+            ? (err as { status: number }).status
+            : 400;
+        const message =
+          err instanceof Error ? err.message : "移动任务失败";
+        if (status === 404) {
+          return c.json(notFound(message), 404);
+        }
+        return c.json(badRequest(message), 400);
+      }
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get",
+      path: "/api/v1/labels",
+      tags: ["标签"],
+      summary: "工作区标签",
+      responses: {
+        200: {
+          description: "标签列表",
+          content: {
+            "application/json": {
+              schema: z.object({ labels: z.array(LabelSchema) }),
+            },
+          },
+        },
+      },
+    }),
+    (c) => {
+      const { db, workspaceId } = getDb();
+      return c.json({ labels: listLabels(db, workspaceId) }, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get",
+      path: "/api/v1/projects/{projectId}/calendar",
+      tags: ["日历"],
+      summary: "按到期日拉取任务",
+      request: {
+        params: z.object({ projectId: z.string() }),
+        query: z.object({
+          from: z.string(),
+          to: z.string(),
+        }),
+      },
+      responses: {
+        200: {
+          description: "日历任务",
+          content: {
+            "application/json": {
+              schema: z.object({ tasks: z.array(TaskSchema) }),
+            },
+          },
+        },
+        404: {
+          description: "项目不存在",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => {
+      const { projectId } = c.req.valid("param");
+      const { from, to } = c.req.valid("query");
+      const { db, workspaceId } = getDb();
+      if (!getProject(db, workspaceId, projectId)) {
+        return c.json(apiError("not_found", "项目不存在"), 404);
+      }
+      return c.json(
+        { tasks: listCalendarTasks(db, projectId, from, to) },
+        200,
+      );
+    },
+  );
+
+  const JournalEntrySchema = z
+    .object({
+      id: z.string(),
+      entryDay: z.string(),
+      bodyMd: z.string(),
+      sortOrder: z.number().int(),
+      createdAt: z.string(),
+      updatedAt: z.string(),
+    })
+    .openapi("JournalEntry");
+
+  app.openapi(
+    createRoute({
+      method: "get",
+      path: "/api/v1/journal",
+      tags: ["随手记"],
+      summary: "某日池卡片",
+      request: {
+        query: z.object({
+          day: z.string().optional(),
+        }),
+      },
+      responses: {
+        200: {
+          description: "当天池",
+          content: {
+            "application/json": {
+              schema: z.object({
+                day: z.string(),
+                entries: z.array(JournalEntrySchema),
+                days: z.array(z.string()),
+              }),
+            },
+          },
+        },
+      },
+    }),
+    (c) => {
+      const { db, workspaceId } = getDb();
+      const day = c.req.valid("query").day || todayInShanghai();
+      return c.json(
+        {
+          day,
+          entries: listJournalByDay(db, workspaceId, day),
+          days: listJournalDays(db, workspaceId),
+        },
+        200,
+      );
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/api/v1/journal",
+      tags: ["随手记"],
+      summary: "新建随手记卡片",
+      request: {
+        body: {
+          content: {
+            "application/json": {
+              schema: z.object({
+                bodyMd: z.string().min(1),
+                entryDay: z.string().optional(),
+              }),
+            },
+          },
+        },
+      },
+      responses: {
+        201: {
+          description: "已创建",
+          content: {
+            "application/json": { schema: JournalEntrySchema },
+          },
+        },
+      },
+    }),
+    (c) => {
+      const body = c.req.valid("json");
+      const { db, workspaceId } = getDb();
+      const entry = createJournalEntry(
+        db,
+        workspaceId,
+        body.bodyMd.trim(),
+        body.entryDay || todayInShanghai(),
+      );
+      return c.json(entry, 201);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "delete",
+      path: "/api/v1/journal/entries/{entryId}",
+      tags: ["随手记"],
+      summary: "软删随手记",
+      request: {
+        params: z.object({ entryId: z.string() }),
+      },
+      responses: {
+        204: { description: "已删除" },
+        404: {
+          description: "不存在",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => {
+      const { entryId } = c.req.valid("param");
+      const { db, workspaceId } = getDb();
+      if (!softDeleteJournalEntry(db, workspaceId, entryId)) {
+        return c.json(apiError("not_found", "条目不存在"), 404);
+      }
+      return c.body(null, 204);
+    },
+  );
 
   app.doc("/api/v1/openapi.json", {
     openapi: "3.1.0",
     info: {
       title: "个人工作台 API",
-      version: "0.0.1",
-      description: "goosefs 工作台 REST（Phase 0 空壳）",
+      version: "0.2.0",
+      description: "goosefs 工作台 REST（Phase 2 项目/看板/任务）",
     },
   });
 

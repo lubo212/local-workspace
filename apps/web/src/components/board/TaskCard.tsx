@@ -1,0 +1,121 @@
+import { useDraggable } from "@dnd-kit/core";
+import { CSS } from "@dnd-kit/utilities";
+import { useState } from "react";
+import type {
+  BoardColumnDto,
+  BoardColumnKey,
+  LabelDto,
+  TaskDto,
+} from "@goosefs/types";
+import { PriorityIcon } from "../icons/PriorityIcon";
+import { StateIcon } from "../icons/StateIcon";
+import { StatusMenu } from "./StatusMenu";
+
+type Props = {
+  task: TaskDto;
+  columnKey: BoardColumnKey;
+  columns: BoardColumnDto[];
+  labelsById: Map<string, LabelDto>;
+  onOpen: (taskId: string) => void;
+  onChangeStatus: (taskId: string, columnId: string) => void;
+};
+
+export function TaskCard({
+  task,
+  columnKey,
+  columns,
+  labelsById,
+  onOpen,
+  onChangeStatus,
+}: Props) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const { attributes, listeners, setNodeRef, transform, isDragging } =
+    useDraggable({ id: task.id, data: { task } });
+
+  const style = {
+    transform: CSS.Translate.toString(transform),
+    opacity: isDragging ? 0.55 : 1,
+  };
+
+  const taskLabels = task.labelIds
+    .map((id) => labelsById.get(id))
+    .filter(Boolean) as LabelDto[];
+
+  const isOverdue =
+    !!task.dueAt &&
+    !task.completedAt &&
+    columnKey !== "cancelled" &&
+    new Date(task.dueAt).getTime() < Date.now();
+
+  return (
+    <article
+      ref={setNodeRef}
+      style={style}
+      className={`task-card${isDragging ? " is-dragging" : ""}${isOverdue ? " is-overdue" : ""}`}
+      {...listeners}
+      {...attributes}
+    >
+      <div className="task-card-top">
+        <button
+          type="button"
+          className="task-status-btn"
+          aria-label="更改状态"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            setMenuOpen((v) => !v);
+          }}
+        >
+          <StateIcon columnKey={columnKey} size={14} />
+        </button>
+        {menuOpen ? (
+          <div
+            className="task-status-popover"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <StatusMenu
+              columns={columns}
+              currentColumnId={task.columnId}
+              onSelect={(columnId) => onChangeStatus(task.id, columnId)}
+              onClose={() => setMenuOpen(false)}
+            />
+          </div>
+        ) : null}
+        <button
+          type="button"
+          className="task-card-title"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={() => onOpen(task.id)}
+        >
+          {task.title}
+        </button>
+      </div>
+      <div className="task-card-meta">
+        {task.priority !== "none" ? (
+          <span className="task-meta-chip" title="优先级">
+            <PriorityIcon priority={task.priority} size={13} />
+          </span>
+        ) : null}
+        {taskLabels.map((label) => (
+          <span key={label.id} className="task-label-chip" title={label.name}>
+            <span
+              className="task-label-dot"
+              style={{ background: label.color }}
+            />
+            {label.name}
+          </span>
+        ))}
+        {(task.childCount ?? 0) > 0 ? (
+          <span className="task-child-count">子 {task.childCount}</span>
+        ) : null}
+        {isOverdue ? (
+          <span className="task-overdue-badge">逾期</span>
+        ) : task.dueAt ? (
+          <span className="task-meta-chip">
+            截止 {task.dueAt.slice(0, 10)}
+          </span>
+        ) : null}
+      </div>
+    </article>
+  );
+}

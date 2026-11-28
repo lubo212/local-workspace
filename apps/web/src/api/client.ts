@@ -1,0 +1,91 @@
+import type {
+  BoardResponse,
+  CreateProjectBody,
+  CreateTaskBody,
+  MoveTaskBody,
+  PatchTaskBody,
+  ProjectDto,
+  TaskDto,
+  WorkspaceDto,
+  LabelDto,
+} from "@goosefs/types";
+
+export type JournalEntry = {
+  id: string;
+  entryDay: string;
+  bodyMd: string;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+  });
+  if (!res.ok) {
+    let message = `请求失败 (${res.status})`;
+    try {
+      const body = (await res.json()) as { error?: { message?: string } };
+      if (body.error?.message) message = body.error.message;
+    } catch {
+      /* ignore */
+    }
+    throw new Error(message);
+  }
+  if (res.status === 204) {
+    return undefined as T;
+  }
+  return (await res.json()) as T;
+}
+
+export const api = {
+  workspace: () => request<WorkspaceDto>("/api/v1/workspace"),
+  projects: () =>
+    request<{ projects: ProjectDto[] }>("/api/v1/projects").then(
+      (r) => r.projects,
+    ),
+  createProject: (body: CreateProjectBody) =>
+    request<ProjectDto>("/api/v1/projects", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  board: (projectId: string) =>
+    request<BoardResponse>(`/api/v1/projects/${projectId}/board`),
+  calendar: (projectId: string, from: string, to: string) =>
+    request<{ tasks: TaskDto[] }>(
+      `/api/v1/projects/${projectId}/calendar?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
+    ).then((r) => r.tasks),
+  createTask: (projectId: string, body: CreateTaskBody) =>
+    request<TaskDto>(`/api/v1/projects/${projectId}/tasks`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  patchTask: (taskId: string, body: PatchTaskBody) =>
+    request<TaskDto>(`/api/v1/tasks/${taskId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  moveTask: (taskId: string, body: MoveTaskBody) =>
+    request<TaskDto>(`/api/v1/tasks/${taskId}/move`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  labels: () =>
+    request<{ labels: LabelDto[] }>("/api/v1/labels").then((r) => r.labels),
+  journal: (day?: string) =>
+    request<{ day: string; entries: JournalEntry[]; days: string[] }>(
+      `/api/v1/journal${day ? `?day=${encodeURIComponent(day)}` : ""}`,
+    ),
+  createJournal: (body: { bodyMd: string; entryDay?: string }) =>
+    request<JournalEntry>("/api/v1/journal", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  deleteJournal: (entryId: string) =>
+    request<void>(`/api/v1/journal/entries/${entryId}`, { method: "DELETE" }),
+};

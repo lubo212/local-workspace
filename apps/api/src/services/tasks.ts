@@ -1,0 +1,320 @@
+import {
+  boardColumns,
+  taskActivities,
+  taskLabels,
+  tasks,
+  type WorkbenchDb,
+} from "@goosefs/db";
+import type {
+  CreateTaskBody,
+  MoveTaskBody,
+  PatchTaskBody,
+  TaskDto,
+} from "@goosefs/types";
+import { and, eq, isNull } from "drizzle-orm";
+import {
+  getTaskRow,
+  loadTaskLabelMap,
+  mapTask,
+  nextSortInColumn,
+} from "./board.js";
+import { newId, nowIso } from "../lib/util.js";
+
+function appendActivity(
+  db: WorkbenchDb,
+  taskId: string,
+  action: string,
+  field: string | null,
+  oldValue: string | null,
+  newValue: string | null,
+): void {
+  db.insert(taskActivities)
+    .values({
+      id: newId(),
+      taskId,
+      actorUserId: null,
+      action,
+      field,
+      oldValue,
+      newValue,
+      createdAt: nowIso(),
+    })
+    .run();
+}
+
+function replaceLabels(
+  db: WorkbenchDb,
+  taskId: string,
+  labelIds: string[],
+): void {
+  db.delete(taskLabels).where(eq(taskLabels.taskId, taskId)).run();
+  const createdAt = nowIso();
+  if (labelIds.length === 0) return;
+  db.insert(taskLabels)
+    .values(labelIds.map((labelId) => ({ taskId, labelId, createdAt })))
+    .run();
+}
+
+function toTaskDto(db: WorkbenchDb, taskId: string): TaskDto | null {
+  const row = getTaskRow(db, taskId);
+  if (!row) return null;
+  const labelMap = loadTaskLabelMap(db, [taskId]);
+  const children = db
+    .select()
+    .from(tasks)
+    .where(and(eq(tasks.parentId, taskId), isNull(tasks.deletedAt)))
+    .all();
+  return mapTask(row, labelMap.get(taskId) ?? [], children.length);
+}
+
+function applyCompletedAt(
+  columnKey: string | undefined,
+  prevColumnKey: string | undefined,
+  prevCompletedAt: string | null,
+): string | null {
+  if (columnKey === "done") {
+    if (prevColumnKey === "done") return prevCompletedAt;
+    return nowIso();
+  }
+  if (prevColumnKey === "done" && columnKey && columnKey !== "done") {
+    return null;
+  }
+  return prevCompletedAt;
+}
+
+function columnKeyById(db: WorkbenchDb, columnId: string): string | undefined {
+  return db.select().from(boardColumns).where(eq(boardColumns.id, columnId)).get()
+    ?.key;
+}
+
+export function createTask(
+  db: WorkbenchDb,
+  projectId: string,
+  defaultTodoColumnId: string,
+  body: CreateTaskBody,
+): TaskDto {
+  const parentId = body.parentId ?? null;
+  let depth = 0;
+  if (parentId) {
+    const parent = getTaskRow(db, parentId);
+    if (!parent || parent.projectId !== projectId) {
+      throw Object.assign(new Error("父任务不存在"), { status: 400 });
+    }
+    if (parent.depth >= 4) {
+      throw Object.assign(new Error("子任务深度不能超过 5 层"), { status: 400 });
+    }
+    depth = parent.depth + 1;
+  }
+
+  const columnId = body.columnId ?? defaultTodoColumnId;
+  const col = db
+    .select()
+    .from(boardColumns)
+    .where(eq(boardColumns.id, columnId))
+    .get();
+  if (!col) {
+    throw Object.assign(new Error("看板列不存在"), { status: 400 });
+  }
+
+  const createdAt = nowIso();
+  const taskId = newId();
+  const sortOrder = nextSortInColumn(db, projectId, columnId);
+  const completedAt =
+    col.key === "done" ? createdAt : null;
+
+  db.insert(tasks)
+    .values({
+      id: taskId,
+      projectId,
+      parentId,
+      columnId,
+      title: body.title.trim(),
+      descriptionMd: body.descriptionMd ?? "",
+      priority: body.priority ?? "none",
+      startAt: body.startAt ?? null,
+      dueAt: body.dueAt ?? null,
+      taskType: "human",
+      depth,
+      sortOrder,
+      completedAt,
+      createdAt,
+      updatedAt: createdAt,
+    })
+    .run();
+
+  if (body.labelIds?.length) {
+    replaceLabels(db, taskId, body.labelIds);
+  }
+
+  appendActivity(db, taskId, "created", null, null, body.title.trim());
+
+  const dto = toTaskDto(db, taskId);
+  if (!dto) throw new Error("创建后读取失败");
+  return dto;
+}
+
+export function moveTask(
+  db: WorkbenchDb,
+  taskId: string,
+  body: MoveTaskBody,
+): TaskDto {
+  const row = getTaskRow(db, taskId);
+  if (!row) {
+    throw Object.assign(new Error("任务不存在"), { status: 404 });
+  }
+
+  const nextColumnId = body.columnId ?? row.columnId;
+  const prevKey = columnKeyById(db, row.columnId);
+  const nextKey = columnKeyById(db, nextColumnId);
+  if (!nextKey) {
+    throw Object.assign(new Error("看板列不存在"), { status: 400 });
+  }
+
+  let nextParentId = body.parentId === undefined ? row.parentId : body.parentId;
+  let nextDepth = row.depth;
+
+  if (body.parentId !== undefined) {
+    if (body.parentId === null) {
+      nextParentId = null;
+      nextDepth = 0;
+    } else {
+      const parent = getTaskRow(db, body.parentId);
+      if (!parent || parent.projectId !== row.projectId) {
+        throw Object.assign(new Error("父任务不存在"), { status: 400 });
+      }
+      if (parent.depth >= 4) {
+        throw Object.assign(new Error("子任务深度不能超过 5 层"), {
+          status: 400,
+        });
+      }
+      nextParentId = parent.id;
+      nextDepth = parent.depth + 1;
+    }
+  }
+
+  const sortOrder =
+    body.sortOrder ??
+    (nextColumnId !== row.columnId
+      ? nextSortInColumn(db, row.projectId, nextColumnId)
+      : row.sortOrder);
+
+  const completedAt = applyCompletedAt(nextKey, prevKey, row.completedAt);
+  const updatedAt = nowIso();
+
+  db.update(tasks)
+    .set({
+      columnId: nextColumnId,
+      parentId: nextParentId,
+      depth: nextDepth,
+      sortOrder,
+      completedAt,
+      updatedAt,
+    })
+    .where(eq(tasks.id, taskId))
+    .run();
+
+  if (nextColumnId !== row.columnId) {
+    appendActivity(
+      db,
+      taskId,
+      "moved",
+      "status",
+      prevKey ?? null,
+      nextKey,
+    );
+  }
+  if (completedAt !== row.completedAt) {
+    appendActivity(
+      db,
+      taskId,
+      "updated",
+      "completed_at",
+      row.completedAt,
+      completedAt,
+    );
+  }
+
+  const dto = toTaskDto(db, taskId);
+  if (!dto) throw new Error("移动后读取失败");
+  return dto;
+}
+
+export function patchTask(
+  db: WorkbenchDb,
+  taskId: string,
+  body: PatchTaskBody,
+): TaskDto {
+  const row = getTaskRow(db, taskId);
+  if (!row) {
+    throw Object.assign(new Error("任务不存在"), { status: 404 });
+  }
+
+  if (body.columnId && body.columnId !== row.columnId) {
+    moveTask(db, taskId, { columnId: body.columnId });
+  }
+
+  const fresh = getTaskRow(db, taskId)!;
+  const updates: Partial<typeof tasks.$inferInsert> = {
+    updatedAt: nowIso(),
+  };
+
+  const logField = (field: string, oldValue: string | null, newValue: string | null) => {
+    if (oldValue !== newValue) {
+      appendActivity(db, taskId, "updated", field, oldValue, newValue);
+    }
+  };
+
+  if (body.title !== undefined && body.title.trim() !== fresh.title) {
+    logField("title", fresh.title, body.title.trim());
+    updates.title = body.title.trim();
+  }
+  if (
+    body.descriptionMd !== undefined &&
+    body.descriptionMd !== fresh.descriptionMd
+  ) {
+    logField("description_md", fresh.descriptionMd, body.descriptionMd);
+    updates.descriptionMd = body.descriptionMd;
+  }
+  if (body.priority !== undefined && body.priority !== fresh.priority) {
+    logField("priority", fresh.priority, body.priority);
+    updates.priority = body.priority;
+  }
+  if (body.startAt !== undefined && body.startAt !== fresh.startAt) {
+    logField("start_at", fresh.startAt, body.startAt);
+    updates.startAt = body.startAt;
+  }
+  if (body.dueAt !== undefined && body.dueAt !== fresh.dueAt) {
+    logField("due_at", fresh.dueAt, body.dueAt);
+    updates.dueAt = body.dueAt;
+  }
+  if (body.parentId !== undefined) {
+    moveTask(db, taskId, { parentId: body.parentId });
+  }
+
+  db.update(tasks).set(updates).where(eq(tasks.id, taskId)).run();
+
+  if (body.labelIds) {
+    const prev = loadTaskLabelMap(db, [taskId]).get(taskId) ?? [];
+    const next = [...body.labelIds].sort();
+    const prevSorted = [...prev].sort();
+    if (prevSorted.join(",") !== next.join(",")) {
+      replaceLabels(db, taskId, body.labelIds);
+      appendActivity(
+        db,
+        taskId,
+        "updated",
+        "labels",
+        prevSorted.join(","),
+        next.join(","),
+      );
+    }
+  }
+
+  const dto = toTaskDto(db, taskId);
+  if (!dto) throw new Error("更新后读取失败");
+  return dto;
+}
+
+export function getTask(db: WorkbenchDb, taskId: string): TaskDto | null {
+  return toTaskDto(db, taskId);
+}

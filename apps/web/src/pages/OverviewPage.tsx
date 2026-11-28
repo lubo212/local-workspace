@@ -1,34 +1,36 @@
 import { Link } from "react-router-dom";
 import { UI_COPY } from "@goosefs/types";
 import { ACCENT_PRIMARY } from "@goosefs/ui";
-import {
-  DEFAULT_PROJECT_ID,
-  DEFAULT_WORKSPACE,
-  DEMO_PROJECTS,
-} from "../data/workspace";
+import { useProjects } from "../hooks/useProjects";
 import { MainHeader } from "../layout/MainHeader";
 
 export function OverviewPage() {
+  const { projects } = useProjects();
+  const first = projects[0];
+
   return (
     <>
-          <MainHeader items={[{ label: UI_COPY.overview }]} />
+      <MainHeader items={[{ label: UI_COPY.overview }]} />
       <div className="page-body">
         <section className="overview-hero">
-          <p className="overview-kicker">{DEFAULT_WORKSPACE.name}</p>
+          <p className="overview-kicker">{UI_COPY.defaultWorkspace}</p>
           <h1 className="overview-brand">{UI_COPY.brandWordmark}</h1>
           <p className="overview-tagline">
-            {UI_COPY.productName} · Plane-light 壳层（Phase 1）
+            {UI_COPY.productName} · 看板 / 日历 / 随手记
           </p>
           <p className="overview-copy">
-            侧栏导航、面包屑与看板/日历切换已就绪。项目与任务数据将在后续阶段接通。
+            远端 API + SQLite 为真相源。可拖拽改状态、列内新建、查看日历与当天池随手记。
           </p>
           <div className="overview-actions">
-            <Link
-              className="btn-primary"
-              to={`/projects/${DEFAULT_PROJECT_ID}/board`}
-            >
-              打开 {DEMO_PROJECTS[0]!.name} 看板
-            </Link>
+            {first ? (
+              <Link className="btn-primary" to={`/projects/${first.id}/board`}>
+                打开 {first.name} 看板
+              </Link>
+            ) : (
+              <Link className="btn-primary" to="/projects">
+                进入项目
+              </Link>
+            )}
             <Link className="btn-ghost" to="/journal">
               {UI_COPY.journal}
             </Link>
