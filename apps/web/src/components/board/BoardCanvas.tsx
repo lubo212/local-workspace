@@ -29,8 +29,10 @@ type Props = {
 
 type PanelState =
   | { mode: "edit"; taskId: string }
-  | { mode: "create"; draft: TaskDraft }
+  | { mode: "create"; draft: TaskDraft; session: number }
   | null;
+
+let createSessionSeq = 0;
 
 function emptyDraft(columnId: string): TaskDraft {
   return {
@@ -158,7 +160,9 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
 
   const onConfirmCreate = async (draft: TaskDraft) => {
     const trimmed = draft.title.trim();
-    if (!trimmed) return;
+    if (!trimmed) {
+      throw new Error("请填写工作项标题");
+    }
     const created = await api.createTask(board.project.id, {
       title: trimmed,
       columnId: draft.columnId,
@@ -169,6 +173,12 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
       labelIds: draft.labelIds,
     });
     upsertTask(created);
+    // Refresh board so sort/labels stay consistent with server
+    try {
+      onBoardChange(await api.board(board.project.id));
+    } catch {
+      /* local upsert already applied */
+    }
     setPanel(null);
   };
 
@@ -200,7 +210,11 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
               columns={board.columns}
               labelsById={labelsById}
               onCreateWorkItem={(columnId) =>
-                setPanel({ mode: "create", draft: emptyDraft(columnId) })
+                setPanel({
+                  mode: "create",
+                  draft: emptyDraft(columnId),
+                  session: ++createSessionSeq,
+                })
               }
               onOpenTask={(taskId) => setPanel({ mode: "edit", taskId })}
               onChangeStatus={(taskId, columnId) =>
@@ -218,13 +232,28 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
 
       {panel ? (
         <TaskDetailDrawer
+          key={
+            panel.mode === "create"
+              ? `create-${panel.session}`
+              : `edit-${panel.taskId}`
+          }
           mode={panel.mode}
           task={selectedTask}
           draft={panel.mode === "create" ? panel.draft : null}
           columns={board.columns}
           labels={board.labels}
           onClose={() => setPanel(null)}
-          onDraftChange={(draft) => setPanel({ mode: "create", draft })}
+          onDraftChange={(patch) =>
+            setPanel((prev) =>
+              prev?.mode === "create"
+                ? {
+                    mode: "create",
+                    session: prev.session,
+                    draft: { ...prev.draft, ...patch },
+                  }
+                : prev,
+            )
+          }
           onConfirmCreate={onConfirmCreate}
           onConfirmSave={async () => setPanel(null)}
           onPatch={onPatch}
