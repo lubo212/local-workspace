@@ -1,6 +1,5 @@
 import {
   boardColumns,
-  taskActivities,
   taskLabels,
   tasks,
   type WorkbenchDb,
@@ -12,6 +11,7 @@ import type {
   TaskDto,
 } from "@goosefs/types";
 import { and, eq, isNull } from "drizzle-orm";
+import { appendActivity } from "./activity.js";
 import {
   getTaskRow,
   loadTaskLabelMap,
@@ -19,28 +19,6 @@ import {
   nextSortInColumn,
 } from "./board.js";
 import { newId, nowIso } from "../lib/util.js";
-
-function appendActivity(
-  db: WorkbenchDb,
-  taskId: string,
-  action: string,
-  field: string | null,
-  oldValue: string | null,
-  newValue: string | null,
-): void {
-  db.insert(taskActivities)
-    .values({
-      id: newId(),
-      taskId,
-      actorUserId: null,
-      action,
-      field,
-      oldValue,
-      newValue,
-      createdAt: nowIso(),
-    })
-    .run();
-}
 
 function replaceLabels(
   db: WorkbenchDb,

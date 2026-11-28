@@ -1,12 +1,16 @@
 import type {
   BoardResponse,
+  CreateCommentBody,
   CreateLabelBody,
   CreateProjectBody,
   CreateTaskBody,
   MoveTaskBody,
+  PatchCommentBody,
   PatchLabelBody,
   PatchTaskBody,
   ProjectDto,
+  TaskActivityDto,
+  TaskCommentDto,
   TaskDto,
   WorkspaceDto,
   LabelDto,
@@ -110,4 +114,39 @@ export const api = {
     }),
   deleteJournal: (entryId: string) =>
     request<void>(`/api/v1/journal/entries/${entryId}`, { method: "DELETE" }),
+  activities: (taskId: string, order: "asc" | "desc" = "desc") =>
+    request<{ activities: TaskActivityDto[] }>(
+      `/api/v1/tasks/${taskId}/activities?order=${order}`,
+    ).then((r) => r.activities),
+  comments: (taskId: string) =>
+    request<{ comments: TaskCommentDto[] }>(
+      `/api/v1/tasks/${taskId}/comments`,
+    ).then((r) => r.comments),
+  createComment: (taskId: string, body: CreateCommentBody) =>
+    request<TaskCommentDto>(`/api/v1/tasks/${taskId}/comments`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  patchComment: (taskId: string, commentId: string, body: PatchCommentBody) =>
+    request<TaskCommentDto>(
+      `/api/v1/tasks/${taskId}/comments/${commentId}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(body),
+      },
+    ),
+  deleteComment: (taskId: string, commentId: string) =>
+    request<void>(`/api/v1/tasks/${taskId}/comments/${commentId}`, {
+      method: "DELETE",
+    }),
+  addReaction: (taskId: string, commentId: string, emoji: string) =>
+    request<TaskCommentDto>(
+      `/api/v1/tasks/${taskId}/comments/${commentId}/reactions/${encodeURIComponent(emoji)}`,
+      { method: "PUT" },
+    ),
+  removeReaction: (taskId: string, commentId: string, emoji: string) =>
+    request<TaskCommentDto>(
+      `/api/v1/tasks/${taskId}/comments/${commentId}/reactions/${encodeURIComponent(emoji)}`,
+      { method: "DELETE" },
+    ),
 };
