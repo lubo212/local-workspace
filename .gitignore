@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.turbo/
+tmp/
+*.sqlite
+*.sqlite-*
+.env
+.env.local
+.DS_Store
+coverage/
+*.log
+.vite/
+refs/
+apps/desktop/

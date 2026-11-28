@@ -1,0 +1,68 @@
+openapi: 3.1.0
+info:
+  title: 个人工作台 API
+  description: goosefs 工作台 REST 契约（Phase 0 空壳；后续按域补齐）
+  version: 0.0.1
+servers:
+  - url: /api/v1
+paths:
+  /health:
+    get:
+      operationId: getHealth
+      summary: 健康检查
+      tags: [系统]
+      responses:
+        "200":
+          description: 服务正常
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, message]
+                properties:
+                  status:
+                    type: string
+                    example: ok
+                  message:
+                    type: string
+                    example: 服务正常
+  /workspace:
+    get:
+      operationId: getWorkspace
+      summary: 获取默认工作区
+      tags: [工作区]
+      responses:
+        "501":
+          description: Phase 0 占位，尚未实现
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+components:
+  schemas:
+    ApiError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            details: {}
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+tags:
+  - name: 系统
+  - name: 工作区
+  - name: 项目
+  - name: 任务
+  - name: 标签
+  - name: 日记
+  - name: 同步

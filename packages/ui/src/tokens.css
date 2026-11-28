@@ -1,0 +1,33 @@
+/**
+ * Plane 默认 light 色板（强调色 #006399）
+ * 禁止依赖 @makeplane/propel；仅对齐观感 token。
+ */
+:root {
+  --bg-canvas: #f5f5f6;
+  --bg-surface: #ffffff;
+  --bg-surface-2: #f7f7f8;
+  --text-primary: #1d1f20;
+  --text-secondary: #4e5355;
+  --border-subtle: #eaebeb;
+  --accent-primary: #006399;
+  --accent-primary-hover: #005280;
+  --danger-overdue: #c0392b;
+
+  --priority-urgent: #e5484d;
+  --priority-high: #f76b15;
+  --priority-medium: #f5d90a;
+  --priority-low: #30a46c;
+  --priority-none: #8b8d8f;
+
+  --sidebar-width: 240px;
+  --font-sans: "Inter", "PingFang SC", "Noto Sans SC", "Segoe UI", sans-serif;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-sans);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+}
