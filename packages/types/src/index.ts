@@ -17,10 +17,11 @@ export const UI_COPY = {
   productName: "个人工作台",
   brandWordmark: "Goose",
   defaultWorkspace: "默认工作区",
-  newWorkItem: "+ 新工作项",
+  /** 与 Lucide Plus 搭配，勿再带文字 “+” */
+  newWorkItem: "新工作项",
   board: "看板",
   calendar: "日历",
-  journal: "随手记",
+  journal: "我的日记",
   projects: "项目",
   settings: "设置",
   labels: "标签",
@@ -34,4 +35,7 @@ export const UI_COPY = {
   edited: "已编辑",
   today: "今天",
   overview: "概览",
+  confirm: "确定",
+  deleteProject: "删除项目",
+  deleteTask: "删除工作项",
 } as const;

@@ -121,6 +121,17 @@ export function Sidebar({ collapsed, onToggleCollapsed }: Props) {
           <Settings size={16} aria-hidden />
           {!collapsed ? <span>{UI_COPY.settings}</span> : null}
         </NavLink>
+        {!collapsed ? (
+          <NavLink
+            to="/settings/labels"
+            className={({ isActive }) =>
+              `nav-item nav-item-sub${isActive ? " is-active" : ""}`
+            }
+            title={UI_COPY.labels}
+          >
+            <span>{UI_COPY.labels}</span>
+          </NavLink>
+        ) : null}
       </div>
     </aside>
   );

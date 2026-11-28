@@ -318,3 +318,15 @@ export function patchTask(
 export function getTask(db: WorkbenchDb, taskId: string): TaskDto | null {
   return toTaskDto(db, taskId);
 }
+
+export function softDeleteTask(db: WorkbenchDb, taskId: string): boolean {
+  const row = getTaskRow(db, taskId);
+  if (!row) return false;
+  const deletedAt = nowIso();
+  db.update(tasks)
+    .set({ deletedAt, updatedAt: deletedAt })
+    .where(eq(tasks.id, taskId))
+    .run();
+  appendActivity(db, taskId, "deleted", null, null, null);
+  return true;
+}

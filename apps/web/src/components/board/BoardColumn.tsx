@@ -6,7 +6,7 @@ import type {
   TaskDto,
 } from "@goosefs/types";
 import { StateIcon } from "../icons/StateIcon";
-import { QuickAdd } from "./QuickAdd";
+import { CreateWorkItemTrigger } from "./CreateWorkItemTrigger";
 import { TaskCard } from "./TaskCard";
 
 type Props = {
@@ -14,7 +14,7 @@ type Props = {
   tasks: TaskDto[];
   columns: BoardColumnDto[];
   labelsById: Map<string, LabelDto>;
-  onQuickAdd: (columnId: string, title: string) => Promise<void>;
+  onCreateWorkItem: (columnId: string) => void;
   onOpenTask: (taskId: string) => void;
   onChangeStatus: (taskId: string, columnId: string) => void;
 };
@@ -24,7 +24,7 @@ export function BoardColumnView({
   tasks,
   columns,
   labelsById,
-  onQuickAdd,
+  onCreateWorkItem,
   onOpenTask,
   onChangeStatus,
 }: Props) {
@@ -52,10 +52,8 @@ export function BoardColumnView({
             onChangeStatus={onChangeStatus}
           />
         ))}
+        <CreateWorkItemTrigger onClick={() => onCreateWorkItem(column.id)} />
       </div>
-      <footer className="board-column-footer">
-        <QuickAdd onSubmit={(title) => onQuickAdd(column.id, title)} />
-      </footer>
     </section>
   );
 }
