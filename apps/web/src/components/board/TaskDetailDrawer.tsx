@@ -195,9 +195,10 @@ export function TaskDetailDrawer({
       <div className="task-drawer-body">
         <input
           id={titleInputId}
-          className="task-drawer-title"
+          className={`task-drawer-title${error && !title.trim() ? " is-invalid" : ""}`}
           value={title}
           placeholder="工作项标题"
+          aria-invalid={!!error && !title.trim()}
           onChange={(e) => {
             setTitle(e.target.value);
             if (error) setError(null);
