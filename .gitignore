@@ -4,6 +4,7 @@ dist/
 tmp/
 *.sqlite
 *.sqlite-*
+*.tsbuildinfo
 .env
 .env.local
 .DS_Store
