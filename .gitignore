@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.turbo/
+tmp/
+*.sqlite
+*.sqlite-*
+*.tsbuildinfo
+.env
+.env.local
+.DS_Store
+coverage/
+*.log
+.vite/
+refs/
+apps/desktop/
