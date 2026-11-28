@@ -87,6 +87,19 @@ function columnKeyById(db: WorkbenchDb, columnId: string): string | undefined {
     ?.key;
 }
 
+/** Compare calendar days (YYYY-MM-DD prefix); due must be >= start when both set. */
+function assertDueNotBeforeStart(
+  startAt: string | null | undefined,
+  dueAt: string | null | undefined,
+): void {
+  if (!startAt || !dueAt) return;
+  const startDay = startAt.slice(0, 10);
+  const dueDay = dueAt.slice(0, 10);
+  if (dueDay < startDay) {
+    throw Object.assign(new Error("到期日不能早于开始日期"), { status: 400 });
+  }
+}
+
 export function createTask(
   db: WorkbenchDb,
   projectId: string,
@@ -115,6 +128,8 @@ export function createTask(
   if (!col) {
     throw Object.assign(new Error("看板列不存在"), { status: 400 });
   }
+
+  assertDueNotBeforeStart(body.startAt, body.dueAt);
 
   const createdAt = nowIso();
   const taskId = newId();
@@ -254,6 +269,11 @@ export function patchTask(
   }
 
   const fresh = getTaskRow(db, taskId)!;
+  const nextStart =
+    body.startAt !== undefined ? body.startAt : fresh.startAt;
+  const nextDue = body.dueAt !== undefined ? body.dueAt : fresh.dueAt;
+  assertDueNotBeforeStart(nextStart, nextDue);
+
   const updates: Partial<typeof tasks.$inferInsert> = {
     updatedAt: nowIso(),
   };
