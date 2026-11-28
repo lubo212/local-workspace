@@ -2,6 +2,7 @@ import { z } from "zod";
 
 export * from "./enums.js";
 export * from "./dto.js";
+export * from "./time.js";
 
 export const ApiErrorSchema = z.object({
   error: z.object({

@@ -1,4 +1,5 @@
 import { journalEntries, type WorkbenchDb } from "@goosefs/db";
+import { calendarDayInShanghai } from "@goosefs/types";
 import { and, asc, desc, eq, isNull } from "drizzle-orm";
 import { newId, nowIso } from "../lib/util.js";
 
@@ -140,10 +141,5 @@ export function softDeleteJournalEntry(
 
 /** Asia/Shanghai calendar day YYYY-MM-DD */
 export function todayInShanghai(now = new Date()): string {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(now);
+  return calendarDayInShanghai(now);
 }

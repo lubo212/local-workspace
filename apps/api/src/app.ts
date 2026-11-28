@@ -608,7 +608,10 @@ export function createApp() {
           overdue: z
             .enum(["true", "false", "1", "0"])
             .optional()
-            .openapi({ description: "仅逾期：due_at < now 且未完成，排除取消列" }),
+            .openapi({
+              description:
+                "仅逾期：Asia/Shanghai 日历日 due < 今天，且未完成、排除取消列（到期日当天不算逾期）",
+            }),
           project_id: z.string().optional(),
           label_id: z.string().optional(),
           priority: TaskPrioritySchema.optional(),

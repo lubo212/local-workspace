@@ -50,8 +50,16 @@ export function TaskActivityComments({ taskId, tab, refreshToken = 0 }: Props) {
     void load();
   }, [load, refreshToken]);
 
+  const byCreatedAsc = (a: { createdAt: string }, b: { createdAt: string }) =>
+    a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0;
+
+  // 评论正序：旧在上、新在下（与底部输入框对齐）
   const topLevel = useMemo(
-    () => comments.filter((c) => c.parentId === null),
+    () =>
+      comments
+        .filter((c) => c.parentId === null)
+        .slice()
+        .sort(byCreatedAsc),
     [comments],
   );
   const repliesByParent = useMemo(() => {
@@ -62,6 +70,7 @@ export function TaskActivityComments({ taskId, tab, refreshToken = 0 }: Props) {
       list.push(c);
       map.set(c.parentId, list);
     }
+    for (const [, list] of map) list.sort(byCreatedAsc);
     return map;
   }, [comments]);
 
@@ -81,7 +90,7 @@ export function TaskActivityComments({ taskId, tab, refreshToken = 0 }: Props) {
         comment,
       })),
     ];
-    items.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+    items.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
     return items;
   }, [activities, topLevel]);
 
