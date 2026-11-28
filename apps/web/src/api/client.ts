@@ -1,8 +1,10 @@
 import type {
   BoardResponse,
+  CreateLabelBody,
   CreateProjectBody,
   CreateTaskBody,
   MoveTaskBody,
+  PatchLabelBody,
   PatchTaskBody,
   ProjectDto,
   TaskDto,
@@ -81,6 +83,18 @@ export const api = {
     }),
   labels: () =>
     request<{ labels: LabelDto[] }>("/api/v1/labels").then((r) => r.labels),
+  createLabel: (body: CreateLabelBody) =>
+    request<LabelDto>("/api/v1/labels", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  patchLabel: (labelId: string, body: PatchLabelBody) =>
+    request<LabelDto>(`/api/v1/labels/${labelId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  deleteLabel: (labelId: string) =>
+    request<void>(`/api/v1/labels/${labelId}`, { method: "DELETE" }),
   journal: (day?: string) =>
     request<{
       day: string | null;

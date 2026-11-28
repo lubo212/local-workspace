@@ -3,9 +3,11 @@ import { Scalar } from "@scalar/hono-api-reference";
 import { projects, workspaces } from "@goosefs/db";
 import {
   BoardColumnKeySchema,
+  CreateLabelBodySchema,
   CreateProjectBodySchema,
   CreateTaskBodySchema,
   MoveTaskBodySchema,
+  PatchLabelBodySchema,
   PatchTaskBodySchema,
   TaskPrioritySchema,
   UI_COPY,
@@ -30,6 +32,7 @@ import {
   softDeleteJournalEntry,
   todayInShanghai,
 } from "./services/journal.js";
+import { createLabel, deleteLabel, patchLabel } from "./services/labels.js";
 import {
   createTask,
   getTask,
@@ -550,6 +553,124 @@ export function createApp() {
     (c) => {
       const { db, workspaceId } = getDb();
       return c.json({ labels: listLabels(db, workspaceId) }, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/api/v1/labels",
+      tags: ["标签"],
+      summary: "新建标签",
+      request: {
+        body: {
+          content: {
+            "application/json": { schema: CreateLabelBodySchema },
+          },
+        },
+      },
+      responses: {
+        201: {
+          description: "已创建",
+          content: { "application/json": { schema: LabelSchema } },
+        },
+        400: {
+          description: "参数错误",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => {
+      const body = c.req.valid("json");
+      const { db, workspaceId } = getDb();
+      try {
+        const label = createLabel(db, workspaceId, {
+          name: body.name,
+          color: body.color ?? "#6b7280",
+        });
+        return c.json(label, 201);
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : "创建标签失败";
+        return c.json(badRequest(message), 400);
+      }
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "patch",
+      path: "/api/v1/labels/{labelId}",
+      tags: ["标签"],
+      summary: "更新标签（改名/改色，关联工作项按 id 即时反映）",
+      request: {
+        params: z.object({ labelId: z.string() }),
+        body: {
+          content: {
+            "application/json": { schema: PatchLabelBodySchema },
+          },
+        },
+      },
+      responses: {
+        200: {
+          description: "已更新",
+          content: { "application/json": { schema: LabelSchema } },
+        },
+        400: {
+          description: "参数错误",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+        404: {
+          description: "不存在",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => {
+      const { labelId } = c.req.valid("param");
+      const body = c.req.valid("json");
+      const { db, workspaceId } = getDb();
+      try {
+        return c.json(patchLabel(db, workspaceId, labelId, body), 200);
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && "status" in err
+            ? (err as { status: number }).status
+            : 400;
+        const message =
+          err instanceof Error ? err.message : "更新标签失败";
+        if (status === 404) {
+          return c.json(notFound(message), 404);
+        }
+        return c.json(badRequest(message), 400);
+      }
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "delete",
+      path: "/api/v1/labels/{labelId}",
+      tags: ["标签"],
+      summary: "删除标签（解除所有工作项关联后软删）",
+      request: {
+        params: z.object({ labelId: z.string() }),
+      },
+      responses: {
+        204: { description: "已删除" },
+        404: {
+          description: "不存在",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => {
+      const { labelId } = c.req.valid("param");
+      const { db, workspaceId } = getDb();
+      if (!deleteLabel(db, workspaceId, labelId)) {
+        return c.json(apiError("not_found", "标签不存在"), 404);
+      }
+      return c.body(null, 204);
     },
   );
 

@@ -13,6 +13,18 @@ export const LabelDtoSchema = z.object({
 });
 export type LabelDto = z.infer<typeof LabelDtoSchema>;
 
+export const CreateLabelBodySchema = z.object({
+  name: z.string().min(1).max(80),
+  color: z.string().min(1).max(32).optional(),
+});
+export type CreateLabelBody = z.infer<typeof CreateLabelBodySchema>;
+
+export const PatchLabelBodySchema = z.object({
+  name: z.string().min(1).max(80).optional(),
+  color: z.string().min(1).max(32).optional(),
+});
+export type PatchLabelBody = z.infer<typeof PatchLabelBodySchema>;
+
 export const ProjectDtoSchema = z.object({
   id: z.string(),
   name: z.string(),
