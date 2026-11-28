@@ -1,79 +1,35 @@
-import { NavLink, Route, Routes } from "react-router-dom";
-import { BOARD_COLUMN_SEED, UI_COPY } from "@goosefs/types";
+import { Navigate, Route, Routes, useParams } from "react-router-dom";
+import { AppShell } from "./layout/AppShell";
+import { OverviewPage } from "./pages/OverviewPage";
+import { ProjectsPage } from "./pages/ProjectsPage";
+import { ProjectBoardPage } from "./pages/ProjectBoardPage";
+import { ProjectCalendarPage } from "./pages/ProjectCalendarPage";
+import { JournalPage } from "./pages/JournalPage";
+import { SettingsPage } from "./pages/SettingsPage";
 
-function Placeholder({ title, body }: { title: string; body: string }) {
-  return (
-    <main className="main">
-      <h1>{title}</h1>
-      <p>{body}</p>
-      <span className="phase-badge">Phase 0 · 工程骨架</span>
-    </main>
-  );
-}
-
-function HomePage() {
-  return (
-    <main className="main">
-      <h1>{UI_COPY.productName}</h1>
-      <p>
-        轻量单人工作台骨架已就绪。后续阶段将补齐侧栏壳、五列看板、任务详情与随手记。
-      </p>
-      <div className="columns-preview" aria-label="默认看板列">
-        {BOARD_COLUMN_SEED.map((col) => (
-          <span key={col.key} className="column-chip">
-            {col.name}
-          </span>
-        ))}
-      </div>
-      <span className="phase-badge">Phase 0 · 工程骨架</span>
-    </main>
-  );
+function ProjectIdRedirect() {
+  const { projectId } = useParams();
+  return <Navigate to={`/projects/${projectId}/board`} replace />;
 }
 
 export function App() {
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <div className="brand">{UI_COPY.productName}</div>
-        <nav className="nav">
-          <NavLink to="/" end>
-            概览
-          </NavLink>
-          <NavLink to="/projects">{UI_COPY.projects}</NavLink>
-          <NavLink to="/journal">{UI_COPY.journal}</NavLink>
-          <NavLink to="/settings">{UI_COPY.settings}</NavLink>
-        </nav>
-      </aside>
+    <AppShell>
       <Routes>
-        <Route path="/" element={<HomePage />} />
+        <Route path="/" element={<OverviewPage />} />
+        <Route path="/projects" element={<ProjectsPage />} />
+        <Route path="/projects/:projectId/board" element={<ProjectBoardPage />} />
         <Route
-          path="/projects"
-          element={
-            <Placeholder
-              title={UI_COPY.projects}
-              body="项目列表与看板将在 Phase 1–2 实现。"
-            />
-          }
+          path="/projects/:projectId/calendar"
+          element={<ProjectCalendarPage />}
         />
-        <Route
-          path="/journal"
-          element={
-            <Placeholder
-              title={UI_COPY.journal}
-              body="当天池与按日归档将在 Phase 7 实现。"
-            />
-          }
-        />
-        <Route
-          path="/settings"
-          element={
-            <Placeholder
-              title={UI_COPY.settings}
-              body="账号与标签设置将在后续阶段实现。"
-            />
-          }
-        />
+        <Route path="/projects/:projectId" element={<ProjectIdRedirect />} />
+        <Route path="/journal" element={<JournalPage />} />
+        <Route path="/journal/:day" element={<JournalPage />} />
+        <Route path="/settings" element={<SettingsPage />} />
+        <Route path="/settings/labels" element={<SettingsPage />} />
+        <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
-    </div>
+    </AppShell>
   );
 }

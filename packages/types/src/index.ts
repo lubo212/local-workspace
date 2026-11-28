@@ -79,6 +79,8 @@ export type ApiError = z.infer<typeof ApiErrorSchema>;
 /** UI 文案约定：产品界面一律中文 */
 export const UI_COPY = {
   productName: "个人工作台",
+  brandWordmark: "Goose",
+  defaultWorkspace: "默认工作区",
   newWorkItem: "+ 新工作项",
   board: "看板",
   calendar: "日历",
@@ -94,4 +96,6 @@ export const UI_COPY = {
   startDate: "开始日期",
   dueDate: "到期日",
   edited: "已编辑",
+  today: "今天",
+  overview: "概览",
 } as const;

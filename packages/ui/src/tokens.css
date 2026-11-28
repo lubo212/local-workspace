@@ -6,11 +6,14 @@
   --bg-canvas: #f5f5f6;
   --bg-surface: #ffffff;
   --bg-surface-2: #f7f7f8;
+  --bg-sidebar: #ffffff;
   --text-primary: #1d1f20;
   --text-secondary: #4e5355;
+  --text-tertiary: #8b8d8f;
   --border-subtle: #eaebeb;
   --accent-primary: #006399;
   --accent-primary-hover: #005280;
+  --accent-soft: color-mix(in srgb, #006399 12%, white);
   --danger-overdue: #c0392b;
 
   --priority-urgent: #e5484d;
@@ -20,7 +23,14 @@
   --priority-none: #8b8d8f;
 
   --sidebar-width: 240px;
+  --sidebar-width-collapsed: 64px;
+  --header-height: 52px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --motion-shell: 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+
   --font-sans: "Inter", "PingFang SC", "Noto Sans SC", "Segoe UI", sans-serif;
+  --font-brand: "Inter", "PingFang SC", "Noto Sans SC", "Segoe UI", sans-serif;
 }
 
 html,
@@ -30,4 +40,19 @@ body {
   font-family: var(--font-sans);
   background: var(--bg-canvas);
   color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+button {
+  font: inherit;
+}
+
+a {
+  color: inherit;
 }
