@@ -2,6 +2,7 @@ import { useDraggable } from "@dnd-kit/core";
 import { CSS } from "@dnd-kit/utilities";
 import { useState } from "react";
 import {
+  isDueDateOverdue,
   TASK_PRIORITY_LABELS,
   type BoardColumnDto,
   type BoardColumnKey,
@@ -43,10 +44,9 @@ export function TaskCard({
     .filter(Boolean) as LabelDto[];
 
   const isOverdue =
-    !!task.dueAt &&
     !task.completedAt &&
     columnKey !== "cancelled" &&
-    new Date(task.dueAt).getTime() < Date.now();
+    isDueDateOverdue(task.dueAt);
 
   return (
     <article

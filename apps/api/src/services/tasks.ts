@@ -5,12 +5,13 @@ import {
   tasks,
   type WorkbenchDb,
 } from "@goosefs/db";
-import type {
-  CreateTaskBody,
-  MoveTaskBody,
-  PatchTaskBody,
-  TaskDto,
-  TaskPriority,
+import {
+  isDueDateOverdue,
+  type CreateTaskBody,
+  type MoveTaskBody,
+  type PatchTaskBody,
+  type TaskDto,
+  type TaskPriority,
 } from "@goosefs/types";
 import { and, asc, eq, isNull } from "drizzle-orm";
 import { appendActivity } from "./activity.js";
@@ -74,11 +75,10 @@ export function listTasks(
   }
 
   if (query.overdue) {
-    const now = nowIso();
+    // 上海日历日：due 日 == 今天不算逾期；仅 due 日 < 今天
     taskRows = taskRows.filter(
       (row) =>
-        row.dueAt != null &&
-        row.dueAt < now &&
+        isDueDateOverdue(row.dueAt) &&
         row.completedAt == null &&
         !cancelledColumnIds.has(row.columnId),
     );

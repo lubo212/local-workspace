@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, Navigate, useParams } from "react-router-dom";
 import type { ProjectDto, TaskDto } from "@goosefs/types";
-import { UI_COPY } from "@goosefs/types";
+import { isDueDateOverdue, UI_COPY } from "@goosefs/types";
 import { api } from "../api/client";
 import { ViewSwitch } from "../components/ViewSwitch";
 import { MainHeader } from "../layout/MainHeader";
@@ -143,8 +143,7 @@ export function ProjectCalendarPage() {
                 <div className="calendar-day-num">{cell.date.getDate()}</div>
                 {dayTasks.slice(0, 3).map((task) => {
                   const overdue =
-                    !task.completedAt &&
-                    new Date(task.dueAt!).getTime() < Date.now();
+                    !task.completedAt && isDueDateOverdue(task.dueAt);
                   return (
                     <Link
                       key={task.id}

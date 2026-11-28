@@ -1,16 +1,11 @@
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { UI_COPY } from "@goosefs/types";
+import { calendarDayInShanghai, UI_COPY } from "@goosefs/types";
 import { api, type JournalEntry } from "../api/client";
 import { MainHeader } from "../layout/MainHeader";
 
 function todayShanghai(): string {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date());
+  return calendarDayInShanghai(new Date());
 }
 
 function formatTime(iso: string): string {

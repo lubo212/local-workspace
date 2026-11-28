@@ -16,7 +16,7 @@ import type {
   TaskDto,
   TaskPriority,
 } from "@goosefs/types";
-import { UI_COPY } from "@goosefs/types";
+import { isDueDateOverdue, UI_COPY } from "@goosefs/types";
 import { api } from "../../api/client";
 import { BoardColumnView } from "./BoardColumn";
 import {
@@ -55,14 +55,10 @@ function columnKey(
   return columns.find((c) => c.id === columnId)?.key;
 }
 
-function isOverdueTask(
-  task: TaskDto,
-  columns: BoardColumnDto[],
-  nowIso: string,
-): boolean {
+function isOverdueTask(task: TaskDto, columns: BoardColumnDto[]): boolean {
   if (!task.dueAt || task.completedAt) return false;
   if (columnKey(columns, task.columnId) === "cancelled") return false;
-  return task.dueAt < nowIso;
+  return isDueDateOverdue(task.dueAt);
 }
 
 export function BoardCanvas({ board, onBoardChange }: Props) {
@@ -81,8 +77,6 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
     for (const label of board.labels) map.set(label.id, label);
     return map;
   }, [board.labels]);
-
-  const nowIso = useMemo(() => new Date().toISOString(), []);
 
   // 深链 / 查询参数：?task= & ?label= & ?overdue=1
   useEffect(() => {
@@ -173,12 +167,12 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
         const hit = selectedLabelIds.some((id) => task.labelIds.includes(id));
         if (!hit) return false;
       }
-      if (onlyOverdue && !isOverdueTask(task, board.columns, nowIso)) {
+      if (onlyOverdue && !isOverdueTask(task, board.columns)) {
         return false;
       }
       return true;
     });
-  }, [rootTasks, selectedLabelIds, onlyOverdue, board.columns, nowIso]);
+  }, [rootTasks, selectedLabelIds, onlyOverdue, board.columns]);
 
   const tasksByColumn = useMemo(() => {
     const map = new Map<string, TaskDto[]>();
@@ -358,71 +352,73 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
         ) : null}
       </div>
 
-      <DndContext
-        sensors={sensors}
-        onDragStart={handleDragStart}
-        onDragEnd={(e) => void handleDragEnd(e)}
-      >
-        <div className="board-canvas">
-          {board.columns.map((column: BoardColumnDto) => (
-            <BoardColumnView
-              key={column.id}
-              column={column}
-              tasks={tasksByColumn.get(column.id) ?? []}
-              columns={board.columns}
-              labelsById={labelsById}
-              onCreateWorkItem={(columnId) => {
-                setPanel({
-                  mode: "create",
-                  draft: emptyDraft(columnId),
-                  session: ++createSessionSeq,
-                });
-                syncQuery({ taskId: null });
-              }}
-              onOpenTask={openTask}
-              onChangeStatus={(taskId, columnId) =>
-                void onChangeStatus(taskId, columnId)
-              }
-            />
-          ))}
-        </div>
-        <DragOverlay>
-          {activeTask ? (
-            <div className="task-card task-card-overlay">{activeTask.title}</div>
-          ) : null}
-        </DragOverlay>
-      </DndContext>
-
-      {panel ? (
-        <TaskDetailDrawer
-          key={
-            panel.mode === "create"
-              ? `create-${panel.session}`
-              : `edit-${panel.taskId}`
-          }
-          mode={panel.mode}
-          task={selectedTask}
-          draft={panel.mode === "create" ? panel.draft : null}
-          columns={board.columns}
-          labels={board.labels}
-          onClose={closePanel}
-          onDraftChange={(patch) =>
-            setPanel((prev) =>
-              prev?.mode === "create"
-                ? {
+      <div className="board-stage">
+        <DndContext
+          sensors={sensors}
+          onDragStart={handleDragStart}
+          onDragEnd={(e) => void handleDragEnd(e)}
+        >
+          <div className="board-canvas">
+            {board.columns.map((column: BoardColumnDto) => (
+              <BoardColumnView
+                key={column.id}
+                column={column}
+                tasks={tasksByColumn.get(column.id) ?? []}
+                columns={board.columns}
+                labelsById={labelsById}
+                onCreateWorkItem={(columnId) => {
+                  setPanel({
                     mode: "create",
-                    session: prev.session,
-                    draft: { ...prev.draft, ...patch },
-                  }
-                : prev,
-            )
-          }
-          onConfirmCreate={onConfirmCreate}
-          onConfirmSave={async () => closePanel()}
-          onPatch={onPatch}
-          onDelete={panel.mode === "edit" ? onDeleteTask : undefined}
-        />
-      ) : null}
+                    draft: emptyDraft(columnId),
+                    session: ++createSessionSeq,
+                  });
+                  syncQuery({ taskId: null });
+                }}
+                onOpenTask={openTask}
+                onChangeStatus={(taskId, columnId) =>
+                  void onChangeStatus(taskId, columnId)
+                }
+              />
+            ))}
+          </div>
+          <DragOverlay>
+            {activeTask ? (
+              <div className="task-card task-card-overlay">{activeTask.title}</div>
+            ) : null}
+          </DragOverlay>
+        </DndContext>
+
+        {panel ? (
+          <TaskDetailDrawer
+            key={
+              panel.mode === "create"
+                ? `create-${panel.session}`
+                : `edit-${panel.taskId}`
+            }
+            mode={panel.mode}
+            task={selectedTask}
+            draft={panel.mode === "create" ? panel.draft : null}
+            columns={board.columns}
+            labels={board.labels}
+            onClose={closePanel}
+            onDraftChange={(patch) =>
+              setPanel((prev) =>
+                prev?.mode === "create"
+                  ? {
+                      mode: "create",
+                      session: prev.session,
+                      draft: { ...prev.draft, ...patch },
+                    }
+                  : prev,
+              )
+            }
+            onConfirmCreate={onConfirmCreate}
+            onConfirmSave={async () => closePanel()}
+            onPatch={onPatch}
+            onDelete={panel.mode === "edit" ? onDeleteTask : undefined}
+          />
+        ) : null}
+      </div>
     </div>
   );
 }
