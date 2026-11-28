@@ -2,6 +2,7 @@
 # 将 goosefs 工作台部署到 VPS。密码勿写入仓库；通过环境变量注入。
 # 用法:
 #   DEPLOY_HOST=1.2.3.4 DEPLOY_USER=root DEPLOY_PASS='***' ./scripts/deploy-vps.sh
+# 默认保留 /var/lib/goosefs/workbench.sqlite；仅当 DEPLOY_RESET_DB=1 时清库。
 # OpenCloudOS / RHEL / Debian 均可；若机器无法访问 GitHub，自动改为本机 tar 上传。
 set -euo pipefail
 
@@ -15,6 +16,9 @@ APP_PORT="${DEPLOY_APP_PORT:-8787}"
 GIT_URL="${DEPLOY_GIT_URL:-https://github.com/lubo212/local-workspace.git}"
 GIT_REF="${DEPLOY_GIT_REF:-main}"
 ENABLE_CADDY="${DEPLOY_ENABLE_CADDY:-1}"
+RESET_DB="${DEPLOY_RESET_DB:-0}"
+DATA_DIR="${DEPLOY_DATA_DIR:-/var/lib/goosefs}"
+DB_FILE="${DATA_DIR}/workbench.sqlite"
 
 SSH_BASE=(ssh -o StrictHostKeyChecking=accept-new -p "$PORT")
 SCP_BASE=(scp -o StrictHostKeyChecking=accept-new -P "$PORT")
@@ -44,20 +48,27 @@ if ! remote "echo ok"; then
   fi
 fi
 
-echo "==> 停止并清理旧服务 / 旧库"
+echo "==> 停止旧服务（默认保留 ${DB_FILE}）"
 remote "bash -s" <<EOF
 set -euo pipefail
 for s in goosefs workbench plane personal-workbench node-app; do
   systemctl stop "\$s" 2>/dev/null || true
-  systemctl disable "\$s" 2>/dev/null || true
-  rm -f "/etc/systemd/system/\$s.service"
 done
-systemctl daemon-reload || true
 pkill -f '/opt/goosefs/apps/api' 2>/dev/null || true
-rm -rf /opt/goosefs /opt/workbench /var/lib/goosefs /var/lib/workbench 2>/dev/null || true
-rm -f /tmp/workbench.sqlite /tmp/workbench.sqlite-* 2>/dev/null || true
-find /root /home -maxdepth 3 -name 'workbench.sqlite' -delete 2>/dev/null || true
-echo cleaned
+pkill -f '${APP_DIR}/apps/api' 2>/dev/null || true
+# 只清代码目录，不动数据目录
+rm -rf /opt/workbench 2>/dev/null || true
+if [[ '${RESET_DB}' == '1' ]]; then
+  echo "DEPLOY_RESET_DB=1 → 清空数据库"
+  rm -rf '${DATA_DIR}' /var/lib/workbench 2>/dev/null || true
+  rm -f /tmp/workbench.sqlite /tmp/workbench.sqlite-* 2>/dev/null || true
+  find /root /home -maxdepth 3 -name 'workbench.sqlite' -delete 2>/dev/null || true
+else
+  echo "保留数据目录 ${DATA_DIR}（含 workbench.sqlite / -wal / -shm）"
+  mkdir -p '${DATA_DIR}'
+  chmod 700 '${DATA_DIR}'
+fi
+echo stopped
 EOF
 
 echo "==> 安装运行时（Node 20 + pnpm）"
@@ -118,6 +129,7 @@ if git ls-remote --heads '$GIT_URL' '$GIT_REF' >/dev/null 2>&1; then
     git checkout '$GIT_REF'
     git reset --hard "origin/$GIT_REF"
   else
+    # 仅清空代码目录；数据在 ${DATA_DIR}，不受影响
     rm -rf '$APP_DIR'
     git clone --branch '$GIT_REF' --depth 1 '$GIT_URL' '$APP_DIR'
   fi
@@ -149,9 +161,18 @@ export PATH="/usr/local/bin:/usr/local/lib/nodejs/current/bin:\$PATH"
 cd '$APP_DIR'
 pnpm install --frozen-lockfile
 pnpm build
-mkdir -p /var/lib/goosefs
-chmod 700 /var/lib/goosefs
-rm -f /var/lib/goosefs/workbench.sqlite /var/lib/goosefs/workbench.sqlite-*
+mkdir -p '${DATA_DIR}'
+chmod 700 '${DATA_DIR}'
+if [[ '${RESET_DB}' == '1' ]]; then
+  rm -f '${DB_FILE}' '${DB_FILE}-wal' '${DB_FILE}-shm' '${DB_FILE}'-*
+  echo "已按 DEPLOY_RESET_DB=1 删除 ${DB_FILE}"
+else
+  if [[ -f '${DB_FILE}' ]]; then
+    echo "复用已有库 ${DB_FILE} (\$(du -h '${DB_FILE}' | awk '{print \$1}'))"
+  else
+    echo "尚无库文件，首次启动将 migrate + seed"
+  fi
+fi
 
 cat >/etc/systemd/system/${SERVICE_NAME}.service <<UNIT
 [Unit]
@@ -163,7 +184,7 @@ Type=simple
 WorkingDirectory=${APP_DIR}
 Environment=NODE_ENV=production
 Environment=PORT=${APP_PORT}
-Environment=DATABASE_PATH=/var/lib/goosefs/workbench.sqlite
+Environment=DATABASE_PATH=${DB_FILE}
 Environment=WEB_DIST=${APP_DIR}/apps/web/dist
 Environment=PATH=/usr/local/bin:/usr/local/lib/nodejs/current/bin:/usr/bin
 ExecStart=/usr/local/bin/node ${APP_DIR}/apps/api/dist/index.js
@@ -207,6 +228,11 @@ EOF
 fi
 
 echo "==> 部署完成"
+if [[ "$RESET_DB" == "1" ]]; then
+  echo "数据库: 已重置（DEPLOY_RESET_DB=1）→ ${DB_FILE}"
+else
+  echo "数据库: 已保留 → ${DB_FILE}（清库请设 DEPLOY_RESET_DB=1）"
+fi
 echo "建议公网: http://${HOST}/  （Caddy:80）"
 echo "直连进程: http://${HOST}:${APP_PORT}/  （需安全组放行）"
 echo "健康检查: http://${HOST}/api/v1/health"

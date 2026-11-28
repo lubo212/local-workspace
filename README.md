@@ -50,6 +50,11 @@ node apps/api/dist/index.js
 
 VPS 部署见仓库 `scripts/deploy-vps.sh` 与 Project store `docs/deploy.md`（不含密码）。
 
+```bash
+DEPLOY_HOST=… DEPLOY_USER=root DEPLOY_PASS='…' ./scripts/deploy-vps.sh
+# 默认保留 /var/lib/goosefs/workbench.sqlite；清库才加：DEPLOY_RESET_DB=1
+```
+
 ## 约定
 
 - UI 文案中文；账号字段 `account`

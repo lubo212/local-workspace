@@ -158,7 +158,7 @@ export function JournalPage() {
             onChange={(e) => setBody(e.target.value)}
             placeholder="写一句…"
             disabled={busy}
-            rows={4}
+            rows={8}
           />
           <button type="submit" className="btn-primary" disabled={busy}>
             记下
