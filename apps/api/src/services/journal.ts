@@ -45,7 +45,7 @@ export function listJournalByDay(
 export function listJournalDays(
   db: WorkbenchDb,
   workspaceId: string,
-  limit = 14,
+  limit = 30,
 ): string[] {
   const rows = db
     .select({ entryDay: journalEntries.entryDay })
@@ -67,6 +67,20 @@ export function listJournalDays(
     if (days.length >= limit) break;
   }
   return days;
+}
+
+/** Recent days' entries flattened (day-aggregated UI groups client-side). */
+export function listJournalRecent(
+  db: WorkbenchDb,
+  workspaceId: string,
+  dayLimit = 30,
+): { days: string[]; entries: JournalEntryDto[] } {
+  const days = listJournalDays(db, workspaceId, dayLimit);
+  const entries: JournalEntryDto[] = [];
+  for (const day of days) {
+    entries.push(...listJournalByDay(db, workspaceId, day));
+  }
+  return { days, entries };
 }
 
 export function createJournalEntry(

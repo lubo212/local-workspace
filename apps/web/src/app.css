@@ -713,18 +713,16 @@
   flex-direction: column;
   gap: 0.45rem;
 }
-.board-column-footer {
-  padding: 0.45rem 0.5rem 0.55rem;
-  border-top: 1px solid var(--border-subtle);
-  flex-shrink: 0;
-}
 .task-card {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: 7px;
   padding: 0.55rem 0.6rem;
-  cursor: grab;
+  cursor: pointer;
   transition: transform 160ms ease, box-shadow 160ms ease;
+}
+.task-card:active {
+  cursor: grabbing;
 }
 .task-card.is-dragging,
 .task-card-overlay {
@@ -790,15 +788,14 @@
 }
 .task-card-title {
   flex: 1;
-  border: none;
-  background: transparent;
   text-align: left;
   font-size: 0.8125rem;
   font-weight: 550;
   color: var(--text-primary);
-  cursor: pointer;
   padding: 0;
   line-height: 1.35;
+  min-width: 0;
+  word-break: break-word;
 }
 .task-card-meta {
   display: flex;
@@ -833,30 +830,24 @@
   border-radius: 50%;
   flex-shrink: 0;
 }
-.quick-add-trigger {
+.create-work-item-card {
   width: 100%;
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
-  border: none;
+  border: 1px dashed var(--border-subtle);
   background: transparent;
   color: var(--text-secondary);
   font-size: 0.8125rem;
-  padding: 0.4rem 0.45rem;
-  border-radius: 6px;
+  padding: 0.55rem 0.6rem;
+  border-radius: 7px;
   cursor: pointer;
+  flex-shrink: 0;
 }
-.quick-add-trigger:hover {
+.create-work-item-card:hover {
   background: var(--bg-surface);
+  border-color: var(--accent-primary);
   color: var(--accent-primary);
-}
-.quick-add-input {
-  width: 100%;
-  border: 1px solid var(--accent-primary);
-  border-radius: 6px;
-  padding: 0.45rem 0.55rem;
-  font-size: 0.8125rem;
-  outline: none;
 }
 
 /* —— Drawer —— */
@@ -884,7 +875,13 @@
   font-size: 0.875rem;
   font-weight: 650;
 }
-.task-drawer-close {
+.task-drawer-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+.task-drawer-close,
+.task-drawer-delete {
   border: none;
   background: transparent;
   color: var(--text-secondary);
@@ -892,12 +889,62 @@
   border-radius: 6px;
   padding: 0.25rem;
 }
+.task-drawer-delete:hover {
+  color: var(--danger-overdue);
+  background: color-mix(in srgb, var(--danger-overdue) 10%, white);
+}
 .task-drawer-body {
+  flex: 1;
   padding: 0.85rem 1rem 1.25rem;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
+  min-height: 0;
+}
+.task-drawer-footer {
+  padding: 0.75rem 1rem;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  justify-content: flex-end;
+  flex-shrink: 0;
+}
+.date-field {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 0.35rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 0.2rem 0.45rem;
+  background: var(--bg-surface);
+  cursor: pointer;
+  min-width: 0;
+}
+.date-field:hover,
+.date-field:focus-within {
+  border-color: var(--accent-primary);
+}
+.date-field-input {
+  border: none;
+  background: transparent;
+  font: inherit;
+  width: 100%;
+  min-width: 0;
+  padding: 0.1rem 0;
+  cursor: pointer;
+  color: var(--text-primary);
+}
+.date-field-input::-webkit-calendar-picker-indicator {
+  opacity: 0;
+  position: absolute;
+  width: 0;
+  height: 0;
+}
+.date-field-icon {
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+  pointer-events: none;
 }
 .task-drawer-title {
   border: none;
@@ -932,8 +979,7 @@
   font-size: 0.8125rem;
   color: var(--text-secondary);
 }
-.prop-row select,
-.prop-row input[type="date"] {
+.prop-row select {
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
   padding: 0.3rem 0.4rem;
@@ -997,6 +1043,27 @@
   border-radius: 6px;
   padding: 0.45rem 0.65rem;
   font: inherit;
+}
+.project-card-row {
+  display: flex;
+  align-items: stretch;
+  gap: 0.35rem;
+}
+.project-card-row .project-card-link {
+  flex: 1;
+  min-width: 0;
+}
+.project-card-delete {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  border-radius: 8px;
+  padding: 0 0.7rem;
+  cursor: pointer;
+}
+.project-card-delete:hover {
+  color: var(--danger-overdue);
+  border-color: color-mix(in srgb, var(--danger-overdue) 40%, var(--border-subtle));
 }
 
 /* —— Calendar —— */
@@ -1065,63 +1132,104 @@
 }
 
 /* —— Journal —— */
+.journal-page {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  gap: 1rem;
+}
+.journal-feed {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  max-width: 42rem;
+  overflow-y: auto;
+  min-height: 0;
+}
+.journal-day-article {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.journal-day-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  border: none;
+  background: transparent;
+  padding: 0.7rem 0.85rem;
+  cursor: pointer;
+  color: var(--text-primary);
+  text-align: left;
+}
+.journal-day-toggle:hover {
+  background: var(--bg-surface-2);
+}
+.journal-day-heading {
+  font-weight: 650;
+  font-size: 0.9rem;
+}
+.journal-day-count {
+  margin-left: auto;
+  font-size: 0.75rem;
+  color: var(--text-tertiary);
+}
+.journal-day-body {
+  padding: 0 0.85rem 0.85rem;
+  border-top: 1px solid var(--border-subtle);
+}
+.journal-entry-block {
+  padding-top: 0.7rem;
+}
+.journal-entry-time {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.75rem;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+  margin-bottom: 0.25rem;
+}
+.journal-entry-delete {
+  margin-left: auto;
+  padding: 0.1rem 0.45rem;
+  font-size: 0.75rem;
+}
+.journal-entry-text {
+  margin: 0;
+  white-space: pre-wrap;
+  line-height: 1.55;
+  font-size: 0.875rem;
+  color: var(--text-primary);
+}
 .journal-composer {
   display: flex;
   gap: 0.5rem;
-  margin-bottom: 1rem;
+  align-items: flex-end;
+}
+.journal-composer-bottom {
+  margin-top: auto;
+  max-width: 42rem;
+  position: sticky;
+  bottom: 0;
+  background: linear-gradient(
+    to top,
+    var(--bg-canvas) 70%,
+    color-mix(in srgb, var(--bg-canvas) 70%, transparent)
+  );
+  padding-top: 0.75rem;
+  padding-bottom: 0.25rem;
 }
 .journal-composer textarea {
   flex: 1;
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  padding: 0.65rem 0.75rem;
+  padding: 0.75rem 0.85rem;
   font: inherit;
-  min-height: 4rem;
+  min-height: 5.5rem;
   resize: vertical;
-}
-.journal-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 0.55rem;
-  max-width: 40rem;
-}
-.journal-card {
   background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
-  padding: 0.75rem 0.9rem;
-}
-.journal-card-meta {
-  font-size: 0.75rem;
-  color: var(--text-tertiary);
-  margin-bottom: 0.35rem;
-}
-.journal-card-body {
-  margin: 0;
-  white-space: pre-wrap;
-  line-height: 1.5;
-  font-size: 0.875rem;
-}
-.journal-archive {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem;
-  margin-bottom: 1rem;
-}
-.journal-day-chip {
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-  border-radius: 999px;
-  padding: 0.25rem 0.65rem;
-  font-size: 0.75rem;
-  text-decoration: none;
-  color: var(--text-secondary);
-}
-.journal-day-chip.is-active {
-  border-color: var(--accent-primary);
-  color: var(--accent-primary);
-  background: var(--accent-soft);
 }

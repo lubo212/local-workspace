@@ -16,10 +16,11 @@ export function OverviewPage() {
           <p className="overview-kicker">{UI_COPY.defaultWorkspace}</p>
           <h1 className="overview-brand">{UI_COPY.brandWordmark}</h1>
           <p className="overview-tagline">
-            {UI_COPY.productName} · 看板 / 日历 / 随手记
+            {UI_COPY.productName} · 看板 / 日历 / {UI_COPY.journal}
           </p>
           <p className="overview-copy">
-            远端 API + SQLite 为真相源。可拖拽改状态、列内新建、查看日历与当天池随手记。
+            远端 API + SQLite 为真相源。可拖拽改状态、列内新建、查看日历与
+            {UI_COPY.journal}。
           </p>
           <div className="overview-actions">
             {first ? (

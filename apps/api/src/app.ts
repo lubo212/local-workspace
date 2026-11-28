@@ -14,6 +14,7 @@ import { eq } from "drizzle-orm";
 import { getDb } from "./db.js";
 import { apiError, newId, nowIso, slugify } from "./lib/util.js";
 import {
+  archiveProject,
   getBoard,
   getProject,
   listLabels,
@@ -25,10 +26,17 @@ import {
   createJournalEntry,
   listJournalByDay,
   listJournalDays,
+  listJournalRecent,
   softDeleteJournalEntry,
   todayInShanghai,
 } from "./services/journal.js";
-import { createTask, getTask, moveTask, patchTask } from "./services/tasks.js";
+import {
+  createTask,
+  getTask,
+  moveTask,
+  patchTask,
+  softDeleteTask,
+} from "./services/tasks.js";
 
 const ErrorSchema = z
   .object({
@@ -246,6 +254,33 @@ export function createApp() {
 
   app.openapi(
     createRoute({
+      method: "delete",
+      path: "/api/v1/projects/{projectId}",
+      tags: ["项目"],
+      summary: "删除项目",
+      request: {
+        params: z.object({ projectId: z.string() }),
+      },
+      responses: {
+        204: { description: "已删除" },
+        404: {
+          description: "不存在",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => {
+      const { projectId } = c.req.valid("param");
+      const { db, workspaceId } = getDb();
+      if (!archiveProject(db, workspaceId, projectId)) {
+        return c.json(apiError("not_found", "项目不存在"), 404);
+      }
+      return c.body(null, 204);
+    },
+  );
+
+  app.openapi(
+    createRoute({
       method: "get",
       path: "/api/v1/projects/{projectId}/board",
       tags: ["看板"],
@@ -422,6 +457,31 @@ export function createApp() {
 
   app.openapi(
     createRoute({
+      method: "delete",
+      path: "/api/v1/tasks/{taskId}",
+      tags: ["任务"],
+      summary: "删除任务",
+      request: { params: z.object({ taskId: z.string() }) },
+      responses: {
+        204: { description: "已删除" },
+        404: {
+          description: "不存在",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => {
+      const { taskId } = c.req.valid("param");
+      const { db } = getDb();
+      if (!softDeleteTask(db, taskId)) {
+        return c.json(apiError("not_found", "任务不存在"), 404);
+      }
+      return c.body(null, 204);
+    },
+  );
+
+  app.openapi(
+    createRoute({
       method: "post",
       path: "/api/v1/tasks/{taskId}/move",
       tags: ["任务"],
@@ -550,8 +610,8 @@ export function createApp() {
     createRoute({
       method: "get",
       path: "/api/v1/journal",
-      tags: ["随手记"],
-      summary: "某日池卡片",
+      tags: ["我的日记"],
+      summary: "日记条目（指定日或近期聚合）",
       request: {
         query: z.object({
           day: z.string().optional(),
@@ -559,11 +619,11 @@ export function createApp() {
       },
       responses: {
         200: {
-          description: "当天池",
+          description: "日记条目",
           content: {
             "application/json": {
               schema: z.object({
-                day: z.string(),
+                day: z.string().nullable(),
                 entries: z.array(JournalEntrySchema),
                 days: z.array(z.string()),
               }),
@@ -574,12 +634,23 @@ export function createApp() {
     }),
     (c) => {
       const { db, workspaceId } = getDb();
-      const day = c.req.valid("query").day || todayInShanghai();
+      const day = c.req.valid("query").day;
+      if (day) {
+        return c.json(
+          {
+            day,
+            entries: listJournalByDay(db, workspaceId, day),
+            days: listJournalDays(db, workspaceId),
+          },
+          200,
+        );
+      }
+      const recent = listJournalRecent(db, workspaceId);
       return c.json(
         {
-          day,
-          entries: listJournalByDay(db, workspaceId, day),
-          days: listJournalDays(db, workspaceId),
+          day: null,
+          entries: recent.entries,
+          days: recent.days,
         },
         200,
       );
@@ -590,8 +661,8 @@ export function createApp() {
     createRoute({
       method: "post",
       path: "/api/v1/journal",
-      tags: ["随手记"],
-      summary: "新建随手记卡片",
+      tags: ["我的日记"],
+      summary: "新建日记条目",
       request: {
         body: {
           content: {
@@ -630,8 +701,8 @@ export function createApp() {
     createRoute({
       method: "delete",
       path: "/api/v1/journal/entries/{entryId}",
-      tags: ["随手记"],
-      summary: "软删随手记",
+      tags: ["我的日记"],
+      summary: "软删日记条目",
       request: {
         params: z.object({ entryId: z.string() }),
       },

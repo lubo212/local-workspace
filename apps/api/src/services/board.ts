@@ -14,6 +14,7 @@ import type {
   TaskDto,
 } from "@goosefs/types";
 import { and, asc, eq, isNull, sql } from "drizzle-orm";
+import { nowIso } from "../lib/util.js";
 
 export function mapProject(row: typeof projects.$inferSelect): ProjectDto {
   return {
@@ -68,6 +69,32 @@ export function getProject(
     )
     .get();
   return row ? mapProject(row) : null;
+}
+
+/** Soft-delete via archived flag (listProjects already filters archived=0). */
+export function archiveProject(
+  db: WorkbenchDb,
+  workspaceId: string,
+  projectId: string,
+): boolean {
+  const row = db
+    .select()
+    .from(projects)
+    .where(
+      and(
+        eq(projects.id, projectId),
+        eq(projects.workspaceId, workspaceId),
+        eq(projects.archived, 0),
+      ),
+    )
+    .get();
+  if (!row) return false;
+  const updatedAt = nowIso();
+  db.update(projects)
+    .set({ archived: 1, updatedAt })
+    .where(eq(projects.id, projectId))
+    .run();
+  return true;
 }
 
 export function listLabels(db: WorkbenchDb, workspaceId: string): LabelDto[] {

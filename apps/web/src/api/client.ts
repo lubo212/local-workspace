@@ -54,6 +54,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  deleteProject: (projectId: string) =>
+    request<void>(`/api/v1/projects/${projectId}`, { method: "DELETE" }),
   board: (projectId: string) =>
     request<BoardResponse>(`/api/v1/projects/${projectId}/board`),
   calendar: (projectId: string, from: string, to: string) =>
@@ -70,6 +72,8 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(body),
     }),
+  deleteTask: (taskId: string) =>
+    request<void>(`/api/v1/tasks/${taskId}`, { method: "DELETE" }),
   moveTask: (taskId: string, body: MoveTaskBody) =>
     request<TaskDto>(`/api/v1/tasks/${taskId}/move`, {
       method: "POST",
@@ -78,7 +82,11 @@ export const api = {
   labels: () =>
     request<{ labels: LabelDto[] }>("/api/v1/labels").then((r) => r.labels),
   journal: (day?: string) =>
-    request<{ day: string; entries: JournalEntry[]; days: string[] }>(
+    request<{
+      day: string | null;
+      entries: JournalEntry[];
+      days: string[];
+    }>(
       `/api/v1/journal${day ? `?day=${encodeURIComponent(day)}` : ""}`,
     ),
   createJournal: (body: { bodyMd: string; entryDay?: string }) =>

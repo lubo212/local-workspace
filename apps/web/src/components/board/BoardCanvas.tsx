@@ -17,16 +17,36 @@ import type {
 } from "@goosefs/types";
 import { api } from "../../api/client";
 import { BoardColumnView } from "./BoardColumn";
-import { TaskDetailDrawer } from "./TaskDetailDrawer";
+import {
+  TaskDetailDrawer,
+  type TaskDraft,
+} from "./TaskDetailDrawer";
 
 type Props = {
   board: BoardResponse;
   onBoardChange: (board: BoardResponse) => void;
 };
 
+type PanelState =
+  | { mode: "edit"; taskId: string }
+  | { mode: "create"; draft: TaskDraft }
+  | null;
+
+function emptyDraft(columnId: string): TaskDraft {
+  return {
+    title: "",
+    descriptionMd: "",
+    priority: "none",
+    startAt: null,
+    dueAt: null,
+    columnId,
+    labelIds: [],
+  };
+}
+
 export function BoardCanvas({ board, onBoardChange }: Props) {
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [panel, setPanel] = useState<PanelState>(null);
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
@@ -57,11 +77,20 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
   }, [board.columns, rootTasks]);
 
   const selectedTask =
-    board.tasks.find((t) => t.id === selectedId) ?? null;
+    panel?.mode === "edit"
+      ? (board.tasks.find((t) => t.id === panel.taskId) ?? null)
+      : null;
 
   const upsertTask = (task: TaskDto) => {
     const others = board.tasks.filter((t) => t.id !== task.id);
     onBoardChange({ ...board, tasks: [...others, task] });
+  };
+
+  const removeTask = (taskId: string) => {
+    onBoardChange({
+      ...board,
+      tasks: board.tasks.filter((t) => t.id !== taskId),
+    });
   };
 
   const handleDragStart = (event: DragStartEvent) => {
@@ -84,7 +113,6 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
     const current = board.tasks.find((t) => t.id === taskId);
     if (!current || current.columnId === overColumn.id) return;
 
-    // optimistic
     upsertTask({ ...current, columnId: overColumn.id });
     try {
       const updated = await api.moveTask(taskId, { columnId: overColumn.id });
@@ -94,14 +122,6 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
       const refreshed = await api.board(board.project.id);
       onBoardChange(refreshed);
     }
-  };
-
-  const onQuickAdd = async (columnId: string, title: string) => {
-    const created = await api.createTask(board.project.id, {
-      title,
-      columnId,
-    });
-    upsertTask(created);
   };
 
   const onChangeStatus = async (taskId: string, columnId: string) => {
@@ -136,6 +156,30 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
     }
   };
 
+  const onConfirmCreate = async (draft: TaskDraft) => {
+    const trimmed = draft.title.trim();
+    if (!trimmed) return;
+    const created = await api.createTask(board.project.id, {
+      title: trimmed,
+      columnId: draft.columnId,
+      descriptionMd: draft.descriptionMd,
+      priority: draft.priority,
+      startAt: draft.startAt,
+      dueAt: draft.dueAt,
+      labelIds: draft.labelIds,
+    });
+    upsertTask(created);
+    setPanel(null);
+  };
+
+  const onDeleteTask = async () => {
+    if (panel?.mode !== "edit") return;
+    const taskId = panel.taskId;
+    await api.deleteTask(taskId);
+    removeTask(taskId);
+    setPanel(null);
+  };
+
   const activeTask = activeId
     ? board.tasks.find((t) => t.id === activeId)
     : null;
@@ -155,8 +199,10 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
               tasks={tasksByColumn.get(column.id) ?? []}
               columns={board.columns}
               labelsById={labelsById}
-              onQuickAdd={onQuickAdd}
-              onOpenTask={setSelectedId}
+              onCreateWorkItem={(columnId) =>
+                setPanel({ mode: "create", draft: emptyDraft(columnId) })
+              }
+              onOpenTask={(taskId) => setPanel({ mode: "edit", taskId })}
               onChangeStatus={(taskId, columnId) =>
                 void onChangeStatus(taskId, columnId)
               }
@@ -170,13 +216,19 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
         </DragOverlay>
       </DndContext>
 
-      {selectedTask ? (
+      {panel ? (
         <TaskDetailDrawer
+          mode={panel.mode}
           task={selectedTask}
+          draft={panel.mode === "create" ? panel.draft : null}
           columns={board.columns}
           labels={board.labels}
-          onClose={() => setSelectedId(null)}
+          onClose={() => setPanel(null)}
+          onDraftChange={(draft) => setPanel({ mode: "create", draft })}
+          onConfirmCreate={onConfirmCreate}
+          onConfirmSave={async () => setPanel(null)}
           onPatch={onPatch}
+          onDelete={panel.mode === "edit" ? onDeleteTask : undefined}
         />
       ) : null}
     </div>

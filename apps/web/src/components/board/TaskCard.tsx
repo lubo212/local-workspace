@@ -54,6 +54,18 @@ export function TaskCard({
       className={`task-card${isDragging ? " is-dragging" : ""}${isOverdue ? " is-overdue" : ""}`}
       {...listeners}
       {...attributes}
+      role="button"
+      tabIndex={0}
+      onClick={() => {
+        if (isDragging || menuOpen) return;
+        onOpen(task.id);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onOpen(task.id);
+        }
+      }}
     >
       <div className="task-card-top">
         <button
@@ -72,6 +84,7 @@ export function TaskCard({
           <div
             className="task-status-popover"
             onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
           >
             <StatusMenu
               columns={columns}
@@ -81,14 +94,7 @@ export function TaskCard({
             />
           </div>
         ) : null}
-        <button
-          type="button"
-          className="task-card-title"
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={() => onOpen(task.id)}
-        >
-          {task.title}
-        </button>
+        <span className="task-card-title">{task.title}</span>
       </div>
       <div className="task-card-meta">
         {task.priority !== "none" ? (

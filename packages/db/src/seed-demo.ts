@@ -270,7 +270,7 @@ export function seedDemoIfEmpty(db: WorkbenchDb): {
         id: id(),
         workspaceId,
         entryDay: today,
-        bodyMd: "随手记种子：今天想到要把 overdue 左边线做明显一点。",
+        bodyMd: "日记种子：今天想到要把 overdue 左边线做明显一点。",
         sortOrder: 0,
         createdAt,
         updatedAt: createdAt,

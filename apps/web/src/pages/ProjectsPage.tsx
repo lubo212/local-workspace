@@ -1,3 +1,4 @@
+import { Trash2 } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { UI_COPY } from "@goosefs/types";
@@ -23,6 +24,23 @@ export function ProjectsPage() {
     }
   };
 
+  const onDelete = async (projectId: string, projectName: string) => {
+    if (
+      !window.confirm(
+        `确定删除项目「${projectName}」？删除后侧栏将不再显示该项目。`,
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      await api.deleteProject(projectId);
+      await reload();
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <>
       <MainHeader items={[{ label: UI_COPY.projects }]} />
@@ -42,7 +60,7 @@ export function ProjectsPage() {
         {error ? <p className="page-error">{error}</p> : null}
         <ul className="project-cards">
           {projects.map((project) => (
-            <li key={project.id}>
+            <li key={project.id} className="project-card-row">
               <Link
                 className="project-card-link"
                 to={`/projects/${project.id}/board`}
@@ -50,6 +68,16 @@ export function ProjectsPage() {
                 <span className="project-card-name">{project.name}</span>
                 <span className="project-card-meta">打开看板 →</span>
               </Link>
+              <button
+                type="button"
+                className="project-card-delete"
+                aria-label={`${UI_COPY.deleteProject} ${project.name}`}
+                title={UI_COPY.deleteProject}
+                disabled={busy}
+                onClick={() => void onDelete(project.id, project.name)}
+              >
+                <Trash2 size={15} />
+              </button>
             </li>
           ))}
         </ul>
