@@ -7,7 +7,8 @@ import {
   type DragEndEvent,
   type DragStartEvent,
 } from "@dnd-kit/core";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import type {
   BoardColumnDto,
   BoardResponse,
@@ -15,6 +16,7 @@ import type {
   TaskDto,
   TaskPriority,
 } from "@goosefs/types";
+import { UI_COPY } from "@goosefs/types";
 import { api } from "../../api/client";
 import { BoardColumnView } from "./BoardColumn";
 import {
@@ -46,9 +48,29 @@ function emptyDraft(columnId: string): TaskDraft {
   };
 }
 
+function columnKey(
+  columns: BoardColumnDto[],
+  columnId: string,
+): string | undefined {
+  return columns.find((c) => c.id === columnId)?.key;
+}
+
+function isOverdueTask(
+  task: TaskDto,
+  columns: BoardColumnDto[],
+  nowIso: string,
+): boolean {
+  if (!task.dueAt || task.completedAt) return false;
+  if (columnKey(columns, task.columnId) === "cancelled") return false;
+  return task.dueAt < nowIso;
+}
+
 export function BoardCanvas({ board, onBoardChange }: Props) {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [panel, setPanel] = useState<PanelState>(null);
+  const [selectedLabelIds, setSelectedLabelIds] = useState<string[]>([]);
+  const [onlyOverdue, setOnlyOverdue] = useState(false);
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
@@ -60,15 +82,108 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
     return map;
   }, [board.labels]);
 
+  const nowIso = useMemo(() => new Date().toISOString(), []);
+
+  // 深链 / 查询参数：?task= & ?label= & ?overdue=1
+  useEffect(() => {
+    const taskId = searchParams.get("task");
+    const label = searchParams.get("label");
+    const overdue = searchParams.get("overdue");
+    setSelectedLabelIds(
+      label
+        ? label.split(",").filter((id) => Boolean(id) && labelsById.has(id))
+        : [],
+    );
+    setOnlyOverdue(overdue === "1" || overdue === "true");
+    if (taskId && board.tasks.some((t) => t.id === taskId)) {
+      setPanel((prev) =>
+        prev?.mode === "edit" && prev.taskId === taskId
+          ? prev
+          : { mode: "edit", taskId },
+      );
+    } else if (!taskId) {
+      setPanel((prev) => (prev?.mode === "edit" ? null : prev));
+    }
+  }, [board.tasks, labelsById, searchParams]);
+
+  const syncQuery = (next: {
+    taskId?: string | null;
+    labelIds?: string[];
+    overdue?: boolean;
+  }) => {
+    const params = new URLSearchParams(searchParams);
+    const taskId = next.taskId !== undefined ? next.taskId : panel?.mode === "edit" ? panel.taskId : null;
+    const labels = next.labelIds ?? selectedLabelIds;
+    const overdue = next.overdue ?? onlyOverdue;
+
+    if (taskId) params.set("task", taskId);
+    else params.delete("task");
+
+    if (labels.length) params.set("label", labels.join(","));
+    else params.delete("label");
+
+    if (overdue) params.set("overdue", "1");
+    else params.delete("overdue");
+
+    setSearchParams(params, { replace: true });
+  };
+
+  const openTask = (taskId: string) => {
+    setPanel({ mode: "edit", taskId });
+    syncQuery({ taskId });
+  };
+
+  const closePanel = () => {
+    setPanel(null);
+    syncQuery({ taskId: null });
+  };
+
+  const toggleLabel = (labelId: string) => {
+    setSelectedLabelIds((prev) => {
+      const next = prev.includes(labelId)
+        ? prev.filter((id) => id !== labelId)
+        : [...prev, labelId];
+      syncQuery({ labelIds: next });
+      return next;
+    });
+  };
+
+  const toggleOverdue = () => {
+    setOnlyOverdue((prev) => {
+      const next = !prev;
+      syncQuery({ overdue: next });
+      return next;
+    });
+  };
+
+  const clearFilters = () => {
+    setSelectedLabelIds([]);
+    setOnlyOverdue(false);
+    syncQuery({ labelIds: [], overdue: false });
+  };
+
   const rootTasks = useMemo(
     () => board.tasks.filter((t) => t.parentId === null),
     [board.tasks],
   );
 
+  const filteredRoots = useMemo(() => {
+    return rootTasks.filter((task) => {
+      if (selectedLabelIds.length > 0) {
+        const hit = selectedLabelIds.some((id) => task.labelIds.includes(id));
+        if (!hit) return false;
+      }
+      if (onlyOverdue && !isOverdueTask(task, board.columns, nowIso)) {
+        return false;
+      }
+      return true;
+    });
+  }, [rootTasks, selectedLabelIds, onlyOverdue, board.columns, nowIso]);
+
   const tasksByColumn = useMemo(() => {
     const map = new Map<string, TaskDto[]>();
     for (const col of board.columns) map.set(col.id, []);
-    for (const task of rootTasks) {
+    for (const task of filteredRoots) {
       const list = map.get(task.columnId);
       if (list) list.push(task);
     }
@@ -76,7 +191,7 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
       list.sort((a, b) => a.sortOrder - b.sortOrder);
     }
     return map;
-  }, [board.columns, rootTasks]);
+  }, [board.columns, filteredRoots]);
 
   const selectedTask =
     panel?.mode === "edit"
@@ -173,7 +288,6 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
       labelIds: draft.labelIds,
     });
     upsertTask(created);
-    // Refresh board so sort/labels stay consistent with server
     try {
       onBoardChange(await api.board(board.project.id));
     } catch {
@@ -187,15 +301,63 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
     const taskId = panel.taskId;
     await api.deleteTask(taskId);
     removeTask(taskId);
-    setPanel(null);
+    closePanel();
   };
 
   const activeTask = activeId
     ? board.tasks.find((t) => t.id === activeId)
     : null;
 
+  const hasFilters = selectedLabelIds.length > 0 || onlyOverdue;
+
   return (
     <div className="board-layout">
+      <div className="board-filters" role="group" aria-label="看板筛选">
+        <span className="board-filters-label">{UI_COPY.filterLabels}</span>
+        <div className="board-filter-chips">
+          {board.labels.map((label) => {
+            const selected = selectedLabelIds.includes(label.id);
+            return (
+              <button
+                key={label.id}
+                type="button"
+                className={`board-filter-chip${selected ? " is-selected" : ""}`}
+                style={{ ["--chip-color" as string]: label.color }}
+                aria-pressed={selected}
+                onClick={() => toggleLabel(label.id)}
+              >
+                <span
+                  className="task-label-dot"
+                  style={{ background: label.color }}
+                  aria-hidden
+                />
+                {label.name}
+              </button>
+            );
+          })}
+          {board.labels.length === 0 ? (
+            <span className="board-filters-empty">暂无标签</span>
+          ) : null}
+        </div>
+        <button
+          type="button"
+          className={`board-filter-overdue${onlyOverdue ? " is-active" : ""}`}
+          aria-pressed={onlyOverdue}
+          onClick={toggleOverdue}
+        >
+          {UI_COPY.filterOverdue}
+        </button>
+        {hasFilters ? (
+          <button
+            type="button"
+            className="board-filter-clear"
+            onClick={clearFilters}
+          >
+            {UI_COPY.clearFilters}
+          </button>
+        ) : null}
+      </div>
+
       <DndContext
         sensors={sensors}
         onDragStart={handleDragStart}
@@ -209,14 +371,15 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
               tasks={tasksByColumn.get(column.id) ?? []}
               columns={board.columns}
               labelsById={labelsById}
-              onCreateWorkItem={(columnId) =>
+              onCreateWorkItem={(columnId) => {
                 setPanel({
                   mode: "create",
                   draft: emptyDraft(columnId),
                   session: ++createSessionSeq,
-                })
-              }
-              onOpenTask={(taskId) => setPanel({ mode: "edit", taskId })}
+                });
+                syncQuery({ taskId: null });
+              }}
+              onOpenTask={openTask}
               onChangeStatus={(taskId, columnId) =>
                 void onChangeStatus(taskId, columnId)
               }
@@ -242,7 +405,7 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
           draft={panel.mode === "create" ? panel.draft : null}
           columns={board.columns}
           labels={board.labels}
-          onClose={() => setPanel(null)}
+          onClose={closePanel}
           onDraftChange={(patch) =>
             setPanel((prev) =>
               prev?.mode === "create"
@@ -255,7 +418,7 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
             )
           }
           onConfirmCreate={onConfirmCreate}
-          onConfirmSave={async () => setPanel(null)}
+          onConfirmSave={async () => closePanel()}
           onPatch={onPatch}
           onDelete={panel.mode === "edit" ? onDeleteTask : undefined}
         />

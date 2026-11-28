@@ -1,4 +1,6 @@
 import type {
+  AuthSessionDto,
+  AuthUserDto,
   BoardResponse,
   CreateCommentBody,
   CreateLabelBody,
@@ -12,6 +14,7 @@ import type {
   TaskActivityDto,
   TaskCommentDto,
   TaskDto,
+  TaskPriority,
   WorkspaceDto,
   LabelDto,
 } from "@goosefs/types";
@@ -25,13 +28,45 @@ export type JournalEntry = {
   updatedAt: string;
 };
 
+const TOKEN_KEY = "goosefs_auth_token";
+
+export function getToken(): string | null {
+  try {
+    return localStorage.getItem(TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setToken(token: string): void {
+  localStorage.setItem(TOKEN_KEY, token);
+}
+
+export function clearToken(): void {
+  localStorage.removeItem(TOKEN_KEY);
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(init?.headers as Record<string, string> | undefined),
+  };
+  const token = getToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
   const res = await fetch(path, {
     ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
+    headers,
   });
   if (!res.ok) {
     let message = `请求失败 (${res.status})`;
@@ -41,7 +76,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       /* ignore */
     }
-    throw new Error(message);
+    if (res.status === 401 && !path.includes("/auth/login")) {
+      clearToken();
+    }
+    throw new ApiError(res.status, message);
   }
   if (res.status === 204) {
     return undefined as T;
@@ -50,6 +88,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  login: (account: string, password: string) =>
+    request<AuthSessionDto>("/api/v1/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ account, password }),
+    }),
+  logout: () =>
+    request<void>("/api/v1/auth/logout", { method: "POST" }),
+  me: () => request<AuthUserDto>("/api/v1/auth/me"),
   workspace: () => request<WorkspaceDto>("/api/v1/workspace"),
   projects: () =>
     request<{ projects: ProjectDto[] }>("/api/v1/projects").then(
@@ -68,6 +114,24 @@ export const api = {
     request<{ tasks: TaskDto[] }>(
       `/api/v1/projects/${projectId}/calendar?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
     ).then((r) => r.tasks),
+  tasks: (query?: {
+    overdue?: boolean;
+    projectId?: string;
+    labelId?: string;
+    priority?: TaskPriority;
+  }) => {
+    const params = new URLSearchParams();
+    if (query?.overdue) params.set("overdue", "true");
+    if (query?.projectId) params.set("project_id", query.projectId);
+    if (query?.labelId) params.set("label_id", query.labelId);
+    if (query?.priority) params.set("priority", query.priority);
+    const qs = params.toString();
+    return request<{ tasks: TaskDto[] }>(
+      `/api/v1/tasks${qs ? `?${qs}` : ""}`,
+    ).then((r) => r.tasks);
+  },
+  getTask: (taskId: string) =>
+    request<TaskDto>(`/api/v1/tasks/${taskId}`),
   createTask: (projectId: string, body: CreateTaskBody) =>
     request<TaskDto>(`/api/v1/projects/${projectId}/tasks`, {
       method: "POST",

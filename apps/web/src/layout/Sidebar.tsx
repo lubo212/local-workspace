@@ -3,10 +3,12 @@ import {
   ChevronLeft,
   ChevronRight,
   FolderKanban,
+  LogOut,
   Settings,
 } from "lucide-react";
 import { NavLink } from "react-router-dom";
 import { UI_COPY } from "@goosefs/types";
+import { useAuth } from "../hooks/useAuth";
 import { useProjects } from "../hooks/useProjects";
 
 type Props = {
@@ -16,6 +18,7 @@ type Props = {
 
 export function Sidebar({ collapsed, onToggleCollapsed }: Props) {
   const { projects } = useProjects();
+  const { user, logout } = useAuth();
 
   return (
     <aside
@@ -131,6 +134,22 @@ export function Sidebar({ collapsed, onToggleCollapsed }: Props) {
           >
             <span>{UI_COPY.labels}</span>
           </NavLink>
+        ) : null}
+        {user ? (
+          <button
+            type="button"
+            className="nav-item sidebar-logout"
+            title={UI_COPY.logout}
+            onClick={() => void logout()}
+          >
+            <LogOut size={16} aria-hidden />
+            {!collapsed ? (
+              <span>
+                {UI_COPY.logout}
+                <span className="sidebar-account">（{user.account}）</span>
+              </span>
+            ) : null}
+          </button>
         ) : null}
       </div>
     </aside>
