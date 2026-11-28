@@ -38,4 +38,13 @@ export const UI_COPY = {
   confirm: "确定",
   deleteProject: "删除项目",
   deleteTask: "删除工作项",
+  reply: "回复",
+  edit: "编辑",
+  delete: "删除",
+  save: "保存",
+  cancel: "取消",
+  sendComment: "发表评论",
+  commentPlaceholder: "写一条评论…（支持 Markdown）",
+  noActivity: "暂无活动",
+  noComments: "暂无评论",
 } as const;

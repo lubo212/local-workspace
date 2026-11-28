@@ -12,6 +12,7 @@ import {
 import { PriorityIcon } from "../icons/PriorityIcon";
 import { StateIcon } from "../icons/StateIcon";
 import { DateField } from "./DateField";
+import { TaskActivityComments } from "./TaskActivityComments";
 
 export type TaskDraft = {
   title: string;
@@ -88,6 +89,7 @@ export function TaskDetailDrawer({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dateInvalid, setDateInvalid] = useState(false);
+  const [collabRefresh, setCollabRefresh] = useState(0);
   const hydratedKeyRef = useRef<string | null>(null);
   const titleInputId = useId();
   const startDateId = useId();
@@ -136,6 +138,14 @@ export function TaskDetailDrawer({
   const column = columns.find((c) => c.id === columnId);
   const canSubmit = title.trim().length > 0;
 
+  const patchAndRefresh = async (
+    taskId: string,
+    patch: Parameters<typeof onPatch>[1],
+  ) => {
+    await onPatch(taskId, patch);
+    setCollabRefresh((n) => n + 1);
+  };
+
   const showDateRangeError = (focus: "start" | "due" = "due") => {
     setError(DATE_RANGE_ERROR);
     setDateInvalid(true);
@@ -168,7 +178,7 @@ export function TaskDetailDrawer({
       return;
     }
     try {
-      await onPatch(task.id, { startAt: next });
+      await patchAndRefresh(task.id, { startAt: next });
     } catch (err) {
       const message =
         err instanceof Error ? err.message : "更新失败，请重试";
@@ -198,7 +208,7 @@ export function TaskDetailDrawer({
       return;
     }
     try {
-      await onPatch(task.id, { dueAt: next });
+      await patchAndRefresh(task.id, { dueAt: next });
     } catch (err) {
       const message =
         err instanceof Error ? err.message : "更新失败，请重试";
@@ -251,7 +261,7 @@ export function TaskDetailDrawer({
           patch.dueAt = dueAt;
         }
         if (Object.keys(patch).length) {
-          await onPatch(task.id, patch);
+          await patchAndRefresh(task.id, patch);
         }
         await onConfirmSave();
       }
@@ -331,7 +341,7 @@ export function TaskDetailDrawer({
           onBlur={() => {
             if (isCreate || !task) return;
             if (title.trim() && title.trim() !== task.title) {
-              void onPatch(task.id, { title: title.trim() });
+              void patchAndRefresh(task.id, { title: title.trim() });
             }
           }}
         />
@@ -343,7 +353,7 @@ export function TaskDetailDrawer({
           onBlur={() => {
             if (isCreate || !task) return;
             if (descriptionMd !== task.descriptionMd) {
-              void onPatch(task.id, { descriptionMd });
+              void patchAndRefresh(task.id, { descriptionMd });
             }
           }}
           rows={4}
@@ -359,7 +369,7 @@ export function TaskDetailDrawer({
                 if (isCreate) {
                   onDraftChange({ columnId: next });
                 } else if (task) {
-                  void onPatch(task.id, { columnId: next });
+                  void patchAndRefresh(task.id, { columnId: next });
                 }
               }}
             >
@@ -386,7 +396,7 @@ export function TaskDetailDrawer({
                 if (isCreate) {
                   onDraftChange({ priority: next });
                 } else if (task) {
-                  void onPatch(task.id, { priority: next });
+                  void patchAndRefresh(task.id, { priority: next });
                 }
               }}
             >
@@ -450,7 +460,7 @@ export function TaskDetailDrawer({
                         return;
                       }
                       if (task) {
-                        void onPatch(task.id, { labelIds: next }).catch(
+                        void patchAndRefresh(task.id, { labelIds: next }).catch(
                           (err) => {
                             setError(
                               err instanceof Error
@@ -504,17 +514,11 @@ export function TaskDetailDrawer({
               ))}
             </div>
             <div className="task-drawer-tab-panel">
-              {tab === "activity" || tab === "all" ? (
-                <p className="drawer-placeholder">
-                  活动流水骨架：字段变更将在 Phase 3 完整展示（服务端已写入
-                  activities）。
-                </p>
-              ) : null}
-              {tab === "comments" || tab === "all" ? (
-                <p className="drawer-placeholder">
-                  评论骨架：富文本 / 回复 / 反应将在 Phase 3 实现。
-                </p>
-              ) : null}
+              <TaskActivityComments
+                taskId={task!.id}
+                tab={tab}
+                refreshToken={collabRefresh}
+              />
             </div>
           </>
         ) : null}

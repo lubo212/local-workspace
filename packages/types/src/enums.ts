@@ -61,8 +61,22 @@ export const TaskActivityActionSchema = z.enum([
   "created",
   "updated",
   "moved",
+  "deleted",
   "commented",
   "comment_edited",
   "comment_deleted",
 ]);
 export type TaskActivityAction = z.infer<typeof TaskActivityActionSchema>;
+
+/** 活动流水字段展示名 */
+export const ACTIVITY_FIELD_LABELS: Record<string, string> = {
+  title: "标题",
+  description_md: "描述",
+  priority: "优先级",
+  start_at: "开始日期",
+  due_at: "到期日",
+  status: "状态",
+  completed_at: "完毕时间",
+  labels: "标签",
+  parent_id: "父任务",
+};

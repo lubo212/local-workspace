@@ -1201,6 +1201,171 @@
   color: var(--text-tertiary);
   line-height: 1.45;
 }
+.task-collab {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  margin-top: 0.35rem;
+}
+.task-collab-error {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--danger-overdue);
+}
+.task-collab-empty {
+  margin: 0;
+  list-style: none;
+  font-size: 0.8125rem;
+  color: var(--text-tertiary);
+}
+.collab-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+.activity-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  padding-bottom: 0.55rem;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.activity-text {
+  margin: 0;
+  font-size: 0.8125rem;
+  color: var(--text-primary);
+  line-height: 1.4;
+}
+.activity-time,
+.comment-time {
+  font-size: 0.6875rem;
+  color: var(--text-tertiary);
+}
+.comment-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.45rem 0 0.55rem;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.comment-item.is-reply {
+  margin-left: 0.85rem;
+  padding-left: 0.65rem;
+  border-left: 2px solid var(--border-subtle);
+  border-bottom: none;
+}
+.comment-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem 0.5rem;
+  font-size: 0.75rem;
+}
+.comment-author {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.comment-edited {
+  color: var(--text-tertiary);
+  font-size: 0.6875rem;
+}
+.comment-body {
+  font-size: 0.8125rem;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.45;
+}
+.comment-replies {
+  list-style: none;
+  margin: 0.25rem 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+.comment-reactions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}
+.reaction-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  border-radius: 6px;
+  padding: 0.1rem 0.35rem;
+  font-size: 0.75rem;
+  cursor: pointer;
+  color: var(--text-secondary);
+}
+.reaction-chip:hover,
+.reaction-chip.is-mine {
+  border-color: var(--accent-primary);
+  background: color-mix(in srgb, var(--accent-primary) 8%, white);
+}
+.reaction-count {
+  font-size: 0.6875rem;
+  color: var(--text-secondary);
+}
+.comment-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.65rem;
+}
+.btn-text {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  font-size: 0.75rem;
+  color: var(--accent-primary);
+  cursor: pointer;
+}
+.btn-text:hover {
+  text-decoration: underline;
+}
+.btn-danger-text {
+  color: var(--danger-overdue);
+}
+.comment-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding-top: 0.25rem;
+}
+.comment-reply-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+.comment-textarea {
+  width: 100%;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 0.5rem 0.65rem;
+  font: inherit;
+  font-size: 0.8125rem;
+  resize: vertical;
+  min-height: 4rem;
+  background: var(--bg-surface);
+}
+.comment-textarea:focus {
+  outline: none;
+  border-color: var(--accent-primary);
+}
+.btn-compact {
+  align-self: flex-start;
+  padding: 0.35rem 0.75rem;
+  font-size: 0.8125rem;
+}
 .project-create {
   display: flex;
   gap: 0.5rem;

@@ -3,18 +3,22 @@ import { Scalar } from "@scalar/hono-api-reference";
 import { projects, workspaces } from "@goosefs/db";
 import {
   BoardColumnKeySchema,
+  CreateCommentBodySchema,
   CreateLabelBodySchema,
   CreateProjectBodySchema,
   CreateTaskBodySchema,
   MoveTaskBodySchema,
+  PatchCommentBodySchema,
   PatchLabelBodySchema,
   PatchTaskBodySchema,
+  TaskActivityActionSchema,
   TaskPrioritySchema,
   UI_COPY,
 } from "@goosefs/types";
 import { eq } from "drizzle-orm";
 import { getDb } from "./db.js";
 import { apiError, newId, nowIso, slugify } from "./lib/util.js";
+import { listActivities } from "./services/activity.js";
 import {
   archiveProject,
   getBoard,
@@ -24,6 +28,14 @@ import {
   listWorkspaceColumns,
 } from "./services/board.js";
 import { listCalendarTasks } from "./services/calendar.js";
+import {
+  addReaction,
+  createComment,
+  listComments,
+  patchComment,
+  removeReaction,
+  softDeleteComment,
+} from "./services/comments.js";
 import {
   createJournalEntry,
   listJournalByDay,
@@ -107,6 +119,58 @@ function badRequest(message: string) {
 function notFound(message: string) {
   return apiError("not_found", message);
 }
+
+function forbidden(message: string) {
+  return apiError("forbidden", message);
+}
+
+function serviceErrorStatus(err: unknown): number {
+  if (err && typeof err === "object" && "status" in err) {
+    return (err as { status: number }).status;
+  }
+  return 400;
+}
+
+function serviceErrorMessage(err: unknown, fallback: string): string {
+  return err instanceof Error ? err.message : fallback;
+}
+
+const ActivitySchema = z
+  .object({
+    id: z.string(),
+    taskId: z.string(),
+    actorUserId: z.string().nullable(),
+    action: TaskActivityActionSchema,
+    field: z.string().nullable(),
+    oldValue: z.string().nullable(),
+    newValue: z.string().nullable(),
+    createdAt: z.string(),
+  })
+  .openapi("TaskActivity");
+
+const CommentReactionSchema = z
+  .object({
+    emoji: z.string(),
+    count: z.number().int(),
+    reactedByMe: z.boolean(),
+  })
+  .openapi("CommentReaction");
+
+const CommentSchema = z
+  .object({
+    id: z.string(),
+    taskId: z.string(),
+    authorUserId: z.string(),
+    authorAccount: z.string(),
+    parentId: z.string().nullable(),
+    bodyMd: z.string(),
+    createdAt: z.string(),
+    updatedAt: z.string(),
+    editedAt: z.string().nullable(),
+    canEdit: z.boolean(),
+    reactions: z.array(CommentReactionSchema),
+  })
+  .openapi("TaskComment");
 
 export function createApp() {
   const app = new OpenAPIHono();
@@ -536,6 +600,325 @@ export function createApp() {
   app.openapi(
     createRoute({
       method: "get",
+      path: "/api/v1/tasks/{taskId}/activities",
+      tags: ["活动"],
+      summary: "任务活动时间线",
+      request: {
+        params: z.object({ taskId: z.string() }),
+        query: z.object({
+          order: z.enum(["asc", "desc"]).optional(),
+        }),
+      },
+      responses: {
+        200: {
+          description: "活动列表",
+          content: {
+            "application/json": {
+              schema: z.object({ activities: z.array(ActivitySchema) }),
+            },
+          },
+        },
+        404: {
+          description: "任务不存在",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => {
+      const { taskId } = c.req.valid("param");
+      const { order } = c.req.valid("query");
+      const { db } = getDb();
+      if (!getTask(db, taskId)) {
+        return c.json(apiError("not_found", "任务不存在"), 404);
+      }
+      return c.json(
+        { activities: listActivities(db, taskId, order ?? "desc") },
+        200,
+      );
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get",
+      path: "/api/v1/tasks/{taskId}/comments",
+      tags: ["评论"],
+      summary: "任务评论列表",
+      request: { params: z.object({ taskId: z.string() }) },
+      responses: {
+        200: {
+          description: "评论列表",
+          content: {
+            "application/json": {
+              schema: z.object({ comments: z.array(CommentSchema) }),
+            },
+          },
+        },
+        404: {
+          description: "任务不存在",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => {
+      const { taskId } = c.req.valid("param");
+      const { db, userId } = getDb();
+      try {
+        return c.json(
+          { comments: listComments(db, taskId, userId) },
+          200,
+        );
+      } catch (err) {
+        const message = serviceErrorMessage(err, "读取评论失败");
+        return c.json(notFound(message), 404);
+      }
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/api/v1/tasks/{taskId}/comments",
+      tags: ["评论"],
+      summary: "发表评论（可一层回复）",
+      request: {
+        params: z.object({ taskId: z.string() }),
+        body: {
+          content: {
+            "application/json": { schema: CreateCommentBodySchema },
+          },
+        },
+      },
+      responses: {
+        201: {
+          description: "已创建",
+          content: { "application/json": { schema: CommentSchema } },
+        },
+        400: {
+          description: "参数错误",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+        404: {
+          description: "任务不存在",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => {
+      const { taskId } = c.req.valid("param");
+      const body = c.req.valid("json");
+      const { db, userId } = getDb();
+      try {
+        return c.json(createComment(db, taskId, userId, body), 201);
+      } catch (err) {
+        const status = serviceErrorStatus(err);
+        const message = serviceErrorMessage(err, "发表评论失败");
+        if (status === 404) return c.json(notFound(message), 404);
+        return c.json(badRequest(message), 400);
+      }
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "patch",
+      path: "/api/v1/tasks/{taskId}/comments/{commentId}",
+      tags: ["评论"],
+      summary: "编辑评论（仅作者）",
+      request: {
+        params: z.object({
+          taskId: z.string(),
+          commentId: z.string(),
+        }),
+        body: {
+          content: {
+            "application/json": { schema: PatchCommentBodySchema },
+          },
+        },
+      },
+      responses: {
+        200: {
+          description: "已更新",
+          content: { "application/json": { schema: CommentSchema } },
+        },
+        400: {
+          description: "参数错误",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+        403: {
+          description: "非作者",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+        404: {
+          description: "不存在",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => {
+      const { taskId, commentId } = c.req.valid("param");
+      const body = c.req.valid("json");
+      const { db, userId } = getDb();
+      try {
+        return c.json(
+          patchComment(db, taskId, commentId, userId, body),
+          200,
+        );
+      } catch (err) {
+        const status = serviceErrorStatus(err);
+        const message = serviceErrorMessage(err, "编辑评论失败");
+        if (status === 404) return c.json(notFound(message), 404);
+        if (status === 403) return c.json(forbidden(message), 403);
+        return c.json(badRequest(message), 400);
+      }
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "delete",
+      path: "/api/v1/tasks/{taskId}/comments/{commentId}",
+      tags: ["评论"],
+      summary: "删除评论（仅作者，软删）",
+      request: {
+        params: z.object({
+          taskId: z.string(),
+          commentId: z.string(),
+        }),
+      },
+      responses: {
+        204: { description: "已删除" },
+        400: {
+          description: "参数错误",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+        403: {
+          description: "非作者",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+        404: {
+          description: "不存在",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => {
+      const { taskId, commentId } = c.req.valid("param");
+      const { db, userId } = getDb();
+      try {
+        if (!softDeleteComment(db, taskId, commentId, userId)) {
+          return c.json(apiError("not_found", "评论不存在"), 404);
+        }
+        return c.body(null, 204);
+      } catch (err) {
+        const status = serviceErrorStatus(err);
+        const message = serviceErrorMessage(err, "删除评论失败");
+        if (status === 403) return c.json(forbidden(message), 403);
+        if (status === 404) return c.json(notFound(message), 404);
+        return c.json(badRequest(message), 400);
+      }
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "put",
+      path: "/api/v1/tasks/{taskId}/comments/{commentId}/reactions/{emoji}",
+      tags: ["评论"],
+      summary: "添加表情反应",
+      request: {
+        params: z.object({
+          taskId: z.string(),
+          commentId: z.string(),
+          emoji: z.string().min(1),
+        }),
+      },
+      responses: {
+        200: {
+          description: "已添加",
+          content: { "application/json": { schema: CommentSchema } },
+        },
+        400: {
+          description: "参数错误",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+        404: {
+          description: "不存在",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => {
+      const { taskId, commentId, emoji } = c.req.valid("param");
+      const { db, userId } = getDb();
+      try {
+        return c.json(
+          addReaction(db, taskId, commentId, userId, decodeURIComponent(emoji)),
+          200,
+        );
+      } catch (err) {
+        const status = serviceErrorStatus(err);
+        const message = serviceErrorMessage(err, "添加反应失败");
+        if (status === 404) return c.json(notFound(message), 404);
+        return c.json(badRequest(message), 400);
+      }
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "delete",
+      path: "/api/v1/tasks/{taskId}/comments/{commentId}/reactions/{emoji}",
+      tags: ["评论"],
+      summary: "取消表情反应",
+      request: {
+        params: z.object({
+          taskId: z.string(),
+          commentId: z.string(),
+          emoji: z.string().min(1),
+        }),
+      },
+      responses: {
+        200: {
+          description: "已取消",
+          content: { "application/json": { schema: CommentSchema } },
+        },
+        400: {
+          description: "参数错误",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+        404: {
+          description: "不存在",
+          content: { "application/json": { schema: ErrorSchema } },
+        },
+      },
+    }),
+    (c) => {
+      const { taskId, commentId, emoji } = c.req.valid("param");
+      const { db, userId } = getDb();
+      try {
+        return c.json(
+          removeReaction(
+            db,
+            taskId,
+            commentId,
+            userId,
+            decodeURIComponent(emoji),
+          ),
+          200,
+        );
+      } catch (err) {
+        const status = serviceErrorStatus(err);
+        const message = serviceErrorMessage(err, "取消反应失败");
+        if (status === 404) return c.json(notFound(message), 404);
+        return c.json(badRequest(message), 400);
+      }
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get",
       path: "/api/v1/labels",
       tags: ["标签"],
       summary: "工作区标签",
@@ -849,8 +1232,8 @@ export function createApp() {
     openapi: "3.1.0",
     info: {
       title: "个人工作台 API",
-      version: "0.2.0",
-      description: "goosefs 工作台 REST（Phase 2 项目/看板/任务）",
+      version: "0.3.0",
+      description: "个人工作台 REST（项目 / 看板 / 任务 / 活动 / 评论）",
     },
   });
 

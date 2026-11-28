@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   BoardColumnKeySchema,
+  TaskActivityActionSchema,
   TaskPrioritySchema,
   TaskTypeSchema,
 } from "./enums.js";
@@ -112,3 +113,49 @@ export const MoveTaskBodySchema = z.object({
   sortOrder: z.number().int().optional(),
 });
 export type MoveTaskBody = z.infer<typeof MoveTaskBodySchema>;
+
+export const TaskActivityDtoSchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  actorUserId: z.string().nullable(),
+  action: TaskActivityActionSchema,
+  field: z.string().nullable(),
+  oldValue: z.string().nullable(),
+  newValue: z.string().nullable(),
+  createdAt: z.string(),
+});
+export type TaskActivityDto = z.infer<typeof TaskActivityDtoSchema>;
+
+export const CommentReactionDtoSchema = z.object({
+  emoji: z.string(),
+  count: z.number().int(),
+  reactedByMe: z.boolean(),
+});
+export type CommentReactionDto = z.infer<typeof CommentReactionDtoSchema>;
+
+export const TaskCommentDtoSchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  authorUserId: z.string(),
+  authorAccount: z.string(),
+  parentId: z.string().nullable(),
+  bodyMd: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  editedAt: z.string().nullable(),
+  canEdit: z.boolean(),
+  reactions: z.array(CommentReactionDtoSchema),
+});
+export type TaskCommentDto = z.infer<typeof TaskCommentDtoSchema>;
+
+/** 空评论可发（Markdown textarea v1） */
+export const CreateCommentBodySchema = z.object({
+  bodyMd: z.string(),
+  parentId: z.string().nullable().optional(),
+});
+export type CreateCommentBody = z.infer<typeof CreateCommentBodySchema>;
+
+export const PatchCommentBodySchema = z.object({
+  bodyMd: z.string(),
+});
+export type PatchCommentBody = z.infer<typeof PatchCommentBodySchema>;
