@@ -2,6 +2,7 @@
 //!
 //! 此后 API、鉴权、迁移和任务规则只改这个 crate，不再往 TypeScript API 加功能。
 
+mod agents;
 mod auth;
 pub mod db;
 mod error;

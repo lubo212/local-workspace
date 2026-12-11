@@ -45,6 +45,7 @@ function emptyDraft(columnId: string): TaskDraft {
     dueAt: null,
     columnId,
     labelIds: [],
+    agentId: null,
   };
 }
 
@@ -257,6 +258,7 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
       dueAt?: string | null;
       columnId?: string;
       labelIds?: string[];
+      agentId?: string | null;
     },
   ) => {
     try {
@@ -280,6 +282,7 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
       startAt: draft.startAt,
       dueAt: draft.dueAt,
       labelIds: draft.labelIds,
+      agentId: draft.agentId,
     });
     upsertTask(created);
     try {

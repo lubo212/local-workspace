@@ -17,6 +17,10 @@ import type {
   TaskPriority,
   WorkspaceDto,
   LabelDto,
+  AgentDto,
+  RuntimeDto,
+  DaemonTokenIssued,
+  DaemonTokenRow,
 } from "@goosefs/types";
 
 export type JournalEntry = {
@@ -213,4 +217,40 @@ export const api = {
       `/api/v1/tasks/${taskId}/comments/${commentId}/reactions/${encodeURIComponent(emoji)}`,
       { method: "DELETE" },
     ),
+  runtimes: () =>
+    request<{ runtimes: RuntimeDto[] }>("/api/v1/runtimes").then(
+      (r) => r.runtimes,
+    ),
+  agents: () =>
+    request<{ agents: AgentDto[] }>("/api/v1/agents").then((r) => r.agents),
+  createAgent: (body: {
+    name: string;
+    instructions?: string;
+    runtimeId: string;
+  }) =>
+    request<AgentDto>("/api/v1/agents", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  patchAgent: (
+    agentId: string,
+    body: {
+      name?: string;
+      instructions?: string;
+      runtimeId?: string;
+      archived?: boolean;
+    },
+  ) =>
+    request<AgentDto>(`/api/v1/agents/${agentId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  issueDaemonToken: () =>
+    request<DaemonTokenIssued>("/api/v1/auth/daemon-token", { method: "POST" }),
+  daemonTokens: () =>
+    request<{ tokens: DaemonTokenRow[] }>("/api/v1/auth/daemon-tokens").then(
+      (r) => r.tokens,
+    ),
+  revokeDaemonToken: (tokenId: string) =>
+    request<void>(`/api/v1/auth/daemon-tokens/${tokenId}`, { method: "DELETE" }),
 };

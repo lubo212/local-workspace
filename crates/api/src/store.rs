@@ -55,6 +55,8 @@ pub struct TaskDto {
     pub updated_at: String,
     pub label_ids: Vec<String>,
     pub child_count: i64,
+    pub agent_id: Option<String>,
+    pub agent_name: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -122,13 +124,23 @@ struct TaskRow {
     #[allow(dead_code)]
     created_at: String,
     updated_at: String,
+    agent_id: Option<String>,
 }
 
 fn sql_err(err: rusqlite::Error) -> Fail {
     Fail::internal(err.to_string())
 }
 
-fn map_task(row: &TaskRow, label_ids: Vec<String>, child_count: i64) -> TaskDto {
+fn map_task(
+    row: &TaskRow,
+    label_ids: Vec<String>,
+    child_count: i64,
+    agent_names: &std::collections::HashMap<String, String>,
+) -> TaskDto {
+    let agent_name = row
+        .agent_id
+        .as_ref()
+        .and_then(|id| agent_names.get(id).cloned());
     TaskDto {
         id: row.id.clone(),
         project_id: row.project_id.clone(),
@@ -146,6 +158,8 @@ fn map_task(row: &TaskRow, label_ids: Vec<String>, child_count: i64) -> TaskDto 
         updated_at: row.updated_at.clone(),
         label_ids,
         child_count,
+        agent_id: row.agent_id.clone(),
+        agent_name,
     }
 }
 
@@ -166,10 +180,11 @@ fn read_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRow> {
         completed_at: row.get(12)?,
         created_at: row.get(13)?,
         updated_at: row.get(14)?,
+        agent_id: row.get(15)?,
     })
 }
 
-const TASK_COLS: &str = "id, project_id, parent_id, column_id, title, description_md, priority, start_at, due_at, task_type, depth, sort_order, completed_at, created_at, updated_at";
+const TASK_COLS: &str = "id, project_id, parent_id, column_id, title, description_md, priority, start_at, due_at, task_type, depth, sort_order, completed_at, created_at, updated_at, agent_id";
 
 fn get_task_row(conn: &Connection, task_id: &str) -> Result<Option<TaskRow>, Fail> {
     conn.query_row(
@@ -214,10 +229,12 @@ fn to_task_dto(conn: &Connection, task_id: &str) -> Result<Option<TaskDto>, Fail
             |row| row.get(0),
         )
         .map_err(sql_err)?;
+    let names = crate::agents::agent_names(conn)?;
     Ok(Some(map_task(
         &row,
         labels.get(task_id).cloned().unwrap_or_default(),
         child_count,
+        &names,
     )))
 }
 
@@ -435,6 +452,7 @@ fn load_project_tasks(conn: &Connection, project_id: &str) -> Result<Vec<TaskDto
 fn tasks_to_dtos(conn: &Connection, rows: &[TaskRow]) -> Result<Vec<TaskDto>, Fail> {
     let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
     let labels = label_map(conn, &ids)?;
+    let names = crate::agents::agent_names(conn)?;
     let mut child_count: HashMap<String, i64> = HashMap::new();
     for row in rows {
         if let Some(parent) = &row.parent_id {
@@ -448,6 +466,7 @@ fn tasks_to_dtos(conn: &Connection, rows: &[TaskRow]) -> Result<Vec<TaskDto>, Fa
                 row,
                 labels.get(&row.id).cloned().unwrap_or_default(),
                 child_count.get(&row.id).copied().unwrap_or(0),
+                &names,
             )
         })
         .collect())
@@ -545,6 +564,7 @@ pub struct CreateTask<'a> {
     pub start_at: Option<&'a str>,
     pub due_at: Option<&'a str>,
     pub description_md: Option<&'a str>,
+    pub agent_id: Option<&'a str>,
 }
 
 pub fn create_task(
@@ -579,6 +599,10 @@ pub fn create_task(
             return Err(Fail::bad("参数错误"));
         }
     }
+    let assigned = body.agent_id.map(str::trim).filter(|value| !value.is_empty());
+    if let Some(agent_id) = assigned {
+        crate::agents::validate_agent_for_project(conn, project_id, agent_id)?;
+    }
     let created_at = now_iso();
     let task_id = auth::new_id();
     let sort_order = next_sort(conn, project_id, column_id)?;
@@ -610,7 +634,10 @@ pub fn create_task(
     if !body.label_ids.is_empty() {
         replace_labels(conn, &task_id, body.label_ids)?;
     }
-    append_activity(conn, &task_id, "created", None, None, Some(title), None)?;
+    record_activity(conn, &task_id, "created", None, None, Some(title), None)?;
+    if let Some(agent_id) = assigned {
+        crate::agents::set_task_agent(conn, &task_id, Some(agent_id))?;
+    }
     to_task_dto(conn, &task_id)?.ok_or_else(|| Fail::internal("创建后读取失败"))
 }
 
@@ -669,7 +696,7 @@ fn replace_labels(conn: &Connection, task_id: &str, label_ids: &[String]) -> Res
     Ok(())
 }
 
-fn append_activity(
+pub(crate) fn record_activity(
     conn: &Connection,
     task_id: &str,
     action: &str,
@@ -748,7 +775,7 @@ pub fn move_task(conn: &Connection, task_id: &str, body: MoveTask<'_>) -> Result
     )
     .map_err(sql_err)?;
     if next_column_id != row.column_id {
-        append_activity(
+        record_activity(
             conn,
             task_id,
             "moved",
@@ -759,7 +786,7 @@ pub fn move_task(conn: &Connection, task_id: &str, body: MoveTask<'_>) -> Result
         )?;
     }
     if completed_at != row.completed_at {
-        append_activity(
+        record_activity(
             conn,
             task_id,
             "updated",
@@ -798,6 +825,7 @@ pub struct PatchTask<'a> {
     pub column_id: Option<&'a str>,
     pub label_ids: Option<&'a [String]>,
     pub parent_id: Option<Option<&'a str>>,
+    pub agent_id: Option<Option<&'a str>>,
 }
 
 pub fn patch_task(conn: &Connection, task_id: &str, body: PatchTask<'_>) -> Result<TaskDto, Fail> {
@@ -838,13 +866,13 @@ pub fn patch_task(conn: &Connection, task_id: &str, body: PatchTask<'_>) -> Resu
             return Err(Fail::bad("请填写工作项标题"));
         }
         if next != fresh.title {
-            append_activity(conn, task_id, "updated", Some("title"), Some(&fresh.title), Some(next), None)?;
+            record_activity(conn, task_id, "updated", Some("title"), Some(&fresh.title), Some(next), None)?;
             title = next.to_string();
         }
     }
     if let Some(next) = body.description_md {
         if next != fresh.description_md {
-            append_activity(
+            record_activity(
                 conn,
                 task_id,
                 "updated",
@@ -861,13 +889,13 @@ pub fn patch_task(conn: &Connection, task_id: &str, body: PatchTask<'_>) -> Resu
             return Err(Fail::bad("参数错误"));
         }
         if next != fresh.priority {
-            append_activity(conn, task_id, "updated", Some("priority"), Some(&fresh.priority), Some(next), None)?;
+            record_activity(conn, task_id, "updated", Some("priority"), Some(&fresh.priority), Some(next), None)?;
             priority = next.to_string();
         }
     }
     if let Some(next) = body.start_at {
         if next != fresh.start_at.as_deref() {
-            append_activity(
+            record_activity(
                 conn,
                 task_id,
                 "updated",
@@ -881,7 +909,7 @@ pub fn patch_task(conn: &Connection, task_id: &str, body: PatchTask<'_>) -> Resu
     }
     if let Some(next) = body.due_at {
         if next != fresh.due_at.as_deref() {
-            append_activity(
+            record_activity(
                 conn,
                 task_id,
                 "updated",
@@ -910,6 +938,9 @@ pub fn patch_task(conn: &Connection, task_id: &str, body: PatchTask<'_>) -> Resu
         params![title, description, priority, start_at, due_at, now_iso(), task_id],
     )
     .map_err(sql_err)?;
+    if let Some(agent_id) = body.agent_id {
+        crate::agents::set_task_agent(conn, task_id, agent_id)?;
+    }
     if let Some(label_ids) = body.label_ids {
         let prev = label_map(conn, &[task_id.to_string()])?
             .remove(task_id)
@@ -920,7 +951,7 @@ pub fn patch_task(conn: &Connection, task_id: &str, body: PatchTask<'_>) -> Resu
         next_sorted.sort();
         if prev_sorted != next_sorted {
             replace_labels(conn, task_id, label_ids)?;
-            append_activity(
+            record_activity(
                 conn,
                 task_id,
                 "updated",
@@ -944,7 +975,7 @@ pub fn soft_delete_task(conn: &Connection, task_id: &str) -> Result<bool, Fail> 
         params![deleted_at, task_id],
     )
     .map_err(sql_err)?;
-    append_activity(conn, task_id, "deleted", None, None, None, None)?;
+    record_activity(conn, task_id, "deleted", None, None, None, None)?;
     Ok(true)
 }
 
@@ -962,7 +993,7 @@ pub fn list_activities(conn: &Connection, task_id: &str, order_desc: bool) -> Re
             let action: String = row.get(3)?;
             let action = match action.as_str() {
                 "created" | "updated" | "moved" | "deleted" | "commented" | "comment_edited"
-                | "comment_deleted" => action,
+                | "comment_deleted" | "agent_started" => action,
                 _ => "updated".into(),
             };
             Ok(ActivityDto {
@@ -996,9 +1027,10 @@ pub fn list_calendar(conn: &Connection, project_id: &str, from: &str, to: &str) 
         .map_err(sql_err)?;
     let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
     let labels = label_map(conn, &ids)?;
+    let names = crate::agents::agent_names(conn)?;
     Ok(rows
         .iter()
-        .map(|row| map_task(row, labels.get(&row.id).cloned().unwrap_or_default(), 0))
+        .map(|row| map_task(row, labels.get(&row.id).cloned().unwrap_or_default(), 0, &names))
         .collect())
 }
 
@@ -1288,7 +1320,7 @@ pub fn create_comment(
         params![id, task_id, author.id, parent_id, body_md, created_at],
     )
     .map_err(sql_err)?;
-    append_activity(conn, task_id, "commented", None, None, Some(&id), Some(&author.id))?;
+    record_activity(conn, task_id, "commented", None, None, Some(&id), Some(&author.id))?;
     let row = conn
         .query_row(
             &format!("SELECT {COMMENT_COLS} FROM task_comments WHERE id = ?1"),
@@ -1320,7 +1352,7 @@ pub fn patch_comment(
         params![body_md, updated_at, comment_id],
     )
     .map_err(sql_err)?;
-    append_activity(
+    record_activity(
         conn,
         task_id,
         "comment_edited",
@@ -1373,7 +1405,7 @@ pub fn delete_comment(conn: &Connection, task_id: &str, comment_id: &str, user: 
         params![deleted_at, comment_id],
     )
     .map_err(sql_err)?;
-    append_activity(
+    record_activity(
         conn,
         task_id,
         "comment_deleted",

@@ -2,13 +2,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path as AxumPath, Query, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use crate::agents::{self, DaemonAuth};
 use crate::auth::{self, AuthUser};
 use crate::db::Db;
 use crate::error::json_error;
@@ -32,6 +33,7 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
     let public = Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/auth/login", post(login))
+        .route("/api/v1/daemon/login", post(daemon_machine_login))
         .route("/api/v1/openapi.json", get(openapi_json))
         .route("/api/docs", get(docs));
     let protected = Router::new()
@@ -70,9 +72,25 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
         )
         .route("/api/v1/journal", get(journal).post(create_journal))
         .route("/api/v1/journal/entries/{entry_id}", delete(delete_journal))
+        .route("/api/v1/auth/daemon-token", post(issue_daemon_token))
+        .route("/api/v1/auth/daemon-tokens", get(list_daemon_tokens))
+        .route(
+            "/api/v1/auth/daemon-tokens/{token_id}",
+            delete(revoke_daemon_token),
+        )
+        .route("/api/v1/agents", get(list_agents).post(create_agent))
+        .route("/api/v1/agents/{agent_id}", patch(patch_agent))
+        .route("/api/v1/runtimes", get(list_runtimes))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
+    let daemon = Router::new()
+        .route("/api/v1/daemon/register", post(daemon_register))
+        .route("/api/v1/daemon/heartbeat", post(daemon_heartbeat))
+        .route("/api/v1/daemon/tasks/claim", post(daemon_claim))
+        .route("/api/v1/daemon/tasks/{task_id}/finish", post(daemon_finish))
+        .layer(middleware::from_fn_with_state(state.clone(), require_daemon));
     public
         .merge(protected)
+        .merge(daemon)
         .fallback(fallback)
         .with_state(state)
 }
@@ -170,6 +188,315 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
     auth::bearer_from_header(headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()))
 }
 
+#[derive(Clone)]
+struct CurrentDaemon(DaemonAuth);
+
+async fn require_daemon(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    let header_value = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let auth = {
+        let db = state.db.lock().expect("db");
+        let principal = match auth::resolve_daemon_token(
+            &db.conn,
+            auth::bearer_from_header(header_value.as_deref()).as_deref(),
+        ) {
+            Ok(principal) => principal,
+            Err(err) => return err.into_response(),
+        };
+        let Some(principal) = principal else {
+            return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "请先登录");
+        };
+        let workspace_id = match agents::shared_workspace(&db.conn) {
+            Ok(id) => id,
+            Err(err) => return err.into_response(),
+        };
+        DaemonAuth {
+            token_id: principal.token_id,
+            user_id: principal.user_id,
+            workspace_id,
+        }
+    };
+    req.extensions_mut().insert(CurrentDaemon(auth));
+    next.run(req).await
+}
+
+async fn daemon_machine_login(State(state): State<AppState>) -> Response {
+    let db = state.db.lock().expect("db");
+    let user_id = match auth::ensure_machine_user(&db.conn) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    let (token, id) = match auth::issue_daemon_token(&db.conn, &user_id) {
+        Ok(issued) => issued,
+        Err(err) => return err.into_response(),
+    };
+    let created_at: Result<String, _> = db.conn.query_row(
+        "SELECT created_at FROM daemon_tokens WHERE id = ?1",
+        rusqlite::params![id],
+        |row| row.get(0),
+    );
+    match created_at {
+        Ok(created_at) => (
+            StatusCode::CREATED,
+            Json(json!({ "token": token, "id": id, "createdAt": created_at })),
+        )
+            .into_response(),
+        Err(err) => crate::error::Fail::internal(err.to_string()).into_response(),
+    }
+}
+
+async fn issue_daemon_token(
+    State(state): State<AppState>,
+    axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
+) -> Response {
+    let db = state.db.lock().expect("db");
+    let (token, id) = match auth::issue_daemon_token(&db.conn, &user.id) {
+        Ok(issued) => issued,
+        Err(err) => return err.into_response(),
+    };
+    let created_at: Result<String, _> = db.conn.query_row(
+        "SELECT created_at FROM daemon_tokens WHERE id = ?1",
+        rusqlite::params![id],
+        |row| row.get(0),
+    );
+    match created_at {
+        Ok(created_at) => (
+            StatusCode::CREATED,
+            Json(json!({ "token": token, "id": id, "createdAt": created_at })),
+        )
+            .into_response(),
+        Err(err) => crate::error::Fail::internal(err.to_string()).into_response(),
+    }
+}
+
+async fn list_daemon_tokens(
+    State(state): State<AppState>,
+    axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
+) -> Response {
+    let db = state.db.lock().expect("db");
+    match auth::list_daemon_tokens(&db.conn, &user.id) {
+        Ok(rows) => Json(json!({
+            "tokens": rows.iter().map(|row| json!({
+                "id": row.id,
+                "createdAt": row.created_at,
+            })).collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn revoke_daemon_token(
+    State(state): State<AppState>,
+    axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
+    AxumPath(token_id): AxumPath<String>,
+) -> Response {
+    let db = state.db.lock().expect("db");
+    match auth::revoke_daemon_token(&db.conn, &user.id, &token_id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "not_found", "令牌不存在"),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn list_agents(State(state): State<AppState>) -> Response {
+    let db = state.db.lock().expect("db");
+    let workspace_id = match agents::shared_workspace(&db.conn) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    match agents::list_agents(&db.conn, &workspace_id) {
+        Ok(rows) => Json(json!({ "agents": rows })).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateAgentBody {
+    name: String,
+    #[serde(default)]
+    instructions: String,
+    runtime_id: String,
+}
+
+async fn create_agent(
+    State(state): State<AppState>,
+    body: Result<Json<CreateAgentBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    let workspace_id = match agents::shared_workspace(&db.conn) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    match agents::create_agent(
+        &db.conn,
+        &workspace_id,
+        &body.name,
+        &body.instructions,
+        &body.runtime_id,
+    ) {
+        Ok(agent) => (StatusCode::CREATED, Json(agent)).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PatchAgentBody {
+    name: Option<String>,
+    instructions: Option<String>,
+    runtime_id: Option<String>,
+    archived: Option<bool>,
+}
+
+async fn patch_agent(
+    State(state): State<AppState>,
+    AxumPath(agent_id): AxumPath<String>,
+    body: Result<Json<PatchAgentBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    let workspace_id = match agents::shared_workspace(&db.conn) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    match agents::patch_agent(
+        &db.conn,
+        &workspace_id,
+        &agent_id,
+        body.name.as_deref(),
+        body.instructions.as_deref(),
+        body.runtime_id.as_deref(),
+        body.archived,
+    ) {
+        Ok(agent) => Json(agent).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn list_runtimes(State(state): State<AppState>) -> Response {
+    let db = state.db.lock().expect("db");
+    let workspace_id = match agents::shared_workspace(&db.conn) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    match agents::list_runtimes(&db.conn, &workspace_id) {
+        Ok(rows) => Json(json!({ "runtimes": rows })).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeBody {
+    provider: String,
+    name: String,
+    version: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegisterBody {
+    daemon_id: String,
+    device_name: String,
+    runtimes: Vec<RuntimeBody>,
+}
+
+async fn daemon_register(
+    State(state): State<AppState>,
+    axum::Extension(CurrentDaemon(auth)): axum::Extension<CurrentDaemon>,
+    body: Result<Json<RegisterBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let inputs: Vec<agents::RuntimeInput<'_>> = body
+        .runtimes
+        .iter()
+        .map(|runtime| agents::RuntimeInput {
+            provider: &runtime.provider,
+            name: &runtime.name,
+            version: &runtime.version,
+        })
+        .collect();
+    let db = state.db.lock().expect("db");
+    match agents::register(&db.conn, &auth, &body.daemon_id, &body.device_name, &inputs) {
+        Ok(rows) => Json(json!({ "runtimes": rows })).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DaemonIdBody {
+    daemon_id: String,
+}
+
+async fn daemon_heartbeat(
+    State(state): State<AppState>,
+    axum::Extension(CurrentDaemon(auth)): axum::Extension<CurrentDaemon>,
+    body: Result<Json<DaemonIdBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    match agents::heartbeat(&db.conn, &auth, &body.daemon_id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn daemon_claim(
+    State(state): State<AppState>,
+    axum::Extension(CurrentDaemon(auth)): axum::Extension<CurrentDaemon>,
+    body: Result<Json<DaemonIdBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let mut db = state.db.lock().expect("db");
+    match agents::claim(&mut db.conn, &auth, &body.daemon_id) {
+        Ok(Some(task)) => Json(task).into_response(),
+        Ok(None) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FinishBody {
+    run_id: String,
+    ok: bool,
+    #[serde(default)]
+    summary: String,
+}
+
+async fn daemon_finish(
+    State(state): State<AppState>,
+    axum::Extension(CurrentDaemon(auth)): axum::Extension<CurrentDaemon>,
+    AxumPath(task_id): AxumPath<String>,
+    body: Result<Json<FinishBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    match agents::finish(&db.conn, &auth, &task_id, &body.run_id, body.ok, &body.summary) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
 async fn workspace(State(state): State<AppState>) -> Response {
     let db = state.db.lock().expect("db");
     match store::workspace(&db.conn, &db.workspace_id) {
@@ -235,6 +562,7 @@ struct CreateTaskBody {
     start_at: Option<String>,
     due_at: Option<String>,
     description_md: Option<String>,
+    agent_id: Option<String>,
 }
 
 async fn create_task(
@@ -274,6 +602,7 @@ async fn create_task(
             start_at: body.start_at.as_deref(),
             due_at: body.due_at.as_deref(),
             description_md: body.description_md.as_deref(),
+            agent_id: body.agent_id.as_deref(),
         },
     ) {
         Ok(task) => (StatusCode::CREATED, Json(task)).into_response(),
@@ -335,6 +664,8 @@ struct PatchTaskBody {
     label_ids: Option<Vec<String>>,
     #[serde(default)]
     parent_id: Option<Option<String>>,
+    #[serde(default)]
+    agent_id: Option<Option<String>>,
 }
 
 async fn patch_task(
@@ -359,6 +690,7 @@ async fn patch_task(
             column_id: body.column_id.as_deref(),
             label_ids: labels.as_deref(),
             parent_id: body.parent_id.as_ref().map(|value| value.as_deref()),
+            agent_id: body.agent_id.as_ref().map(|value| value.as_deref()),
         },
     ) {
         Ok(task) => Json(task).into_response(),
@@ -469,7 +801,12 @@ async fn create_comment(
         &body.body_md,
         body.parent_id.as_deref(),
     ) {
-        Ok(comment) => (StatusCode::CREATED, Json(comment)).into_response(),
+        Ok(comment) => {
+            if let Err(err) = agents::note_agent_follow_up(&db.conn, &task_id, &body.body_md) {
+                return err.into_response();
+            }
+            (StatusCode::CREATED, Json(comment)).into_response()
+        }
         Err(err) => err.into_response(),
     }
 }

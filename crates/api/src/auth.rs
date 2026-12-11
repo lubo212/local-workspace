@@ -238,6 +238,105 @@ pub fn purge_expired_sessions(conn: &Connection) -> Result<(), Fail> {
     Ok(())
 }
 
+pub struct DaemonTokenRow {
+    pub id: String,
+    pub created_at: String,
+    #[allow(dead_code)]
+    pub revoked_at: Option<String>,
+}
+
+pub struct DaemonPrincipal {
+    pub token_id: String,
+    pub user_id: String,
+}
+
+/// 本机进程用来署名评论的账号，不代表某个登录用户，也没有自己的工作区。
+pub fn ensure_machine_user(conn: &Connection) -> Result<String, Fail> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT id FROM users WHERE account = '智能体'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| Fail::internal(err.to_string()))?;
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    let id = new_id();
+    let password_hash = hash_password(&new_token(), None)?;
+    conn.execute(
+        "INSERT INTO users (id, account, password_hash, created_at) VALUES (?1, '智能体', ?2, ?3)",
+        params![id, password_hash, now_iso()],
+    )
+    .map_err(|err| Fail::internal(err.to_string()))?;
+    Ok(id)
+}
+
+pub fn issue_daemon_token(conn: &Connection, user_id: &str) -> Result<(String, String), Fail> {
+    let id = new_id();
+    let token = format!("gfs_{}", new_token());
+    conn.execute(
+        "INSERT INTO daemon_tokens (id, user_id, token_hash, created_at, revoked_at)
+         VALUES (?1, ?2, ?3, ?4, NULL)",
+        params![id, user_id, hash_token(&token), now_iso()],
+    )
+    .map_err(|err| Fail::internal(err.to_string()))?;
+    Ok((token, id))
+}
+
+pub fn list_daemon_tokens(conn: &Connection, user_id: &str) -> Result<Vec<DaemonTokenRow>, Fail> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, created_at, revoked_at FROM daemon_tokens
+             WHERE user_id = ?1 AND revoked_at IS NULL
+             ORDER BY created_at DESC",
+        )
+        .map_err(|err| Fail::internal(err.to_string()))?;
+    let rows = stmt
+        .query_map(params![user_id], |row| {
+            Ok(DaemonTokenRow {
+                id: row.get(0)?,
+                created_at: row.get(1)?,
+                revoked_at: row.get(2)?,
+            })
+        })
+        .map_err(|err| Fail::internal(err.to_string()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| Fail::internal(err.to_string()))?;
+    Ok(rows)
+}
+
+pub fn revoke_daemon_token(conn: &Connection, user_id: &str, token_id: &str) -> Result<bool, Fail> {
+    let changed = conn
+        .execute(
+            "UPDATE daemon_tokens SET revoked_at = ?1
+             WHERE id = ?2 AND user_id = ?3 AND revoked_at IS NULL",
+            params![now_iso(), token_id, user_id],
+        )
+        .map_err(|err| Fail::internal(err.to_string()))?;
+    Ok(changed > 0)
+}
+
+pub fn resolve_daemon_token(
+    conn: &Connection,
+    raw_token: Option<&str>,
+) -> Result<Option<DaemonPrincipal>, Fail> {
+    let Some(raw_token) = raw_token.filter(|token| token.starts_with("gfs_")) else {
+        return Ok(None);
+    };
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT id, user_id FROM daemon_tokens
+             WHERE token_hash = ?1 AND revoked_at IS NULL",
+            params![hash_token(raw_token)],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|err| Fail::internal(err.to_string()))?;
+    Ok(row.map(|(token_id, user_id)| DaemonPrincipal { token_id, user_id }))
+}
+
 pub fn bearer_from_header(header: Option<&str>) -> Option<String> {
     let header = header?.trim();
     let (scheme, token) = header.split_once(|c: char| c.is_whitespace())?;

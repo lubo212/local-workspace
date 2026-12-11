@@ -121,6 +121,9 @@ export const tasks = sqliteTable(
     startAt: text("start_at"),
     dueAt: text("due_at"),
     taskType: text("task_type").notNull().default("human"),
+    agentId: text("agent_id"),
+    cliSessionId: text("cli_session_id"),
+    agentFollowUp: text("agent_follow_up"),
     depth: integer("depth").notNull().default(0),
     sortOrder: integer("sort_order").notNull().default(0),
     completedAt: text("completed_at"),
@@ -261,5 +264,87 @@ export const journalEntries = sqliteTable(
     ),
     index("journal_entries_updated_at_idx").on(t.updatedAt),
   ],
+);
+
+export const daemonTokens = sqliteTable(
+  "daemon_tokens",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id),
+    tokenHash: text("token_hash").notNull().unique(),
+    createdAt: text("created_at").notNull(),
+    revokedAt: text("revoked_at"),
+  },
+  (t) => [index("daemon_tokens_user_id_idx").on(t.userId)],
+);
+
+export const runtimes = sqliteTable(
+  "runtimes",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: text("workspace_id")
+      .notNull()
+      .references(() => workspaces.id),
+    daemonId: text("daemon_id").notNull(),
+    deviceName: text("device_name").notNull(),
+    provider: text("provider").notNull(),
+    name: text("name").notNull(),
+    version: text("version").notNull(),
+    status: text("status").notNull(),
+    lastSeenAt: text("last_seen_at").notNull(),
+  },
+  (t) => [
+    uniqueIndex("runtimes_workspace_daemon_provider_uidx").on(
+      t.workspaceId,
+      t.daemonId,
+      t.provider,
+    ),
+    index("runtimes_workspace_daemon_idx").on(t.workspaceId, t.daemonId),
+  ],
+);
+
+export const agents = sqliteTable(
+  "agents",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: text("workspace_id")
+      .notNull()
+      .references(() => workspaces.id),
+    name: text("name").notNull(),
+    instructions: text("instructions").notNull().default(""),
+    runtimeId: text("runtime_id")
+      .notNull()
+      .references(() => runtimes.id),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+    archived: integer("archived").notNull().default(0),
+  },
+  (t) => [index("agents_workspace_archived_idx").on(t.workspaceId, t.archived)],
+);
+
+export const taskRuns = sqliteTable(
+  "task_runs",
+  {
+    id: text("id").primaryKey(),
+    taskId: text("task_id")
+      .notNull()
+      .references(() => tasks.id),
+    agentId: text("agent_id")
+      .notNull()
+      .references(() => agents.id),
+    runtimeId: text("runtime_id")
+      .notNull()
+      .references(() => runtimes.id),
+    daemonTokenId: text("daemon_token_id")
+      .notNull()
+      .references(() => daemonTokens.id),
+    status: text("status").notNull(),
+    error: text("error"),
+    startedAt: text("started_at").notNull(),
+    finishedAt: text("finished_at"),
+  },
+  (t) => [index("task_runs_task_status_idx").on(t.taskId, t.status)],
 );
 

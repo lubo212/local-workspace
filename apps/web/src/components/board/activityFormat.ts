@@ -59,6 +59,8 @@ export function formatActivityText(activity: TaskActivityDto): string {
       return "编辑了评论";
     case "comment_deleted":
       return "删除了评论";
+    case "agent_started":
+      return activity.newValue?.trim() || "智能体开始处理";
     default:
       return "更新了工作项";
   }

@@ -60,6 +60,8 @@ export const TaskDtoSchema = z.object({
   updatedAt: z.string(),
   labelIds: z.array(z.string()),
   childCount: z.number().int().optional(),
+  agentId: z.string().nullable(),
+  agentName: z.string().nullable(),
 });
 export type TaskDto = z.infer<typeof TaskDtoSchema>;
 
@@ -92,6 +94,7 @@ export const CreateTaskBodySchema = z.object({
   startAt: z.string().nullable().optional(),
   dueAt: z.string().nullable().optional(),
   descriptionMd: z.string().optional(),
+  agentId: z.string().nullable().optional(),
 });
 export type CreateTaskBody = z.infer<typeof CreateTaskBodySchema>;
 
@@ -104,6 +107,7 @@ export const PatchTaskBodySchema = z.object({
   columnId: z.string().optional(),
   labelIds: z.array(z.string()).optional(),
   parentId: z.string().nullable().optional(),
+  agentId: z.string().nullable().optional(),
 });
 export type PatchTaskBody = z.infer<typeof PatchTaskBodySchema>;
 
@@ -178,3 +182,51 @@ export const AuthSessionDtoSchema = z.object({
   user: AuthUserDtoSchema,
 });
 export type AuthSessionDto = z.infer<typeof AuthSessionDtoSchema>;
+
+export const RuntimeDtoSchema = z.object({
+  id: z.string(),
+  daemonId: z.string(),
+  deviceName: z.string(),
+  provider: z.string(),
+  name: z.string(),
+  version: z.string(),
+  status: z.enum(["online", "offline"]),
+  lastSeenAt: z.string(),
+});
+export type RuntimeDto = z.infer<typeof RuntimeDtoSchema>;
+
+export const AgentDtoSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  instructions: z.string(),
+  runtimeId: z.string(),
+  archived: z.boolean(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type AgentDto = z.infer<typeof AgentDtoSchema>;
+
+export const TaskRunDtoSchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  agentId: z.string(),
+  runtimeId: z.string(),
+  status: z.enum(["running", "succeeded", "failed"]),
+  error: z.string().nullable(),
+  startedAt: z.string(),
+  finishedAt: z.string().nullable(),
+});
+export type TaskRunDto = z.infer<typeof TaskRunDtoSchema>;
+
+export const DaemonTokenIssuedSchema = z.object({
+  token: z.string(),
+  id: z.string(),
+  createdAt: z.string(),
+});
+export type DaemonTokenIssued = z.infer<typeof DaemonTokenIssuedSchema>;
+
+export const DaemonTokenRowSchema = z.object({
+  id: z.string(),
+  createdAt: z.string(),
+});
+export type DaemonTokenRow = z.infer<typeof DaemonTokenRowSchema>;

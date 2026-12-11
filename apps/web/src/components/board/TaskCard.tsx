@@ -114,6 +114,11 @@ export function TaskCard({
             {label.name}
           </span>
         ))}
+        {task.agentName ? (
+          <span className="task-meta-chip" title="交给">
+            {task.agentName}
+          </span>
+        ) : null}
         {(task.childCount ?? 0) > 0 ? (
           <span className="task-child-count">子 {task.childCount}</span>
         ) : null}

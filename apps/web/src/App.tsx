@@ -8,6 +8,7 @@ import { ProjectBoardPage } from "./pages/ProjectBoardPage";
 import { ProjectCalendarPage } from "./pages/ProjectCalendarPage";
 import { JournalPage } from "./pages/JournalPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { AgentsPage } from "./pages/AgentsPage";
 import { LoginPage } from "./pages/LoginPage";
 import { TaskDeepLinkPage } from "./pages/TaskDeepLinkPage";
 
@@ -59,6 +60,7 @@ export function App() {
                   element={<ProjectIdRedirect />}
                 />
                 <Route path="/tasks/:taskId" element={<TaskDeepLinkPage />} />
+                <Route path="/agents" element={<AgentsPage />} />
                 <Route path="/journal" element={<JournalPage />} />
                 <Route path="/journal/:day" element={<JournalPage />} />
                 <Route path="/settings" element={<SettingsPage />} />

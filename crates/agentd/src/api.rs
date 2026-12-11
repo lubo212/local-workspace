@@ -1,0 +1,168 @@
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct ClaimedTask {
+    pub run_id: String,
+    pub task_id: String,
+    pub title: String,
+    pub description_md: String,
+    pub agent_id: String,
+    pub instructions: String,
+    pub provider: String,
+    pub runtime_id: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub resume: bool,
+    #[serde(default)]
+    pub prompt: String,
+}
+
+pub struct Client {
+    agent: ureq::Agent,
+    server: String,
+    token: String,
+}
+
+impl Client {
+    pub fn new(server: String, token: String) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(30))
+            .build();
+        Self { agent, server, token }
+    }
+
+    pub fn login(server: &str, account: &str, password: &str) -> Result<String, String> {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(30))
+            .build();
+        let response = agent
+            .post(&format!("{server}/api/v1/auth/login"))
+            .send_json(json!({ "account": account, "password": password }))
+            .map_err(explain)?;
+        let body: Value = response.into_json().map_err(|err| err.to_string())?;
+        body.get("token")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| "登录没有返回令牌".into())
+    }
+
+    pub fn machine_login(server: &str) -> Result<String, String> {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(30))
+            .build();
+        let response = agent
+            .post(&format!("{server}/api/v1/daemon/login"))
+            .send_json(json!({}))
+            .map_err(explain)?;
+        let body: Value = response.into_json().map_err(|err| err.to_string())?;
+        body.get("token")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| "没有签发本机令牌".into())
+    }
+
+    pub fn issue_daemon_token(server: &str, session: &str) -> Result<String, String> {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(30))
+            .build();
+        let response = agent
+            .post(&format!("{server}/api/v1/auth/daemon-token"))
+            .set("Authorization", &format!("Bearer {session}"))
+            .call()
+            .map_err(explain)?;
+        let body: Value = response.into_json().map_err(|err| err.to_string())?;
+        body.get("token")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| "没有签发本机令牌".into())
+    }
+
+    pub fn register(
+        &self,
+        daemon_id: &str,
+        device_name: &str,
+        runtimes: &[crate::probe::FoundCli],
+    ) -> Result<(), String> {
+        let runtimes: Vec<Value> = runtimes
+            .iter()
+            .map(|runtime| {
+                json!({
+                    "provider": runtime.provider,
+                    "name": runtime.name,
+                    "version": runtime.version,
+                })
+            })
+            .collect();
+        self.agent
+            .post(&format!("{}/api/v1/daemon/register", self.server))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .send_json(json!({
+                "daemonId": daemon_id,
+                "deviceName": device_name,
+                "runtimes": runtimes,
+            }))
+            .map_err(explain)?;
+        Ok(())
+    }
+
+    pub fn heartbeat(&self, daemon_id: &str) -> Result<(), String> {
+        self.agent
+            .post(&format!("{}/api/v1/daemon/heartbeat", self.server))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .send_json(json!({ "daemonId": daemon_id }))
+            .map_err(explain)?;
+        Ok(())
+    }
+
+    pub fn claim(&self, daemon_id: &str) -> Result<Option<ClaimedTask>, String> {
+        let response = self
+            .agent
+            .post(&format!("{}/api/v1/daemon/tasks/claim", self.server))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .send_json(json!({ "daemonId": daemon_id }))
+            .map_err(explain)?;
+        if response.status() == 204 {
+            return Ok(None);
+        }
+        let task = response.into_json().map_err(|err| err.to_string())?;
+        Ok(Some(task))
+    }
+
+    pub fn finish(&self, task_id: &str, run_id: &str, ok: bool, summary: &str) -> Result<(), String> {
+        let summary: String = summary.chars().take(8000).collect();
+        self.agent
+            .post(&format!(
+                "{}/api/v1/daemon/tasks/{task_id}/finish",
+                self.server
+            ))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .send_json(json!({
+                "runId": run_id,
+                "ok": ok,
+                "summary": summary,
+            }))
+            .map_err(explain)?;
+        Ok(())
+    }
+}
+
+fn explain(err: ureq::Error) -> String {
+    match err {
+        ureq::Error::Status(code, response) => {
+            let body = response.into_string().unwrap_or_default();
+            if let Ok(value) = serde_json::from_str::<Value>(&body) {
+                if let Some(message) = value["error"]["message"].as_str() {
+                    return format!("{message} ({code})");
+                }
+            }
+            format!("请求失败 ({code})")
+        }
+        ureq::Error::Transport(err) => err.to_string(),
+    }
+}

@@ -52,6 +52,7 @@ pub fn open(raw_path: &str) -> Result<Db, Fail> {
     conn.pragma_update(None, "foreign_keys", "OFF")
         .map_err(|err| Fail::internal(err.to_string()))?;
     ensure_schema(&conn)?;
+    ensure_agent_schema(&conn)?;
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(|err| Fail::internal(err.to_string()))?;
     let workspace_id = seed_if_empty(&conn)?;
@@ -98,6 +99,82 @@ fn ensure_schema(conn: &Connection) -> Result<(), Fail> {
         params![hash, MIGRATION_CREATED_AT],
     )
     .map_err(|err| Fail::internal(err.to_string()))?;
+    Ok(())
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, Fail> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|err| Fail::internal(err.to_string()))?;
+    let names = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|err| Fail::internal(err.to_string()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| Fail::internal(err.to_string()))?;
+    Ok(names.iter().any(|name| name == column))
+}
+
+/// 已有 `users` 的库不会重跑 drizzle。智能体相关表每次启动补齐，只建表和加列。
+fn ensure_agent_schema(conn: &Connection) -> Result<(), Fail> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS daemon_tokens (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            token_hash TEXT NOT NULL UNIQUE,
+            created_at TEXT NOT NULL,
+            revoked_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS daemon_tokens_user_id_idx ON daemon_tokens(user_id);
+        CREATE TABLE IF NOT EXISTS runtimes (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            daemon_id TEXT NOT NULL,
+            device_name TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            name TEXT NOT NULL,
+            version TEXT NOT NULL,
+            status TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL,
+            UNIQUE (workspace_id, daemon_id, provider)
+        );
+        CREATE INDEX IF NOT EXISTS runtimes_workspace_daemon_idx ON runtimes(workspace_id, daemon_id);
+        CREATE TABLE IF NOT EXISTS agents (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            instructions TEXT NOT NULL DEFAULT '',
+            runtime_id TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            archived INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS agents_workspace_archived_idx ON agents(workspace_id, archived);
+        CREATE TABLE IF NOT EXISTS task_runs (
+            id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL,
+            agent_id TEXT NOT NULL,
+            runtime_id TEXT NOT NULL,
+            daemon_token_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            error TEXT,
+            started_at TEXT NOT NULL,
+            finished_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS task_runs_task_status_idx ON task_runs(task_id, status);",
+    )
+    .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
+    if table_exists(conn, "tasks")? && !column_exists(conn, "tasks", "agent_id")? {
+        conn.execute("ALTER TABLE tasks ADD COLUMN agent_id TEXT", [])
+            .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
+    }
+    if table_exists(conn, "tasks")? && !column_exists(conn, "tasks", "cli_session_id")? {
+        conn.execute("ALTER TABLE tasks ADD COLUMN cli_session_id TEXT", [])
+            .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
+    }
+    if table_exists(conn, "tasks")? && !column_exists(conn, "tasks", "agent_follow_up")? {
+        conn.execute("ALTER TABLE tasks ADD COLUMN agent_follow_up TEXT", [])
+            .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
+    }
     Ok(())
 }
 

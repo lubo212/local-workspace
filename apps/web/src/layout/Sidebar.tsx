@@ -1,5 +1,6 @@
 import {
   BookOpen,
+  Bot,
   ChevronLeft,
   ChevronRight,
   FolderKanban,
@@ -110,6 +111,19 @@ export function Sidebar({ collapsed, onToggleCollapsed }: Props) {
               {UI_COPY.today}
             </NavLink>
           ) : null}
+        </div>
+
+        <div className="nav-section">
+          <NavLink
+            to="/agents"
+            className={({ isActive }) =>
+              `nav-item${isActive ? " is-active" : ""}`
+            }
+            title={UI_COPY.agents}
+          >
+            <Bot size={16} aria-hidden />
+            {!collapsed ? <span>{UI_COPY.agents}</span> : null}
+          </NavLink>
         </div>
       </nav>
 

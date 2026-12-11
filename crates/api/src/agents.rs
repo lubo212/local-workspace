@@ -1,0 +1,1221 @@
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::Serialize;
+
+use crate::auth::{self, AuthUser};
+use crate::error::Fail;
+use crate::store;
+use crate::time::now_iso;
+
+const ONLINE_WINDOW_SECS: i64 = 90;
+
+#[derive(Clone)]
+pub struct DaemonAuth {
+    pub token_id: String,
+    pub user_id: String,
+    pub workspace_id: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeDto {
+    pub id: String,
+    pub daemon_id: String,
+    pub device_name: String,
+    pub provider: String,
+    pub name: String,
+    pub version: String,
+    pub status: String,
+    pub last_seen_at: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDto {
+    pub id: String,
+    pub name: String,
+    pub instructions: String,
+    pub runtime_id: String,
+    pub archived: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimedTask {
+    pub run_id: String,
+    pub task_id: String,
+    pub title: String,
+    pub description_md: String,
+    pub agent_id: String,
+    pub instructions: String,
+    pub provider: String,
+    pub runtime_id: String,
+    pub session_id: String,
+    pub resume: bool,
+    pub prompt: String,
+}
+
+pub struct RuntimeInput<'a> {
+    pub provider: &'a str,
+    pub name: &'a str,
+    pub version: &'a str,
+}
+
+fn sql_err(err: rusqlite::Error) -> Fail {
+    Fail::internal(err.to_string())
+}
+
+/// 看板使用的那一个工作区。运行时和智能体都挂在这里，不随登录账号分开。
+pub fn shared_workspace(conn: &Connection) -> Result<String, Fail> {
+    conn.query_row(
+        "SELECT id FROM workspaces ORDER BY rowid LIMIT 1",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(sql_err)?
+    .ok_or_else(|| Fail::not_found("工作区不存在"))
+}
+
+fn column_in_task_workspace(conn: &Connection, task_id: &str, key: &str) -> Result<String, Fail> {
+    conn.query_row(
+        "SELECT dest.id
+         FROM tasks t
+         JOIN board_columns current ON current.id = t.column_id
+         JOIN board_columns dest
+           ON dest.workspace_id = current.workspace_id AND dest.key = ?2
+         WHERE t.id = ?1",
+        params![task_id, key],
+        |row| row.get(0),
+    )
+    .map_err(sql_err)
+}
+
+fn seen_recently(last_seen_at: &str) -> bool {
+    let Ok(seen) = DateTime::parse_from_rfc3339(last_seen_at) else {
+        return false;
+    };
+    let age = Utc::now().signed_duration_since(seen);
+    (0..=ONLINE_WINDOW_SECS).contains(&age.num_seconds())
+}
+
+fn display_status(stored: &str, last_seen_at: &str) -> String {
+    if stored == "online" && seen_recently(last_seen_at) {
+        "online".into()
+    } else {
+        "offline".into()
+    }
+}
+
+fn trim_required(value: &str, label: &str, max: usize) -> Result<String, Fail> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > max {
+        return Err(Fail::bad(format!("{label}无效")));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn list_runtimes(conn: &Connection, workspace_id: &str) -> Result<Vec<RuntimeDto>, Fail> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, daemon_id, device_name, provider, name, version, status, last_seen_at
+             FROM runtimes WHERE workspace_id = ?1
+             ORDER BY device_name, provider",
+        )
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params![workspace_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+            ))
+        })
+        .map_err(sql_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql_err)?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, daemon_id, device_name, provider, name, version, status, last_seen_at)| {
+            let status = display_status(&status, &last_seen_at);
+            RuntimeDto {
+                id,
+                daemon_id,
+                device_name,
+                provider,
+                name,
+                version,
+                status,
+                last_seen_at,
+            }
+        })
+        .collect())
+}
+
+pub fn list_agents(conn: &Connection, workspace_id: &str) -> Result<Vec<AgentDto>, Fail> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, instructions, runtime_id, archived, created_at, updated_at
+             FROM agents WHERE workspace_id = ?1
+             ORDER BY archived ASC, created_at ASC",
+        )
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params![workspace_id], |row| {
+            Ok(AgentDto {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                instructions: row.get(2)?,
+                runtime_id: row.get(3)?,
+                archived: row.get::<_, i64>(4)? != 0,
+                created_at: row.get(5)?,
+                updated_at: row.get(6)?,
+            })
+        })
+        .map_err(sql_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql_err)?;
+    Ok(rows)
+}
+
+fn runtime_in_workspace(conn: &Connection, workspace_id: &str, runtime_id: &str) -> Result<bool, Fail> {
+    let found: Option<String> = conn
+        .query_row(
+            "SELECT id FROM runtimes WHERE id = ?1 AND workspace_id = ?2",
+            params![runtime_id, workspace_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    Ok(found.is_some())
+}
+
+pub fn create_agent(
+    conn: &Connection,
+    workspace_id: &str,
+    name: &str,
+    instructions: &str,
+    runtime_id: &str,
+) -> Result<AgentDto, Fail> {
+    let name = trim_required(name, "名字", 80)?;
+    if instructions.chars().count() > 8000 {
+        return Err(Fail::bad("说明过长"));
+    }
+    if !runtime_in_workspace(conn, workspace_id, runtime_id)? {
+        return Err(Fail::bad("运行时不存在"));
+    }
+    let id = auth::new_id();
+    let now = now_iso();
+    conn.execute(
+        "INSERT INTO agents (id, workspace_id, name, instructions, runtime_id, created_at, updated_at, archived)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 0)",
+        params![id, workspace_id, name, instructions, runtime_id, now],
+    )
+    .map_err(sql_err)?;
+    Ok(AgentDto {
+        id,
+        name,
+        instructions: instructions.to_string(),
+        runtime_id: runtime_id.to_string(),
+        archived: false,
+        created_at: now.clone(),
+        updated_at: now,
+    })
+}
+
+pub fn patch_agent(
+    conn: &Connection,
+    workspace_id: &str,
+    agent_id: &str,
+    name: Option<&str>,
+    instructions: Option<&str>,
+    runtime_id: Option<&str>,
+    archived: Option<bool>,
+) -> Result<AgentDto, Fail> {
+    let current = list_agents(conn, workspace_id)?
+        .into_iter()
+        .find(|agent| agent.id == agent_id)
+        .ok_or_else(|| Fail::not_found("智能体不存在"))?;
+    let name = if let Some(name) = name {
+        trim_required(name, "名字", 80)?
+    } else {
+        current.name
+    };
+    let instructions = if let Some(instructions) = instructions {
+        if instructions.chars().count() > 8000 {
+            return Err(Fail::bad("说明过长"));
+        }
+        instructions.to_string()
+    } else {
+        current.instructions
+    };
+    let runtime_id = if let Some(runtime_id) = runtime_id {
+        if !runtime_in_workspace(conn, workspace_id, runtime_id)? {
+            return Err(Fail::bad("运行时不存在"));
+        }
+        runtime_id.to_string()
+    } else {
+        current.runtime_id
+    };
+    let archived = archived.unwrap_or(current.archived);
+    let now = now_iso();
+    conn.execute(
+        "UPDATE agents SET name = ?1, instructions = ?2, runtime_id = ?3, archived = ?4, updated_at = ?5
+         WHERE id = ?6 AND workspace_id = ?7",
+        params![
+            name,
+            instructions,
+            runtime_id,
+            if archived { 1 } else { 0 },
+            now,
+            agent_id,
+            workspace_id
+        ],
+    )
+    .map_err(sql_err)?;
+    Ok(AgentDto {
+        id: agent_id.to_string(),
+        name,
+        instructions,
+        runtime_id,
+        archived,
+        created_at: current.created_at,
+        updated_at: now,
+    })
+}
+
+pub fn register(
+    conn: &Connection,
+    auth: &DaemonAuth,
+    daemon_id: &str,
+    device_name: &str,
+    runtimes: &[RuntimeInput<'_>],
+) -> Result<Vec<RuntimeDto>, Fail> {
+    let daemon_id = trim_required(daemon_id, "机器标识", 80)?;
+    let device_name = trim_required(device_name, "设备名", 120)?;
+    if runtimes.is_empty() {
+        return Err(Fail::bad("至少登记一个运行时"));
+    }
+    let now = now_iso();
+    let mut providers = Vec::new();
+    for runtime in runtimes {
+        let provider = trim_required(runtime.provider, "供应商", 40)?;
+        let name = trim_required(runtime.name, "运行时名称", 80)?;
+        let version = runtime.version.trim();
+        if version.is_empty() || version.chars().count() > 80 {
+            return Err(Fail::bad("版本无效"));
+        }
+        conn.execute(
+            "INSERT INTO runtimes (
+                id, workspace_id, daemon_id, device_name, provider, name, version, status, last_seen_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'online', ?8)
+             ON CONFLICT(workspace_id, daemon_id, provider) DO UPDATE SET
+                device_name = excluded.device_name,
+                name = excluded.name,
+                version = excluded.version,
+                status = 'online',
+                last_seen_at = excluded.last_seen_at",
+            params![
+                auth::new_id(),
+                auth.workspace_id,
+                daemon_id,
+                device_name,
+                provider,
+                name,
+                version,
+                now
+            ],
+        )
+        .map_err(sql_err)?;
+        providers.push(provider);
+    }
+    let placeholders = providers.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+    let sql = format!(
+        "UPDATE runtimes SET status = 'offline'
+         WHERE workspace_id = ?1 AND daemon_id = ?2 AND provider NOT IN ({placeholders})"
+    );
+    let mut values: Vec<&dyn rusqlite::ToSql> = vec![&auth.workspace_id, &daemon_id];
+    for provider in &providers {
+        values.push(provider);
+    }
+    conn.execute(&sql, values.as_slice()).map_err(sql_err)?;
+    let listed = list_runtimes(conn, &auth.workspace_id)?;
+    Ok(listed
+        .into_iter()
+        .filter(|runtime| runtime.daemon_id == daemon_id)
+        .collect())
+}
+
+pub fn heartbeat(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result<(), Fail> {
+    let daemon_id = trim_required(daemon_id, "机器标识", 80)?;
+    let changed = conn
+        .execute(
+            "UPDATE runtimes SET last_seen_at = ?1 WHERE workspace_id = ?2 AND daemon_id = ?3",
+            params![now_iso(), auth.workspace_id, daemon_id],
+        )
+        .map_err(sql_err)?;
+    if changed == 0 {
+        return Err(Fail::bad("请先注册运行时"));
+    }
+    Ok(())
+}
+
+fn project_workspace(conn: &Connection, project_id: &str) -> Result<Option<String>, Fail> {
+    conn.query_row(
+        "SELECT workspace_id FROM projects WHERE id = ?1",
+        params![project_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(sql_err)
+}
+
+fn agent_row(conn: &Connection, agent_id: &str) -> Result<Option<(String, String, i64, String)>, Fail> {
+    conn.query_row(
+        "SELECT id, name, archived, workspace_id FROM agents WHERE id = ?1",
+        params![agent_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )
+    .optional()
+    .map_err(sql_err)
+}
+
+pub fn validate_agent_for_project(conn: &Connection, project_id: &str, agent_id: &str) -> Result<(), Fail> {
+    if project_workspace(conn, project_id)?.is_none() {
+        return Err(Fail::bad("项目不存在"));
+    }
+    let Some((_, _, archived, _)) = agent_row(conn, agent_id)? else {
+        return Err(Fail::bad("智能体不存在或已归档"));
+    };
+    if archived != 0 {
+        return Err(Fail::bad("智能体不存在或已归档"));
+    }
+    Ok(())
+}
+
+pub fn set_task_agent(conn: &Connection, task_id: &str, agent_id: Option<&str>) -> Result<(), Fail> {
+    let current: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT p.workspace_id, t.agent_id
+             FROM tasks t JOIN projects p ON p.id = t.project_id
+             WHERE t.id = ?1 AND t.deleted_at IS NULL",
+            params![task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let Some((_workspace_id, current_agent)) = current else {
+        return Err(Fail::not_found("任务不存在"));
+    };
+    let next = agent_id.map(str::trim).filter(|value| !value.is_empty());
+    if next == current_agent.as_deref() {
+        return Ok(());
+    }
+    let next_name = if let Some(agent_id) = next {
+        let Some((id, name, archived, _)) = agent_row(conn, agent_id)? else {
+            return Err(Fail::bad("智能体不存在或已归档"));
+        };
+        if archived != 0 {
+            return Err(Fail::bad("智能体不存在或已归档"));
+        }
+        let _ = id;
+        Some(name)
+    } else {
+        None
+    };
+    let old_name = if let Some(agent_id) = &current_agent {
+        agent_row(conn, agent_id)?.map(|(_, name, _, _)| name)
+    } else {
+        None
+    };
+    conn.execute(
+        "UPDATE tasks SET agent_id = ?1, updated_at = ?2 WHERE id = ?3",
+        params![next, now_iso(), task_id],
+    )
+    .map_err(sql_err)?;
+    store::record_activity(
+        conn,
+        task_id,
+        "updated",
+        Some("agent"),
+        old_name.as_deref(),
+        next_name.as_deref(),
+        None,
+    )?;
+    Ok(())
+}
+
+pub fn agent_names(conn: &Connection) -> Result<std::collections::HashMap<String, String>, Fail> {
+    let mut stmt = conn
+        .prepare("SELECT id, name FROM agents")
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .map_err(sql_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql_err)?;
+    Ok(rows.into_iter().collect())
+}
+
+struct ClaimCandidate {
+    task_id: String,
+    title: String,
+    description_md: String,
+    agent_id: String,
+    instructions: String,
+    provider: String,
+    runtime_id: String,
+    column_id: String,
+    todo_key: String,
+    workspace_id: String,
+}
+
+pub fn claim(conn: &mut Connection, auth: &DaemonAuth, daemon_id: &str) -> Result<Option<ClaimedTask>, Fail> {
+    let daemon_id = trim_required(daemon_id, "机器标识", 80)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql_err)?;
+    let candidate: Option<ClaimCandidate> = tx
+        .query_row(
+            "SELECT t.id, t.title, t.description_md, a.id, a.instructions, r.provider, r.id, t.column_id, c.key, c.workspace_id
+             FROM tasks t
+             JOIN board_columns c ON c.id = t.column_id
+             JOIN agents a ON a.id = t.agent_id
+             JOIN runtimes r ON r.id = a.runtime_id
+             WHERE t.deleted_at IS NULL
+               AND t.agent_id IS NOT NULL
+               AND a.archived = 0
+               AND r.daemon_id = ?1
+               AND (
+                 c.key = 'todo'
+                 OR (
+                   c.key = 'in_progress'
+                   AND EXISTS (
+                     SELECT 1 FROM task_runs done
+                     WHERE done.task_id = t.id AND done.finished_at IS NOT NULL
+                   )
+                 )
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM task_runs tr
+                 WHERE tr.task_id = t.id AND tr.status = 'running' AND tr.finished_at IS NULL
+               )
+             ORDER BY t.sort_order ASC, t.created_at ASC
+             LIMIT 1",
+            params![daemon_id],
+            |row| {
+                Ok(ClaimCandidate {
+                    task_id: row.get(0)?,
+                    title: row.get(1)?,
+                    description_md: row.get(2)?,
+                    agent_id: row.get(3)?,
+                    instructions: row.get(4)?,
+                    provider: row.get(5)?,
+                    runtime_id: row.get(6)?,
+                    column_id: row.get(7)?,
+                    todo_key: row.get(8)?,
+                    workspace_id: row.get(9)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let Some(candidate) = candidate else {
+        tx.commit().map_err(sql_err)?;
+        return Ok(None);
+    };
+    let in_progress: String = tx
+        .query_row(
+            "SELECT id FROM board_columns WHERE workspace_id = ?1 AND key = 'in_progress'",
+            params![candidate.workspace_id],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    let now = now_iso();
+    let run_id = auth::new_id();
+    if candidate.column_id != in_progress {
+        tx.execute(
+            "UPDATE tasks SET column_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![in_progress, now, candidate.task_id],
+        )
+        .map_err(sql_err)?;
+        store::record_activity(
+            &tx,
+            &candidate.task_id,
+            "moved",
+            Some("status"),
+            Some(&candidate.todo_key),
+            Some("in_progress"),
+            None,
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE tasks SET updated_at = ?1 WHERE id = ?2",
+            params![now, candidate.task_id],
+        )
+        .map_err(sql_err)?;
+    }
+    tx.execute(
+        "INSERT INTO task_runs (
+            id, task_id, agent_id, runtime_id, daemon_token_id, status, error, started_at, finished_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 'running', NULL, ?6, NULL)",
+        params![
+            run_id,
+            candidate.task_id,
+            candidate.agent_id,
+            candidate.runtime_id,
+            auth.token_id,
+            now
+        ],
+    )
+    .map_err(sql_err)?;
+    let stored_session: Option<String> = tx
+        .query_row(
+            "SELECT cli_session_id FROM tasks WHERE id = ?1",
+            params![candidate.task_id],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    let session_id = match stored_session.map(|value| value.trim().to_string()).filter(|value| !value.is_empty()) {
+        Some(id) => id,
+        None => {
+            let id = auth::new_id();
+            tx.execute(
+                "UPDATE tasks SET cli_session_id = ?1 WHERE id = ?2",
+                params![id, candidate.task_id],
+            )
+            .map_err(sql_err)?;
+            id
+        }
+    };
+    let resume: bool = tx
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM task_runs
+                WHERE task_id = ?1 AND finished_at IS NOT NULL
+             )",
+            params![candidate.task_id],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    store::record_activity(
+        &tx,
+        &candidate.task_id,
+        "agent_started",
+        None,
+        None,
+        Some(if resume {
+            "继续同一场会话"
+        } else {
+            "智能体开始处理"
+        }),
+        None,
+    )?;
+    let follow_up: Option<String> = tx
+        .query_row(
+            "SELECT agent_follow_up FROM tasks WHERE id = ?1",
+            params![candidate.task_id],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    let follow_up = follow_up.map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+    let prompt = task_prompt(&candidate.title, &candidate.description_md, resume, follow_up.as_deref());
+    if follow_up.is_some() {
+        tx.execute(
+            "UPDATE tasks SET agent_follow_up = NULL WHERE id = ?1",
+            params![candidate.task_id],
+        )
+        .map_err(sql_err)?;
+    }
+    let _ = candidate.column_id;
+    let claimed = ClaimedTask {
+        run_id,
+        task_id: candidate.task_id,
+        title: candidate.title,
+        description_md: candidate.description_md,
+        agent_id: candidate.agent_id,
+        instructions: candidate.instructions,
+        provider: candidate.provider,
+        runtime_id: candidate.runtime_id,
+        session_id,
+        resume,
+        prompt,
+    };
+    tx.commit().map_err(sql_err)?;
+    Ok(Some(claimed))
+}
+
+fn owner(conn: &Connection, user_id: &str) -> Result<AuthUser, Fail> {
+    let account: String = conn
+        .query_row(
+            "SELECT account FROM users WHERE id = ?1",
+            params![user_id],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    Ok(AuthUser {
+        id: user_id.to_string(),
+        account,
+    })
+}
+
+pub fn finish(
+    conn: &Connection,
+    auth: &DaemonAuth,
+    task_id: &str,
+    run_id: &str,
+    ok: bool,
+    summary: &str,
+) -> Result<(), Fail> {
+    let row: Option<(String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT status, daemon_token_id, finished_at FROM task_runs WHERE id = ?1 AND task_id = ?2",
+            params![run_id, task_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let Some((status, token_id, finished_at)) = row else {
+        return Err(Fail::not_found("运行记录不存在"));
+    };
+    if token_id != auth.token_id {
+        return Err(Fail::forbidden("只有领走它的本机进程能结束这次运行"));
+    }
+    if status != "running" || finished_at.is_some() {
+        return Err(Fail::bad("这次运行已经结束"));
+    }
+    let author = owner(conn, &auth.user_id)?;
+    let now = now_iso();
+    let follow_up: Option<String> = conn
+        .query_row(
+            "SELECT agent_follow_up FROM tasks WHERE id = ?1",
+            params![task_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?
+        .flatten();
+    let continue_session = follow_up.as_deref().map(str::trim).is_some_and(|value| !value.is_empty());
+    if ok && continue_session {
+        let todo_id = column_in_task_workspace(conn, task_id, "todo")?;
+        let prev_key: Option<String> = conn
+            .query_row(
+                "SELECT c.key FROM tasks t JOIN board_columns c ON c.id = t.column_id WHERE t.id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        conn.execute(
+            "UPDATE tasks SET column_id = ?1, completed_at = NULL, task_type = 'agent', updated_at = ?2 WHERE id = ?3",
+            params![todo_id, now, task_id],
+        )
+        .map_err(sql_err)?;
+        conn.execute(
+            "UPDATE task_runs SET status = 'succeeded', error = NULL, finished_at = ?1 WHERE id = ?2",
+            params![now, run_id],
+        )
+        .map_err(sql_err)?;
+        let text = if summary.trim().is_empty() {
+            "已完成".to_string()
+        } else {
+            summary.to_string()
+        };
+        store::create_comment(conn, task_id, &author, &text, None)?;
+        if prev_key.as_deref() != Some("todo") {
+            store::record_activity(
+                conn,
+                task_id,
+                "moved",
+                Some("status"),
+                prev_key.as_deref(),
+                Some("todo"),
+                None,
+            )?;
+        }
+    } else if ok {
+        let done_id = column_in_task_workspace(conn, task_id, "done")?;
+        let prev_key: Option<String> = conn
+            .query_row(
+                "SELECT c.key FROM tasks t JOIN board_columns c ON c.id = t.column_id WHERE t.id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        conn.execute(
+            "UPDATE tasks SET column_id = ?1, completed_at = ?2, task_type = 'agent', updated_at = ?2 WHERE id = ?3",
+            params![done_id, now, task_id],
+        )
+        .map_err(sql_err)?;
+        conn.execute(
+            "UPDATE task_runs SET status = 'succeeded', error = NULL, finished_at = ?1 WHERE id = ?2",
+            params![now, run_id],
+        )
+        .map_err(sql_err)?;
+        let text = if summary.trim().is_empty() {
+            "已完成".to_string()
+        } else {
+            summary.to_string()
+        };
+        store::create_comment(conn, task_id, &author, &text, None)?;
+        if prev_key.as_deref() != Some("done") {
+            store::record_activity(
+                conn,
+                task_id,
+                "moved",
+                Some("status"),
+                prev_key.as_deref(),
+                Some("done"),
+                None,
+            )?;
+        }
+    } else {
+        let text = if summary.trim().is_empty() {
+            "执行失败".to_string()
+        } else {
+            summary.to_string()
+        };
+        conn.execute(
+            "UPDATE task_runs SET status = 'failed', error = ?1, finished_at = ?2 WHERE id = ?3",
+            params![text, now, run_id],
+        )
+        .map_err(sql_err)?;
+        store::create_comment(conn, task_id, &author, &text, None)?;
+    }
+    Ok(())
+}
+
+/// 人在已指派的任务下写评论时调用。智能体自己的完成评论不走这里。
+pub fn note_agent_follow_up(conn: &Connection, task_id: &str, body: &str) -> Result<(), Fail> {
+    let body = body.trim();
+    if body.is_empty() {
+        return Ok(());
+    }
+    let row: Option<(Option<String>, String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT t.agent_id, c.key, p.workspace_id, t.agent_follow_up
+             FROM tasks t
+             JOIN board_columns c ON c.id = t.column_id
+             JOIN projects p ON p.id = t.project_id
+             WHERE t.id = ?1 AND t.deleted_at IS NULL",
+            params![task_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let Some((agent_id, column_key, workspace_id, existing)) = row else {
+        return Ok(());
+    };
+    if agent_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        return Ok(());
+    }
+    let next = match existing.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        Some(prev) => format!("{prev}\n\n{body}"),
+        None => body.to_string(),
+    };
+    let running: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM task_runs
+                WHERE task_id = ?1 AND status = 'running' AND finished_at IS NULL
+             )",
+            params![task_id],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    let now = now_iso();
+    if running || column_key == "todo" || column_key == "in_progress" {
+        conn.execute(
+            "UPDATE tasks SET agent_follow_up = ?1, updated_at = ?2 WHERE id = ?3",
+            params![next, now, task_id],
+        )
+        .map_err(sql_err)?;
+        return Ok(());
+    }
+    let todo_id: String = conn
+        .query_row(
+            "SELECT id FROM board_columns WHERE workspace_id = ?1 AND key = 'todo'",
+            params![workspace_id],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    conn.execute(
+        "UPDATE tasks SET agent_follow_up = ?1, column_id = ?2, completed_at = NULL, updated_at = ?3 WHERE id = ?4",
+        params![next, todo_id, now, task_id],
+    )
+    .map_err(sql_err)?;
+    store::record_activity(
+        conn,
+        task_id,
+        "moved",
+        Some("status"),
+        Some(&column_key),
+        Some("todo"),
+        None,
+    )?;
+    Ok(())
+}
+
+fn task_prompt(title: &str, description: &str, resume: bool, follow_up: Option<&str>) -> String {
+    if !resume {
+        let mut text = format!("{}\n\n{}", title.trim(), description.trim());
+        if let Some(extra) = follow_up {
+            text.push_str("\n\n");
+            text.push_str(extra);
+        }
+        return text;
+    }
+    if let Some(extra) = follow_up {
+        return extra.to_string();
+    }
+    "上次执行没有完成，请从当前进度继续。".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db;
+    use crate::store::{self, CreateTask};
+
+    fn temp_db() -> db::Db {
+        let path = std::env::temp_dir().join(format!("goosefs-agents-{}.sqlite", auth::new_id()));
+        let _ = std::fs::remove_file(&path);
+        db::open(path.to_str().unwrap()).expect("open")
+    }
+
+    fn user_id(conn: &Connection) -> String {
+        conn.query_row("SELECT id FROM users WHERE account = 'demo'", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn project_and_todo(conn: &Connection, workspace_id: &str) -> (String, String) {
+        let project_id: String = conn
+            .query_row(
+                "SELECT id FROM projects WHERE workspace_id = ?1 AND slug = 'alpha'",
+                params![workspace_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let todo: String = conn
+            .query_row(
+                "SELECT id FROM board_columns WHERE workspace_id = ?1 AND key = 'todo'",
+                params![workspace_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (project_id, todo)
+    }
+
+    #[test]
+    fn register_is_idempotent_claim_is_single_and_finish_checks_token() {
+        let mut db = temp_db();
+        let conn = &mut db.conn;
+        let uid = user_id(conn);
+        let (token_a, id_a) = auth::issue_daemon_token(conn, &uid).unwrap();
+        let (_token_b, id_b) = auth::issue_daemon_token(conn, &uid).unwrap();
+        assert!(token_a.starts_with("gfs_"));
+        let auth_a = DaemonAuth {
+            token_id: id_a,
+            user_id: uid.clone(),
+            workspace_id: db.workspace_id.clone(),
+        };
+        let auth_b = DaemonAuth {
+            token_id: id_b,
+            user_id: uid,
+            workspace_id: db.workspace_id.clone(),
+        };
+        let first = register(
+            conn,
+            &auth_a,
+            "machine-1",
+            "本机",
+            &[
+                RuntimeInput {
+                    provider: "codebuddy",
+                    name: "codebuddy",
+                    version: "1",
+                },
+                RuntimeInput {
+                    provider: "claude",
+                    name: "claude",
+                    version: "1",
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(first.len(), 2);
+        let second = register(
+            conn,
+            &auth_a,
+            "machine-1",
+            "本机",
+            &[RuntimeInput {
+                provider: "codebuddy",
+                name: "codebuddy",
+                version: "2",
+            }],
+        )
+        .unwrap();
+        assert_eq!(second.len(), 2);
+        let codebuddy = second.iter().find(|row| row.provider == "codebuddy").unwrap();
+        assert_eq!(codebuddy.version, "2");
+        assert_eq!(codebuddy.status, "online");
+        let claude = second.iter().find(|row| row.provider == "claude").unwrap();
+        assert_eq!(claude.status, "offline");
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM runtimes WHERE daemon_id = 'machine-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+
+        let agent = create_agent(conn, &db.workspace_id, "搭档", "请简短完成", &codebuddy.id).unwrap();
+        let (project_id, todo) = project_and_todo(conn, &db.workspace_id);
+        let mut ids = Vec::new();
+        for title in ["待办甲", "待办乙"] {
+            let task = store::create_task(
+                conn,
+                &project_id,
+                &todo,
+                CreateTask {
+                    title,
+                    column_id: Some(&todo),
+                    parent_id: None,
+                    priority: None,
+                    label_ids: &[],
+                    start_at: None,
+                    due_at: None,
+                    description_md: Some("描述"),
+                    agent_id: Some(&agent.id),
+                },
+            )
+            .unwrap();
+            ids.push(task.id);
+        }
+        let first_claim = claim(conn, &auth_a, "machine-1").unwrap().unwrap();
+        let second_claim = claim(conn, &auth_a, "machine-1").unwrap().unwrap();
+        assert_ne!(first_claim.task_id, second_claim.task_id);
+        assert!(claim(conn, &auth_a, "machine-1").unwrap().is_none());
+        let err = finish(conn, &auth_b, &first_claim.task_id, &first_claim.run_id, true, "不行").unwrap_err();
+        assert_eq!(err.status, 403);
+        finish(conn, &auth_a, &first_claim.task_id, &first_claim.run_id, false, "失败了").unwrap();
+        assert!(!first_claim.resume);
+        assert!(!first_claim.session_id.is_empty());
+        assert_ne!(first_claim.session_id, second_claim.session_id);
+        let again = claim(conn, &auth_a, "machine-1").unwrap().unwrap();
+        assert_eq!(again.task_id, first_claim.task_id);
+        assert!(again.resume);
+        assert_eq!(again.session_id, first_claim.session_id);
+        assert_eq!(again.prompt, "上次执行没有完成，请从当前进度继续。");
+        finish(conn, &auth_a, &again.task_id, &again.run_id, true, "做好了").unwrap();
+        let column: String = conn
+            .query_row(
+                "SELECT c.key FROM tasks t JOIN board_columns c ON c.id = t.column_id WHERE t.id = ?1",
+                params![again.task_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(column, "done");
+        let task_type: String = conn
+            .query_row("SELECT task_type FROM tasks WHERE id = ?1", params![again.task_id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(task_type, "agent");
+        let _ = ids;
+    }
+
+    #[test]
+    fn follow_up_comment_reuses_the_same_session() {
+        let mut db = temp_db();
+        let conn = &mut db.conn;
+        let uid = user_id(conn);
+        let (token, token_id) = auth::issue_daemon_token(conn, &uid).unwrap();
+        assert!(token.starts_with("gfs_"));
+        let auth = DaemonAuth {
+            token_id,
+            user_id: uid,
+            workspace_id: db.workspace_id.clone(),
+        };
+        let runtimes = register(
+            conn,
+            &auth,
+            "machine-1",
+            "本机",
+            &[RuntimeInput {
+                provider: "codebuddy",
+                name: "codebuddy",
+                version: "1",
+            }],
+        )
+        .unwrap();
+        let agent = create_agent(conn, &db.workspace_id, "搭档", "", &runtimes[0].id).unwrap();
+        let (project_id, todo) = project_and_todo(conn, &db.workspace_id);
+        let task = store::create_task(
+            conn,
+            &project_id,
+            &todo,
+            CreateTask {
+                title: "继续做",
+                column_id: Some(&todo),
+                parent_id: None,
+                priority: None,
+                label_ids: &[],
+                start_at: None,
+                due_at: None,
+                description_md: Some("先写草稿"),
+                agent_id: Some(&agent.id),
+            },
+        )
+        .unwrap();
+        let first = claim(conn, &auth, "machine-1").unwrap().unwrap();
+        assert!(!first.resume);
+        assert!(first.prompt.contains("先写草稿"));
+        note_agent_follow_up(conn, &task.id, "把标题改短").unwrap();
+        finish(conn, &auth, &first.task_id, &first.run_id, true, "草稿好了").unwrap();
+        let column: String = conn
+            .query_row(
+                "SELECT c.key FROM tasks t JOIN board_columns c ON c.id = t.column_id WHERE t.id = ?1",
+                params![task.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(column, "todo");
+        let next = claim(conn, &auth, "machine-1").unwrap().unwrap();
+        assert_eq!(next.task_id, first.task_id);
+        assert!(next.resume);
+        assert_eq!(next.session_id, first.session_id);
+        assert_eq!(next.prompt, "把标题改短");
+        finish(conn, &auth, &next.task_id, &next.run_id, true, "改好了").unwrap();
+        let column: String = conn
+            .query_row(
+                "SELECT c.key FROM tasks t JOIN board_columns c ON c.id = t.column_id WHERE t.id = ?1",
+                params![task.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(column, "done");
+        note_agent_follow_up(conn, &task.id, "再补一句").unwrap();
+        let later = claim(conn, &auth, "machine-1").unwrap().unwrap();
+        assert_eq!(later.session_id, first.session_id);
+        assert!(later.resume);
+        assert_eq!(later.prompt, "再补一句");
+        let completed_at: Option<String> = conn
+            .query_row("SELECT completed_at FROM tasks WHERE id = ?1", params![task.id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(completed_at.is_none());
+    }
+
+    #[test]
+    fn another_workspace_can_use_the_same_agent() {
+        let mut db = temp_db();
+        let conn = &mut db.conn;
+        let uid = user_id(conn);
+        let (_token, token_id) = auth::issue_daemon_token(conn, &uid).unwrap();
+        let auth = DaemonAuth {
+            token_id,
+            user_id: uid,
+            workspace_id: db.workspace_id.clone(),
+        };
+        let runtimes = register(
+            conn,
+            &auth,
+            "machine-1",
+            "本机",
+            &[RuntimeInput {
+                provider: "codebuddy",
+                name: "codebuddy",
+                version: "1",
+            }],
+        )
+        .unwrap();
+        let agent = create_agent(conn, &db.workspace_id, "搭档", "", &runtimes[0].id).unwrap();
+        let other_user = auth::new_id();
+        let other_workspace = auth::new_id();
+        let now = now_iso();
+        let password_hash = auth::hash_password("unused", None).unwrap();
+        conn.execute(
+            "INSERT INTO users (id, account, password_hash, created_at) VALUES (?1, 'other', ?2, ?3)",
+            params![other_user, password_hash, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workspaces (id, user_id, name, created_at) VALUES (?1, ?2, '另一工作区', ?3)",
+            params![other_workspace, other_user, now],
+        )
+        .unwrap();
+        let mut todo = String::new();
+        for (key, name, sort_order) in [
+            ("backlog", "积压", 0),
+            ("todo", "待办", 1),
+            ("in_progress", "进行中", 2),
+            ("done", "完毕", 3),
+            ("cancelled", "取消", 4),
+        ] {
+            let id = auth::new_id();
+            if key == "todo" {
+                todo = id.clone();
+            }
+            conn.execute(
+                "INSERT INTO board_columns (id, workspace_id, key, name, sort_order) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, other_workspace, key, name, sort_order],
+            )
+            .unwrap();
+        }
+        let project_id = auth::new_id();
+        conn.execute(
+            "INSERT INTO projects (id, workspace_id, name, slug, sort_order, archived, created_at, updated_at)
+             VALUES (?1, ?2, '别的项目', 'other', 0, 0, ?3, ?3)",
+            params![project_id, other_workspace, now],
+        )
+        .unwrap();
+        let task = store::create_task(
+            conn,
+            &project_id,
+            &todo,
+            CreateTask {
+                title: "别人的任务",
+                column_id: Some(&todo),
+                parent_id: None,
+                priority: None,
+                label_ids: &[],
+                start_at: None,
+                due_at: None,
+                description_md: None,
+                agent_id: Some(&agent.id),
+            },
+        )
+        .unwrap();
+        assert_eq!(task.agent_id.as_deref(), Some(agent.id.as_str()));
+        let claimed = claim(conn, &auth, "machine-1").unwrap().unwrap();
+        assert_eq!(claimed.task_id, task.id);
+        let column_workspace: String = conn
+            .query_row(
+                "SELECT c.workspace_id FROM tasks t JOIN board_columns c ON c.id = t.column_id WHERE t.id = ?1",
+                params![task.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(column_workspace, other_workspace);
+        let column_key: String = conn
+            .query_row(
+                "SELECT c.key FROM tasks t JOIN board_columns c ON c.id = t.column_id WHERE t.id = ?1",
+                params![task.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(column_key, "in_progress");
+    }
+}

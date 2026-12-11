@@ -1,7 +1,7 @@
 import { Check, Pencil, Plus, Trash2, X } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { useLocation } from "react-router-dom";
-import type { LabelDto } from "@goosefs/types";
+import type { DaemonTokenRow, LabelDto } from "@goosefs/types";
 import { UI_COPY } from "@goosefs/types";
 import { api } from "../api/client";
 import { DEFAULT_WORKSPACE } from "../data/workspace";
@@ -128,6 +128,8 @@ export function SettingsPage() {
             v1 固定单一默认工作区；不做工作区切换器或多租户。
           </p>
         </section>
+
+        <DaemonTokenSection />
 
         <section className="settings-block" id="labels">
           <h2 className="settings-title">{UI_COPY.labels}</h2>
@@ -280,5 +282,100 @@ export function SettingsPage() {
         </section>
       </div>
     </>
+  );
+}
+
+function DaemonTokenSection() {
+  const [tokens, setTokens] = useState<DaemonTokenRow[]>([]);
+  const [issued, setIssued] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const origin = window.location.origin;
+
+  const reload = async () => {
+    setTokens(await api.daemonTokens());
+  };
+
+  useEffect(() => {
+    reload().catch((err: unknown) => {
+      setError(err instanceof Error ? err.message : "加载令牌失败");
+    });
+  }, []);
+
+  const onIssue = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const row = await api.issueDaemonToken();
+      setIssued(row.token);
+      await reload();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "签发失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const onRevoke = async (tokenId: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.revokeDaemonToken(tokenId);
+      await reload();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "作废失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const command = issued
+    ? `goosefs-agent login --server ${origin} --token ${issued}`
+    : "";
+
+  return (
+    <section className="settings-block">
+      <h2 className="settings-title">{UI_COPY.localMachine}</h2>
+      <p className="settings-note">
+        生成本机令牌后只显示一次。把它交给本机进程，用来登记运行时和领取任务。
+      </p>
+      <button
+        type="button"
+        className="btn-primary"
+        disabled={busy}
+        onClick={() => void onIssue()}
+      >
+        {UI_COPY.issueDaemonToken}
+      </button>
+      {issued ? (
+        <div className="token-once">
+          <p>明文只这一次。复制下面的命令：</p>
+          <code className="command-line">{command}</code>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => void navigator.clipboard.writeText(command)}
+          >
+            复制命令
+          </button>
+        </div>
+      ) : null}
+      {error ? <p className="page-error">{error}</p> : null}
+      <ul className="token-list">
+        {tokens.map((token) => (
+          <li key={token.id} className="token-row">
+            <span>签发于 {new Date(token.createdAt).toLocaleString("zh-CN")}</span>
+            <button
+              type="button"
+              className="btn-ghost"
+              disabled={busy}
+              onClick={() => void onRevoke(token.id)}
+            >
+              作废
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }

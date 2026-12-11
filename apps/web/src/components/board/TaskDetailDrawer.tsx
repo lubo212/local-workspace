@@ -5,10 +5,12 @@ import {
   UI_COPY,
   type BoardColumnDto,
   type BoardColumnKey,
+  type AgentDto,
   type LabelDto,
   type TaskDto,
   type TaskPriority,
 } from "@goosefs/types";
+import { api } from "../../api/client";
 import { PriorityIcon } from "../icons/PriorityIcon";
 import { StateIcon } from "../icons/StateIcon";
 import { DateField } from "./DateField";
@@ -22,6 +24,7 @@ export type TaskDraft = {
   dueAt: string | null;
   columnId: string;
   labelIds: string[];
+  agentId: string | null;
 };
 
 type Props = {
@@ -44,6 +47,7 @@ type Props = {
       dueAt?: string | null;
       columnId?: string;
       labelIds?: string[];
+      agentId?: string | null;
     },
   ) => Promise<void>;
   onDelete?: () => Promise<void>;
@@ -90,12 +94,28 @@ export function TaskDetailDrawer({
   const [error, setError] = useState<string | null>(null);
   const [dateInvalid, setDateInvalid] = useState(false);
   const [collabRefresh, setCollabRefresh] = useState(0);
+  const [agents, setAgents] = useState<AgentDto[]>([]);
   const hydratedKeyRef = useRef<string | null>(null);
   const titleInputId = useId();
   const startDateId = useId();
   const dueDateId = useId();
 
   const isCreate = mode === "create";
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .agents()
+      .then((rows) => {
+        if (!cancelled) setAgents(rows);
+      })
+      .catch(() => {
+        if (!cancelled) setAgents([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Hydrate local fields once per drawer mount / edit target.
   useEffect(() => {
@@ -135,6 +155,10 @@ export function TaskDetailDrawer({
   const columnId = isCreate ? draft!.columnId : task!.columnId;
   const priority = isCreate ? draft!.priority : task!.priority;
   const labelIds = isCreate ? draft!.labelIds : task!.labelIds;
+  const agentId = isCreate ? (draft!.agentId ?? "") : (task!.agentId ?? "");
+  const assignOptions = agents.filter(
+    (agent) => !agent.archived || agent.id === agentId,
+  );
   const column = columns.find((c) => c.id === columnId);
   const canSubmit = title.trim().length > 0;
 
@@ -414,6 +438,29 @@ export function TaskDetailDrawer({
             </span>
           </label>
 
+          <label className="prop-row">
+            <span>{UI_COPY.assignTo}</span>
+            <select
+              value={agentId}
+              onChange={(e) => {
+                const next = e.target.value || null;
+                if (isCreate) {
+                  onDraftChange({ agentId: next });
+                } else if (task) {
+                  void patchAndRefresh(task.id, { agentId: next });
+                }
+              }}
+            >
+              <option value="">{UI_COPY.assignSelf}</option>
+              {assignOptions.map((agent) => (
+                <option key={agent.id} value={agent.id}>
+                  {agent.name}
+                  {agent.archived ? "（已归档）" : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+
           <div className="prop-row">
             <span>{UI_COPY.startDate}</span>
             <DateField
@@ -518,6 +565,7 @@ export function TaskDetailDrawer({
                 taskId={task!.id}
                 tab={tab}
                 refreshToken={collabRefresh}
+                assignedAgent={Boolean(agentId)}
               />
             </div>
           </>

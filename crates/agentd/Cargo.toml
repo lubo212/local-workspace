@@ -1,0 +1,15 @@
+[package]
+name = "goosefs-agent"
+version = "0.1.0"
+edition = "2021"
+description = "个人工作台本机守护进程。探测 CLI、注册运行时、认领任务并拉起 codebuddy。"
+publish = false
+
+[[bin]]
+name = "goosefs-agent"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2.12", features = ["json"] }

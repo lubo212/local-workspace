@@ -236,7 +236,7 @@ main() {
   echo "==> 编译 API"
   (cd "$ROOT_DIR" && cargo build --release --manifest-path crates/api/Cargo.toml)
 
-  bin_path="${ROOT_DIR}/crates/api/target/release/${BIN_NAME}"
+  bin_path="${ROOT_DIR}/target/release/${BIN_NAME}"
   if [[ ! -x "$bin_path" ]]; then
     echo "未找到二进制: $bin_path" >&2
     exit 1

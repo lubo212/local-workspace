@@ -16,9 +16,16 @@ type Props = {
   tab: Tab;
   /** 任务字段变更后递增，触发活动刷新 */
   refreshToken?: number;
+  /** 已交给智能体时，评论会作为下一轮提示接回同一场会话 */
+  assignedAgent?: boolean;
 };
 
-export function TaskActivityComments({ taskId, tab, refreshToken = 0 }: Props) {
+export function TaskActivityComments({
+  taskId,
+  tab,
+  refreshToken = 0,
+  assignedAgent = false,
+}: Props) {
   const [activities, setActivities] = useState<TaskActivityDto[]>([]);
   const [comments, setComments] = useState<TaskCommentDto[]>([]);
   const [loading, setLoading] = useState(true);
@@ -343,9 +350,16 @@ export function TaskActivityComments({ taskId, tab, refreshToken = 0 }: Props) {
                   </button>
                 </div>
               ) : null}
+              {assignedAgent && !replyTo ? (
+                <p className="prop-hint">{UI_COPY.agentSessionHint}</p>
+              ) : null}
               <textarea
                 className="comment-textarea"
-                placeholder={UI_COPY.commentPlaceholder}
+                placeholder={
+                  assignedAgent
+                    ? UI_COPY.agentCommentPlaceholder
+                    : UI_COPY.commentPlaceholder
+                }
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 rows={3}

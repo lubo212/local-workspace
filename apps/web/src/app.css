@@ -1271,7 +1271,8 @@
 .label-chip .task-label-dot {
   pointer-events: none;
 }
-.prop-completed {
+.prop-completed,
+.prop-hint {
   margin: 0;
   font-size: 0.75rem;
   color: var(--text-tertiary);
@@ -1760,4 +1761,93 @@
 .sidebar-account {
   color: var(--text-secondary);
   font-weight: 400;
+}
+
+.agents-page .settings-block {
+  max-width: 40rem;
+}
+.runtime-list,
+.agent-list,
+.token-list {
+  list-style: none;
+  margin: 0.75rem 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+.runtime-row,
+.agent-row,
+.token-row {
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 0.7rem 0.8rem;
+  background: var(--bg-surface);
+}
+.runtime-row-main,
+.runtime-row-meta,
+.agent-row-actions,
+.token-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.75rem;
+  align-items: center;
+}
+.runtime-row-meta,
+.runtime-version,
+.agent-instructions {
+  color: var(--text-tertiary);
+  font-size: 0.8125rem;
+}
+.agent-instructions {
+  margin: 0.35rem 0;
+  white-space: pre-wrap;
+  color: var(--text-secondary);
+}
+.runtime-status.is-online {
+  color: #15803d;
+  font-weight: 600;
+}
+.runtime-status.is-offline {
+  color: var(--text-tertiary);
+}
+.agent-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  margin-top: 0.5rem;
+}
+.agent-form input,
+.agent-form textarea,
+.agent-form select,
+.agent-runtime-pick select {
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 0.45rem 0.6rem;
+  font: inherit;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+}
+.agent-runtime-pick {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.8125rem;
+  color: var(--text-secondary);
+}
+.command-line {
+  display: block;
+  margin: 0.4rem 0;
+  padding: 0.45rem 0.6rem;
+  border-radius: 6px;
+  background: var(--bg-surface-2, var(--bg-canvas));
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.75rem;
+  word-break: break-all;
+}
+.token-once {
+  margin-top: 0.75rem;
+}
+.token-row {
+  justify-content: space-between;
 }

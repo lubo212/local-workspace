@@ -16,6 +16,7 @@
     "@dnd-kit/utilities": "^3.2.2",
     "@goosefs/types": "workspace:*",
     "@goosefs/ui": "workspace:*",
+    "@shadeui/ui": "^1.3.1",
     "lucide-react": "^1.83.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",

@@ -48,13 +48,13 @@ export const BOARD_COLUMN_LABELS: Record<BoardColumnKey, string> = {
   cancelled: "取消",
 };
 
-/** 预留 Agent 调度；v1 不消费 */
+/** human 是人创建的任务；被智能体成功做完后写成 agent。 */
 export const TaskTypeSchema = z.enum(["human", "agent"]);
 export type TaskType = z.infer<typeof TaskTypeSchema>;
 
 export const TASK_TYPE_LABELS: Record<TaskType, string> = {
   human: "人工",
-  agent: "Agent",
+  agent: "机器",
 };
 
 export const TaskActivityActionSchema = z.enum([
@@ -65,6 +65,7 @@ export const TaskActivityActionSchema = z.enum([
   "commented",
   "comment_edited",
   "comment_deleted",
+  "agent_started",
 ]);
 export type TaskActivityAction = z.infer<typeof TaskActivityActionSchema>;
 
@@ -79,4 +80,5 @@ export const ACTIVITY_FIELD_LABELS: Record<string, string> = {
   completed_at: "完毕时间",
   labels: "标签",
   parent_id: "父任务",
+  agent: "交给",
 };

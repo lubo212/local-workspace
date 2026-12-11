@@ -1,0 +1,184 @@
+use std::fs;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::api::Client;
+use crate::config::{self, Config};
+use crate::probe::{self, FoundCli};
+use crate::runner;
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StatusFile {
+    server: String,
+    providers: Vec<String>,
+    last_heartbeat: Option<String>,
+}
+
+pub fn run(config: Config) -> Result<(), String> {
+    let client = Client::new(config.server.clone(), config.token.clone());
+    let providers = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut heartbeat_started = false;
+
+    let mut known: Vec<FoundCli> = Vec::new();
+    let mut next_probe = Instant::now();
+    let mut next_claim = Instant::now();
+    let device = config::device_name();
+    loop {
+        if Instant::now() >= next_probe {
+            let found = probe::probe();
+            if found.is_empty() && known.is_empty() {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Err("没有找到可用的命令行。请先安装 codebuddy，并确认它在 PATH 上。".into());
+            }
+            if !found.is_empty() {
+                match client.register(&config.daemon_id, &device, &found) {
+                    Ok(()) => {
+                        if let Ok(mut guard) = providers.lock() {
+                            *guard = found.iter().map(|item| item.provider.clone()).collect();
+                        }
+                        if !heartbeat_started {
+                            heartbeat_started = true;
+                            spawn_heartbeat(&config, Arc::clone(&providers), Arc::clone(&stop));
+                        }
+                        let _ = write_status(
+                            &config.server,
+                            &found.iter().map(|item| item.provider.clone()).collect::<Vec<_>>(),
+                            None,
+                        );
+                        log(&format!(
+                            "已注册 {}",
+                            found
+                                .iter()
+                                .map(|item| item.provider.as_str())
+                                .collect::<Vec<_>>()
+                                .join("、")
+                        ));
+                        known = found;
+                    }
+                    Err(err) => {
+                        log(&format!("注册失败: {err}"));
+                        next_probe = Instant::now() + Duration::from_secs(30);
+                        thread::sleep(Duration::from_secs(1));
+                        continue;
+                    }
+                }
+            } else {
+                log("重新探测没有找到命令行，保留上次登记");
+            }
+            next_probe = Instant::now() + Duration::from_secs(300);
+        }
+        if Instant::now() >= next_claim {
+            match client.claim(&config.daemon_id) {
+                Ok(Some(task)) => {
+                    log(&format!("领到任务 {}", task.task_id));
+                    let cli = known
+                        .iter()
+                        .find(|item| item.provider == task.provider)
+                        .map(|item| item.path.clone());
+                    let work = config::work_root()?;
+                    let (ok, summary) = runner::execute(&task, cli.as_deref(), &work);
+                    if let Err(err) = client.finish(&task.task_id, &task.run_id, ok, &summary) {
+                        log(&format!("回写结果失败: {err}"));
+                    } else {
+                        log(if ok { "任务完成" } else { "任务失败" });
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => log(&format!("认领失败: {err}")),
+            }
+            next_claim = Instant::now() + Duration::from_secs(5);
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn spawn_heartbeat(config: &Config, providers: Arc<Mutex<Vec<String>>>, stop: Arc<std::sync::atomic::AtomicBool>) {
+    let client = Client::new(config.server.clone(), config.token.clone());
+    let daemon_id = config.daemon_id.clone();
+    let server = config.server.clone();
+    thread::spawn(move || {
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            match client.heartbeat(&daemon_id) {
+                Ok(()) => {
+                    let names = providers.lock().map(|guard| guard.clone()).unwrap_or_default();
+                    let _ = write_status(&server, &names, Some(now_stamp()));
+                }
+                Err(err) => log(&format!("心跳失败: {err}")),
+            }
+            for _ in 0..30 {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
+    });
+}
+
+fn write_status(server: &str, providers: &[String], last_heartbeat: Option<String>) -> Result<(), String> {
+    let path = config::status_path()?;
+    let mut previous: Option<StatusFile> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok());
+    let heartbeat = last_heartbeat.or_else(|| previous.as_mut().and_then(|row| row.last_heartbeat.clone()));
+    let body = StatusFile {
+        server: server.to_string(),
+        providers: providers.to_vec(),
+        last_heartbeat: heartbeat,
+    };
+    let text = serde_json::to_string_pretty(&body).map_err(|err| err.to_string())?;
+    fs::write(path, text).map_err(|err| err.to_string())
+}
+
+fn now_stamp() -> String {
+    chrono_stamp()
+}
+
+fn chrono_stamp() -> String {
+    // 避免再引 chrono：用秒级 UTC，界面只用来显示有没有心跳。
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_secs())
+        .unwrap_or(0);
+    format_rfc3339(secs)
+}
+
+fn format_rfc3339(secs: u64) -> String {
+    let days = secs / 86_400;
+    let time = secs % 86_400;
+    let hour = time / 3600;
+    let minute = (time % 3600) / 60;
+    let second = time % 60;
+    let (year, month, day) = civil_from_days(days as i64);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y as i32, m as u32, d as u32)
+}
+
+fn log(message: &str) {
+    let line = format!("{} {message}\n", chrono_stamp());
+    let _ = writeln!(std::io::stderr(), "{message}");
+    if let Ok(path) = config::log_path() {
+        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+}

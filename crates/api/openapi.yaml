@@ -189,6 +189,14 @@
           },
           "childCount": {
             "type": "integer"
+          },
+          "agentId": {
+            "type": "string",
+            "nullable": true
+          },
+          "agentName": {
+            "type": "string",
+            "nullable": true
           }
         },
         "required": [
@@ -206,7 +214,9 @@
           "sortOrder",
           "completedAt",
           "updatedAt",
-          "labelIds"
+          "labelIds",
+          "agentId",
+          "agentName"
         ]
       },
       "Label": {
@@ -394,6 +404,102 @@
     "parameters": {}
   },
   "paths": {
+    "/api/v1/auth/daemon-token": {
+      "post": {
+        "tags": ["鉴权"],
+        "summary": "签发本机令牌",
+        "responses": {
+          "201": { "description": "明文只返回这一次" }
+        }
+      }
+    },
+    "/api/v1/auth/daemon-tokens": {
+      "get": {
+        "tags": ["鉴权"],
+        "summary": "列出未作废的本机令牌",
+        "responses": { "200": { "description": "令牌列表，不含明文" } }
+      }
+    },
+    "/api/v1/auth/daemon-tokens/{tokenId}": {
+      "delete": {
+        "tags": ["鉴权"],
+        "summary": "作废本机令牌",
+        "parameters": [
+          { "name": "tokenId", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "204": { "description": "已作废" } }
+      }
+    },
+    "/api/v1/runtimes": {
+      "get": {
+        "tags": ["智能体"],
+        "summary": "所有账号共用的运行时",
+        "responses": { "200": { "description": "含最后心跳；超过 90 秒显示离线" } }
+      }
+    },
+    "/api/v1/agents": {
+      "get": {
+        "tags": ["智能体"],
+        "summary": "智能体列表",
+        "responses": { "200": { "description": "含已归档" } }
+      },
+      "post": {
+        "tags": ["智能体"],
+        "summary": "新建智能体",
+        "responses": { "201": { "description": "已创建" } }
+      }
+    },
+    "/api/v1/agents/{agentId}": {
+      "patch": {
+        "tags": ["智能体"],
+        "summary": "更新智能体",
+        "parameters": [
+          { "name": "agentId", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "已更新" } }
+      }
+    },
+    "/api/v1/daemon/login": {
+      "post": {
+        "tags": ["本机"],
+        "summary": "换一枚机器令牌，不绑定账号",
+        "responses": { "201": { "description": "明文只返回这一次" } }
+      }
+    },
+    "/api/v1/daemon/register": {
+      "post": {
+        "tags": ["本机"],
+        "summary": "登记运行时",
+        "responses": { "200": { "description": "同一机器重复注册是更新" } }
+      }
+    },
+    "/api/v1/daemon/heartbeat": {
+      "post": {
+        "tags": ["本机"],
+        "summary": "刷新心跳",
+        "responses": { "204": { "description": "已刷新" } }
+      }
+    },
+    "/api/v1/daemon/tasks/claim": {
+      "post": {
+        "tags": ["本机"],
+        "summary": "原子领取一条任务。同一条任务再次领取时带回原会话编号",
+        "responses": {
+          "200": { "description": "领到一条" },
+          "204": { "description": "没有可领的任务" }
+        }
+      }
+    },
+    "/api/v1/daemon/tasks/{taskId}/finish": {
+      "post": {
+        "tags": ["本机"],
+        "summary": "结束一次运行",
+        "parameters": [
+          { "name": "taskId", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "204": { "description": "已结束" } }
+      }
+    },
     "/api/v1/health": {
       "get": {
         "tags": [
@@ -835,6 +941,10 @@
                   },
                   "descriptionMd": {
                     "type": "string"
+                  },
+                  "agentId": {
+                    "type": "string",
+                    "nullable": true
                   }
                 },
                 "required": [
@@ -1053,6 +1163,10 @@
                     }
                   },
                   "parentId": {
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "agentId": {
                     "type": "string",
                     "nullable": true
                   }
