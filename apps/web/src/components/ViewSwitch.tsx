@@ -1,5 +1,6 @@
-import { LayoutGrid, CalendarDays } from "lucide-react";
-import { NavLink } from "react-router-dom";
+import { CalendarDays, LayoutGrid } from "lucide-react";
+import { useLocation, useNavigate } from "react-router-dom";
+import { ButtonGroup } from "@shadeui/ui";
 import { UI_COPY } from "@goosefs/types";
 
 type Props = {
@@ -7,31 +8,28 @@ type Props = {
 };
 
 export function ViewSwitch({ projectId }: Props) {
-  const boardTo = `/projects/${projectId}/board`;
-  const calendarTo = `/projects/${projectId}/calendar`;
+  const location = useLocation();
+  const navigate = useNavigate();
+  const value = location.pathname.endsWith("/calendar") ? "calendar" : "board";
 
   return (
-    <div className="view-switch" role="tablist" aria-label="视图切换">
-      <NavLink
-        to={boardTo}
-        className={({ isActive }) =>
-          `view-switch-item${isActive ? " is-active" : ""}`
-        }
-        role="tab"
-      >
-        <LayoutGrid size={14} aria-hidden />
-        {UI_COPY.board}
-      </NavLink>
-      <NavLink
-        to={calendarTo}
-        className={({ isActive }) =>
-          `view-switch-item${isActive ? " is-active" : ""}`
-        }
-        role="tab"
-      >
-        <CalendarDays size={14} aria-hidden />
-        {UI_COPY.calendar}
-      </NavLink>
-    </div>
+    <ButtonGroup
+      size="sm"
+      aria-label="视图切换"
+      value={value}
+      onValueChange={(next) => navigate(`/projects/${projectId}/${next}`)}
+      items={[
+        {
+          value: "board",
+          label: UI_COPY.board,
+          icon: <LayoutGrid size={14} aria-hidden />,
+        },
+        {
+          value: "calendar",
+          label: UI_COPY.calendar,
+          icon: <CalendarDays size={14} aria-hidden />,
+        },
+      ]}
+    />
   );
 }

@@ -1,13 +1,13 @@
 import { useState, type FormEvent } from "react";
 import { Navigate, useLocation } from "react-router-dom";
+import { Alert, BezelButton, BrandLockup, DefaultInput } from "@shadeui/ui";
 import { UI_COPY } from "@goosefs/types";
 import { useAuth } from "../hooks/useAuth";
 
 export function LoginPage() {
   const { user, loading, login } = useAuth();
   const location = useLocation();
-  const from =
-    (location.state as { from?: string } | null)?.from ?? "/";
+  const from = (location.state as { from?: string } | null)?.from ?? "/";
 
   const [account, setAccount] = useState("");
   const [password, setPassword] = useState("");
@@ -54,52 +54,57 @@ export function LoginPage() {
 
   return (
     <div className="login-page">
-      <div className="login-card">
-        <div className="login-brand">
-          <span className="brand-mark" aria-hidden>
-            G
-          </span>
-          <div>
-            <div className="brand-wordmark">{UI_COPY.brandWordmark}</div>
-            <div className="brand-sub">{UI_COPY.productName}</div>
-          </div>
+      <form className="login-card" onSubmit={(e) => void onSubmit(e)}>
+        <BrandLockup name={UI_COPY.brandWordmark} size="md" />
+        <div>
+          <h1 className="login-title">{UI_COPY.login}</h1>
+          <p className="page-lead">{UI_COPY.productName}</p>
         </div>
-        <h1 className="login-title">{UI_COPY.login}</h1>
-        <form className="login-form" onSubmit={(e) => void onSubmit(e)}>
-          <label className="login-field">
-            <span>{UI_COPY.account}</span>
-            <input
-              type="text"
-              autoComplete="username"
-              value={account}
-              onChange={(e) => {
-                setAccount(e.target.value);
-                setAccountInvalid(false);
-              }}
-              className={accountInvalid ? "is-invalid" : undefined}
-              disabled={busy || loading}
-            />
-          </label>
-          <label className="login-field">
-            <span>{UI_COPY.password}</span>
-            <input
-              type="password"
-              autoComplete="current-password"
-              value={password}
-              onChange={(e) => {
-                setPassword(e.target.value);
-                setPasswordInvalid(false);
-              }}
-              className={passwordInvalid ? "is-invalid" : undefined}
-              disabled={busy || loading}
-            />
-          </label>
-          {error ? <p className="page-error">{error}</p> : null}
-          <button type="submit" className="login-submit" disabled={busy || loading}>
-            {busy ? "登录中…" : UI_COPY.login}
-          </button>
-        </form>
-      </div>
+        <DefaultInput
+          headerLabel={UI_COPY.account}
+          showHeaderLabel
+          type="text"
+          autoComplete="username"
+          size="md"
+          value={account}
+          error={accountInvalid}
+          disabled={busy || loading}
+          onChange={(e) => {
+            setAccount(e.target.value);
+            setAccountInvalid(false);
+          }}
+        />
+        <DefaultInput
+          headerLabel={UI_COPY.password}
+          showHeaderLabel
+          type="password"
+          autoComplete="current-password"
+          size="md"
+          value={password}
+          error={passwordInvalid}
+          disabled={busy || loading}
+          onChange={(e) => {
+            setPassword(e.target.value);
+            setPasswordInvalid(false);
+          }}
+        />
+        {error ? (
+          <Alert
+            status="error"
+            variant="outline"
+            size="sm"
+            title={error}
+            showClose={false}
+          />
+        ) : null}
+        <BezelButton
+          type="submit"
+          color="slate"
+          label={busy ? "登录中…" : UI_COPY.login}
+          isLoading={busy || loading}
+          disabled={busy || loading}
+        />
+      </form>
     </div>
   );
 }

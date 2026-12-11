@@ -1,171 +1,113 @@
-import {
-  BookOpen,
-  Bot,
-  ChevronLeft,
-  ChevronRight,
-  FolderKanban,
-  LogOut,
-  Settings,
-} from "lucide-react";
-import { NavLink } from "react-router-dom";
+import { BookOpen, Bot, FolderKanban, LayoutDashboard, LogOut, Settings, Tags } from "lucide-react";
+import { useLocation, useNavigate } from "react-router-dom";
+import { Navigation } from "@shadeui/ui";
 import { UI_COPY } from "@goosefs/types";
 import { useAuth } from "../hooks/useAuth";
 import { useProjects } from "../hooks/useProjects";
 
-type Props = {
-  collapsed: boolean;
-  onToggleCollapsed: () => void;
-};
+const iconProps = { size: 20, strokeWidth: 1.75 } as const;
 
-export function Sidebar({ collapsed, onToggleCollapsed }: Props) {
+function activeNavId(pathname: string, projectIds: string[]): string {
+  if (pathname === "/") return "overview";
+  if (pathname === "/projects") return "projects";
+  const projectId = projectIds.find((id) => pathname.startsWith(`/projects/${id}`));
+  if (projectId) return `project-${projectId}`;
+  if (pathname.startsWith("/journal")) return "journal";
+  if (pathname.startsWith("/agents")) return "agents";
+  return "";
+}
+
+export function Sidebar() {
   const { projects } = useProjects();
   const { user, logout } = useAuth();
+  const navigate = useNavigate();
+  const { pathname } = useLocation();
+  const go = (to: string) => () => navigate(to);
 
   return (
-    <aside
-      className={`sidebar${collapsed ? " is-collapsed" : ""}`}
-      aria-label="主导航"
-    >
-      <div className="sidebar-top">
-        <NavLink to="/" className="brand" end title={UI_COPY.productName}>
-          <span className="brand-mark" aria-hidden>
-            G
-          </span>
-          {!collapsed ? (
-            <span className="brand-text">
-              <span className="brand-wordmark">{UI_COPY.brandWordmark}</span>
-              <span className="brand-sub">{UI_COPY.productName}</span>
-            </span>
-          ) : null}
-        </NavLink>
-
-        <button
-          type="button"
-          className="sidebar-toggle"
-          onClick={onToggleCollapsed}
-          aria-label={collapsed ? "展开侧栏" : "折叠侧栏"}
-          aria-expanded={!collapsed}
-        >
-          {collapsed ? (
-            <ChevronRight size={16} aria-hidden />
-          ) : (
-            <ChevronLeft size={16} aria-hidden />
-          )}
-        </button>
-      </div>
-
-      {!collapsed ? (
-        <div className="workspace-chip" title="v1 仅默认工作区，无切换">
-          <span className="workspace-dot" aria-hidden />
-          <span className="workspace-name">{UI_COPY.defaultWorkspace}</span>
-        </div>
-      ) : null}
-
-      <nav className="sidebar-nav">
-        <div className="nav-section">
-          {!collapsed ? (
-            <div className="nav-section-label">{UI_COPY.projects}</div>
-          ) : null}
-          <NavLink
-            to="/projects"
-            end
-            className={({ isActive }) =>
-              `nav-item${isActive ? " is-active" : ""}`
-            }
-            title={UI_COPY.projects}
-          >
-            <FolderKanban size={16} aria-hidden />
-            {!collapsed ? <span>{UI_COPY.projects}</span> : null}
-          </NavLink>
-          <ul className="project-list">
-            {projects.map((project) => (
-              <li key={project.id}>
-                <NavLink
-                  to={`/projects/${project.id}/board`}
-                  className={({ isActive }) =>
-                    `project-link${isActive ? " is-active" : ""}`
-                  }
-                  title={project.name}
-                >
-                  <span className="project-bullet" aria-hidden />
-                  {!collapsed ? <span>{project.name}</span> : null}
-                </NavLink>
-              </li>
-            ))}
-          </ul>
-        </div>
-
-        <div className="nav-section">
-          <NavLink
-            to="/journal"
-            className={({ isActive }) =>
-              `nav-item${isActive ? " is-active" : ""}`
-            }
-            title={UI_COPY.journal}
-          >
-            <BookOpen size={16} aria-hidden />
-            {!collapsed ? <span>{UI_COPY.journal}</span> : null}
-          </NavLink>
-          {!collapsed ? (
-            <NavLink to="/journal" className="journal-today" end>
-              {UI_COPY.today}
-            </NavLink>
-          ) : null}
-        </div>
-
-        <div className="nav-section">
-          <NavLink
-            to="/agents"
-            className={({ isActive }) =>
-              `nav-item${isActive ? " is-active" : ""}`
-            }
-            title={UI_COPY.agents}
-          >
-            <Bot size={16} aria-hidden />
-            {!collapsed ? <span>{UI_COPY.agents}</span> : null}
-          </NavLink>
-        </div>
-      </nav>
-
-      <div className="sidebar-footer">
-        <NavLink
-          to="/settings"
-          className={({ isActive }) =>
-            `nav-item${isActive ? " is-active" : ""}`
-          }
-          title={UI_COPY.settings}
-        >
-          <Settings size={16} aria-hidden />
-          {!collapsed ? <span>{UI_COPY.settings}</span> : null}
-        </NavLink>
-        {!collapsed ? (
-          <NavLink
-            to="/settings/labels"
-            className={({ isActive }) =>
-              `nav-item nav-item-sub${isActive ? " is-active" : ""}`
-            }
-            title={UI_COPY.labels}
-          >
-            <span>{UI_COPY.labels}</span>
-          </NavLink>
-        ) : null}
-        {user ? (
-          <button
-            type="button"
-            className="nav-item sidebar-logout"
-            title={UI_COPY.logout}
-            onClick={() => void logout()}
-          >
-            <LogOut size={16} aria-hidden />
-            {!collapsed ? (
-              <span>
-                {UI_COPY.logout}
-                <span className="sidebar-account">（{user.account}）</span>
-              </span>
-            ) : null}
-          </button>
-        ) : null}
-      </div>
-    </aside>
+    <Navigation
+      brandName={UI_COPY.brandWordmark}
+      brandSubtitle={UI_COPY.defaultWorkspace}
+      showBrandSwitcher
+      brandMenu={null}
+      onBrandClick={go("/")}
+      itemVariant="accent"
+      showWidget={false}
+      activeId={activeNavId(
+        pathname,
+        projects.map((project) => project.id),
+      )}
+      sections={[
+        {
+          id: "home",
+          items: [
+            {
+              id: "overview",
+              label: UI_COPY.overview,
+              icon: <LayoutDashboard {...iconProps} />,
+              onClick: go("/"),
+            },
+          ],
+        },
+        {
+          id: "projects",
+          label: UI_COPY.projects,
+          items: [
+            {
+              id: "projects",
+              label: UI_COPY.projects,
+              icon: <FolderKanban {...iconProps} />,
+              onClick: go("/projects"),
+            },
+            ...projects.map((project) => ({
+              id: `project-${project.id}`,
+              label: project.name,
+              onClick: go(`/projects/${project.id}/board`),
+            })),
+          ],
+        },
+        {
+          id: "workspace",
+          items: [
+            {
+              id: "journal",
+              label: UI_COPY.journal,
+              icon: <BookOpen {...iconProps} />,
+              onClick: go("/journal"),
+            },
+            {
+              id: "agents",
+              label: UI_COPY.agents,
+              icon: <Bot {...iconProps} />,
+              onClick: go("/agents"),
+            },
+          ],
+        },
+      ]}
+      userName={user?.account ?? UI_COPY.account}
+      showUserEmail={false}
+      userMenu={[
+        {
+          id: "settings",
+          label: UI_COPY.settings,
+          icon: <Settings size={16} strokeWidth={1.75} />,
+          onClick: go("/settings"),
+        },
+        {
+          id: "labels",
+          label: UI_COPY.labels,
+          icon: <Tags size={16} strokeWidth={1.75} />,
+          onClick: go("/settings/labels"),
+        },
+        {
+          id: "logout",
+          label: UI_COPY.logout,
+          icon: <LogOut size={16} strokeWidth={1.75} />,
+          destructive: true,
+          separatorBefore: true,
+          onClick: () => void logout(),
+        },
+      ]}
+    />
   );
 }

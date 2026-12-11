@@ -1,21 +1,35 @@
 /* —— App shell —— */
 .app-shell {
-  display: grid;
-  grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+  display: flex;
+  height: 100vh;
   min-height: 100vh;
-  transition: grid-template-columns var(--motion-shell);
+  overflow: hidden;
+  background: var(--bg-canvas);
 }
 
-.app-shell.is-sidebar-collapsed {
-  grid-template-columns: var(--sidebar-width-collapsed) minmax(0, 1fr);
+.app-shell > nav {
+  height: 100vh;
+  flex: none;
 }
 
 .main-column {
   display: flex;
   flex-direction: column;
+  flex: 1;
   min-width: 0;
-  min-height: 100vh;
+  min-height: 0;
+  height: 100vh;
   background: var(--bg-canvas);
+}
+
+select {
+  font: inherit;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 0.45rem 0.65rem;
+  min-height: 2.25rem;
 }
 
 /* —— Sidebar —— */
@@ -705,9 +719,22 @@
 
 /* —— Responsive —— */
 @media (max-width: 768px) {
-  .app-shell,
-  .app-shell.is-sidebar-collapsed {
-    grid-template-columns: 1fr;
+  .app-shell {
+    flex-direction: column;
+    height: auto;
+    overflow: auto;
+  }
+
+  .app-shell > nav {
+    width: 100% !important;
+    min-width: 0 !important;
+    height: auto;
+    border-right: none;
+  }
+
+  .main-column {
+    height: auto;
+    min-height: 100vh;
   }
 
   .sidebar,
@@ -1685,7 +1712,10 @@
 }
 
 .login-card {
-  width: min(100%, 22rem);
+  width: min(100%, 26rem);
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg, 12px);

@@ -8,7 +8,7 @@
 
 - **单人**：忽略团队协作、角色和权限。现阶段一个默认工作区，多工作区以后再说。
 - **文案**：产品界面一律中文。身份字段是 `account` 字符串，不是邮箱。
-- **Plane 参考**：布局和信息架构学 [makeplane/plane](https://github.com/makeplane/plane)（侧栏 + 主区、项目/任务），但比 Plane 轻很多。图标用 Lucide 或自绘 SVG，不依赖 `@makeplane/propel`。主题用 Plane 默认浅色（强调色 `#006399`）。
+- **Plane 参考**：布局和信息架构学 [makeplane/plane](https://github.com/makeplane/plane)（侧栏 + 主区、项目/任务），但比 Plane 轻很多。图标用 Lucide 或自绘 SVG，不依赖 `@makeplane/propel`。视觉用 ShadeUI（`@shadeui/ui`），不用 Plane 的 `#006399`。
 - **看板**：五列「积压 / 待办 / 进行中 / 完毕 / 取消」。v1 只要看板和日历，先不做列表视图。
 - **日记**：「我的日记」与任务描述分开。存储可以一天多行；界面按日收成一篇可折叠文章，底部作曲区，默认折叠。
 - **数据**：体验本地优先，真相在远程 API（前后端分离，方便桌面和手机同步）。数据库是轻量 VPS 上的 SQLite，不是 PostgreSQL。

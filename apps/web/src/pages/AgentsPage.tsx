@@ -1,4 +1,12 @@
 import { useEffect, useState, type FormEvent } from "react";
+import {
+  Alert,
+  BezelButton,
+  DefaultInput,
+  FlatButton,
+  StatusBadge,
+  TextArea,
+} from "@shadeui/ui";
 import { UI_COPY, type AgentDto, type RuntimeDto } from "@goosefs/types";
 import { api } from "../api/client";
 import { MainHeader } from "../layout/MainHeader";
@@ -134,11 +142,11 @@ export function AgentsPage() {
                   <span className="runtime-version">{runtime.version}</span>
                 </div>
                 <div className="runtime-row-meta">
-                  <span
-                    className={`runtime-status${runtime.status === "online" ? " is-online" : " is-offline"}`}
-                  >
-                    {runtime.status === "online" ? "在线" : "离线"}
-                  </span>
+                  <StatusBadge
+                    size="sm"
+                    color={runtime.status === "online" ? "success" : "zinc"}
+                    label={runtime.status === "online" ? "在线" : "离线"}
+                  />
                   <span>最后心跳 {formatSeen(runtime.lastSeenAt)}</span>
                 </div>
               </li>
@@ -150,17 +158,22 @@ export function AgentsPage() {
           <h2 className="settings-title">{UI_COPY.agents}</h2>
           {runtimes.length > 0 ? (
             <form className="agent-form" onSubmit={(event) => void onCreate(event)}>
-              <input
+              <DefaultInput
+                headerLabel="名字"
+                showHeaderLabel
+                size="md"
                 value={name}
                 onChange={(event) => setName(event.target.value)}
                 placeholder="名字"
                 maxLength={80}
                 disabled={busy}
               />
-              <textarea
+              <TextArea
+                headerLabel="行为说明"
+                showHeaderLabel
                 value={instructions}
                 onChange={(event) => setInstructions(event.target.value)}
-                placeholder="行为说明，认领任务时会交给命令行"
+                placeholder="认领任务时会交给命令行"
                 rows={3}
                 disabled={busy}
               />
@@ -179,16 +192,18 @@ export function AgentsPage() {
                   ))}
                 </select>
               </label>
-              <button
+              <BezelButton
                 type="submit"
-                className="btn-primary"
+                color="slate"
+                label="新建"
+                isLoading={busy}
                 disabled={busy || !name.trim() || !runtimeId}
-              >
-                新建
-              </button>
+              />
             </form>
           ) : null}
-          {error ? <p className="page-error">{error}</p> : null}
+          {error ? (
+            <Alert status="error" variant="outline" size="sm" title={error} showClose={false} />
+          ) : null}
           <ul className="agent-list">
             {agents.map((agent) => {
               const runtime = runtimes.find((item) => item.id === agent.runtimeId);
@@ -197,14 +212,19 @@ export function AgentsPage() {
                 <li key={agent.id} className="agent-row">
                   {isEditing && editing ? (
                     <div className="agent-form">
-                      <input
+                      <DefaultInput
+                        headerLabel="名字"
+                        showHeaderLabel
+                        size="md"
                         value={editing.name}
                         onChange={(event) =>
                           setEditing({ ...editing, name: event.target.value })
                         }
                         maxLength={80}
                       />
-                      <textarea
+                      <TextArea
+                        headerLabel="行为说明"
+                        showHeaderLabel
                         value={editing.instructions}
                         onChange={(event) =>
                           setEditing({
@@ -227,28 +247,30 @@ export function AgentsPage() {
                         ))}
                       </select>
                       <div className="agent-row-actions">
-                        <button
+                        <BezelButton
                           type="button"
-                          className="btn-primary"
+                          color="slate"
+                          size="sm"
+                          label="保存"
                           disabled={busy || !editing.name.trim()}
                           onClick={() => void onSave()}
-                        >
-                          保存
-                        </button>
-                        <button
+                        />
+                        <FlatButton
                           type="button"
-                          className="btn-ghost"
+                          color="neutral"
+                          size="sm"
+                          label="取消"
                           onClick={() => setEditing(null)}
-                        >
-                          取消
-                        </button>
+                        />
                       </div>
                     </div>
                   ) : (
                     <>
                       <div className="runtime-row-main">
                         <strong>{agent.name}</strong>
-                        {agent.archived ? <span>已归档</span> : null}
+                        {agent.archived ? (
+                          <StatusBadge size="sm" color="zinc" label="已归档" />
+                        ) : null}
                         <span>{runtime ? `${runtime.deviceName} · ${runtime.name}` : "运行时已不在"}</span>
                       </div>
                       {agent.instructions ? (
@@ -256,23 +278,23 @@ export function AgentsPage() {
                       ) : null}
                       <div className="agent-row-actions">
                         {!agent.archived ? (
-                          <button
+                          <FlatButton
                             type="button"
-                            className="btn-ghost"
+                            color="neutral"
+                            size="sm"
+                            label="编辑"
                             disabled={busy}
                             onClick={() => setEditing(agent)}
-                          >
-                            编辑
-                          </button>
+                          />
                         ) : null}
-                        <button
+                        <FlatButton
                           type="button"
-                          className="btn-ghost"
+                          color="neutral"
+                          size="sm"
+                          label={agent.archived ? "恢复" : "归档"}
                           disabled={busy}
                           onClick={() => void onArchive(agent, !agent.archived)}
-                        >
-                          {agent.archived ? "恢复" : "归档"}
-                        </button>
+                        />
                       </div>
                     </>
                   )}

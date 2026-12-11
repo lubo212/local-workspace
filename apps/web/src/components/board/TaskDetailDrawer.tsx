@@ -1,5 +1,6 @@
 import { Trash2, X } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
+import { Alert, BezelButton, DefaultInput, LinkButton, Tabs, TextArea } from "@shadeui/ui";
 import {
   TASK_PRIORITY_LABELS,
   UI_COPY,
@@ -329,34 +330,41 @@ export function TaskDetailDrawer({
         </h2>
         <div className="task-drawer-header-actions">
           {!isCreate && onDelete ? (
-            <button
+            <LinkButton
               type="button"
-              className="task-drawer-delete"
+              color="danger"
+              size="sm"
+              iconOnly
+              showLeftIcon
+              leftIcon={<Trash2 size={16} />}
               aria-label={UI_COPY.deleteTask}
               title={UI_COPY.deleteTask}
               disabled={busy}
               onClick={() => void handleDelete()}
-            >
-              <Trash2 size={15} />
-            </button>
+            />
           ) : null}
-          <button
+          <LinkButton
             type="button"
-            className="task-drawer-close"
+            color="slate"
+            size="sm"
+            iconOnly
+            showLeftIcon
+            leftIcon={<X size={16} />}
             aria-label="关闭"
             onClick={onClose}
-          >
-            <X size={16} />
-          </button>
+          />
         </div>
       </header>
 
       <div className="task-drawer-body">
-        <input
+        <DefaultInput
           id={titleInputId}
-          className={`task-drawer-title${error && !title.trim() ? " is-invalid" : ""}`}
+          size="md"
+          headerLabel="标题"
+          showHeaderLabel
           value={title}
           placeholder="工作项标题"
+          error={Boolean(error && !title.trim())}
           aria-invalid={!!error && !title.trim()}
           onChange={(e) => {
             setTitle(e.target.value);
@@ -369,8 +377,9 @@ export function TaskDetailDrawer({
             }
           }}
         />
-        <textarea
-          className="task-drawer-desc"
+        <TextArea
+          headerLabel="描述"
+          showHeaderLabel
           placeholder="添加描述…"
           value={descriptionMd}
           onChange={(e) => setDescriptionMd(e.target.value)}
@@ -540,26 +549,18 @@ export function TaskDetailDrawer({
 
         {!isCreate ? (
           <>
-            <div className="task-drawer-tabs" role="tablist">
-              {(
-                [
-                  ["all", UI_COPY.all],
-                  ["activity", UI_COPY.activity],
-                  ["comments", UI_COPY.comments],
-                ] as const
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  role="tab"
-                  className={`drawer-tab${tab === key ? " is-active" : ""}`}
-                  aria-selected={tab === key}
-                  onClick={() => setTab(key)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+            <Tabs
+              variant="line"
+              value={tab}
+              onValueChange={(value) =>
+                setTab(value as "all" | "activity" | "comments")
+              }
+              items={[
+                { value: "all", label: UI_COPY.all },
+                { value: "activity", label: UI_COPY.activity },
+                { value: "comments", label: UI_COPY.comments },
+              ]}
+            />
             <div className="task-drawer-tab-panel">
               <TaskActivityComments
                 taskId={task!.id}
@@ -573,16 +574,23 @@ export function TaskDetailDrawer({
       </div>
 
       <footer className="task-drawer-footer">
-        {error ? <p className="task-drawer-error">{error}</p> : null}
-        <button
+        {error ? (
+          <Alert
+            status="error"
+            variant="outline"
+            size="sm"
+            title={error}
+            showClose={false}
+          />
+        ) : null}
+        <BezelButton
           type="button"
-          className="btn-primary"
-          disabled={busy}
-          aria-disabled={!canSubmit || busy || dateInvalid}
+          color="slate"
+          label={busy ? "提交中…" : UI_COPY.confirm}
+          isLoading={busy}
+          disabled={busy || !canSubmit || dateInvalid}
           onClick={() => void handleConfirm()}
-        >
-          {busy ? "提交中…" : UI_COPY.confirm}
-        </button>
+        />
       </footer>
     </aside>
   );

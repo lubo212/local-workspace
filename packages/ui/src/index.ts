@@ -18,7 +18,7 @@ export const THEME_TOKENS = {
   motionShell: "--motion-shell",
 } as const;
 
-export const ACCENT_PRIMARY = "#006399";
+export const ACCENT_PRIMARY = "#111827";
 
 /** 壳层布局常量（与 tokens.css 对齐） */
 export const SHELL_LAYOUT = {
