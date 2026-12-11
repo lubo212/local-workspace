@@ -23,7 +23,7 @@
    每个 chip 和按钮点一次。有装饰叠层时先查遮挡和 `pointer-events`。健康检查是绿的，不等于交互是绿的。
 
 5. **破坏性运维默认关**  
-   部署到用户机器：默认保留数据。清库只能走显式开关（本仓是 `DEPLOY_RESET_DB=1`，默认保留 `/var/lib/goosefs/workbench.sqlite`）。不要把「演示可以毁库」写进生产脚本的默认路径。
+   部署到用户机器：默认保留数据。VPS 清库只能走显式开关（`DEPLOY_RESET_DB=1`，默认保留 `/var/lib/goosefs/workbench.sqlite`）。开发机脚本 `scripts/deploy-local.sh` 不提供清库，见到 `DEPLOY_RESET_DB=1` 直接退出；库目标是 `/root/working/sqlite/workbench.sqlite`。不要把「演示可以毁库」写进生产脚本的默认路径。
 
 6. **文案和信息架构是验收项**  
    产品名和入口名以 [preferences.md](preferences.md) 为准，禁止把内部代号显示给用户。存储模型和展示模型可以分开（例如一天存多行，界面按日展开）。

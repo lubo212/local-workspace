@@ -38,3 +38,20 @@ DEPLOY_PASS='***' \
 | `/var/lib/goosefs/workbench.sqlite` | SQLite 真相源 |
 | `/etc/systemd/system/goosefs.service` | 服务单元 |
 | `/etc/caddy/Caddyfile` | `:80` 反代（若启用） |
+
+## 开发机本机
+
+程序和库分开。一键脚本是 `scripts/deploy-local.sh`，在开发机上执行，不走 SSH。
+
+| 路径 | 用途 |
+|------|------|
+| `/root/working/workerspace/goosefs-api` | Rust API 二进制 |
+| `/root/working/workerspace/apps/web/dist` | 前端页面 |
+| `/root/working/sqlite/workbench.sqlite` | SQLite（含 `-wal`、`-shm` 和备份） |
+| `/etc/systemd/system/workbench-dev.service` | 服务单元 |
+
+```bash
+./scripts/deploy-local.sh
+```
+
+脚本不删除任何 sqlite。`DEPLOY_RESET_DB=1` 会直接退出，不改动文件。库还在程序目录、且 `/root/working/sqlite` 没有主库时，同盘改名迁过去。两边都已有主库时中止，不覆盖。先编译成功再停 `workbench-dev`；失败时把库移回去并拉起原来的服务。

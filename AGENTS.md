@@ -13,8 +13,8 @@
 - **日记**：「我的日记」与任务描述分开。存储可以一天多行；界面按日收成一篇可折叠文章，底部作曲区，默认折叠。
 - **数据**：体验本地优先，真相在远程 API（前后端分离，方便桌面和手机同步）。数据库是轻量 VPS 上的 SQLite，不是 PostgreSQL。
 - **后台只写 Rust**：API、鉴权、迁移、校验、逾期和任务规则只改 `crates/api`。`apps/api` 已不再作为运行时；不要往 TypeScript API 加功能。前端仍是 TypeScript，`apps/web` 和 `packages/types` 照常改。
-- **部署保库**：重新部署默认保留 `/var/lib/goosefs/workbench.sqlite`。只有显式 `DEPLOY_RESET_DB=1` 才清库。
-- **开发机**：`bollu-any7.devcloud.woa.com:36000`，用户 `root`，密钥免密已验证。它不是数据机；数据机仍是 VPS `124.222.242.120`。
+- **部署保库**：VPS 重新部署默认保留 `/var/lib/goosefs/workbench.sqlite`，只有显式 `DEPLOY_RESET_DB=1` 才清库。开发机脚本 `scripts/deploy-local.sh` 不删除 sqlite，见到 `DEPLOY_RESET_DB=1` 直接退出。
+- **开发机**：`bollu-any7.devcloud.woa.com:36000`，用户 `root`，密钥免密已验证。本机工作台程序在 `/root/working/workerspace`，库在 `/root/working/sqlite`。公网数据机仍是 VPS `124.222.242.120`。
 - **交付**：用户说做完就连续做完，不必逐步确认；大改在用户没说做完时先讨论。宣称完成前必须走过上线硬卡。引入新概念时先解释概念，再给选项。文档留在本仓库，不推 Notion。
 
 ## 文件

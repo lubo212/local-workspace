@@ -22,6 +22,7 @@ packages/db       # Drizzle 表结构文本；运行时由 Rust 打开同一份 
 packages/types    # 共享类型 / 文案
 packages/ui       # 设计令牌
 scripts/deploy-vps.sh
+scripts/deploy-local.sh
 ```
 
 ## 本地开发
@@ -56,6 +57,14 @@ VPS 是 `124.222.242.120`。部署见 `scripts/deploy-vps.sh` 与 [docs/deploy.m
 ```bash
 DEPLOY_HOST=124.222.242.120 DEPLOY_USER=root DEPLOY_PASS='…' ./scripts/deploy-vps.sh
 # 默认保留 /var/lib/goosefs/workbench.sqlite；清库才加：DEPLOY_RESET_DB=1
+```
+
+## 开发机一键
+
+在开发机上执行。程序在 `/root/working/workerspace`，库在 `/root/working/sqlite/workbench.sqlite`。`scripts/deploy-local.sh` 不删除 sqlite。库还在程序目录、且目标目录没有主库时，同盘改名迁过去。两边都已有主库时中止。`DEPLOY_RESET_DB=1` 直接退出。
+
+```bash
+./scripts/deploy-local.sh
 ```
 
 ## 约定

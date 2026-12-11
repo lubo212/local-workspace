@@ -18,7 +18,7 @@
    - 抽屉里的标签和 chip → 真的点得中
    - 文案与偏好一致；日记按日聚合，作曲区尺寸可接受
    - 优先级看得见中文，不只是图标
-4. 部署脚本：确认默认保留数据库。只有文档里的显式开关可以清库（`DEPLOY_RESET_DB=1`）。默认保留 `/var/lib/goosefs/workbench.sqlite`。
+4. 部署脚本：确认默认保留数据库。VPS 只有显式 `DEPLOY_RESET_DB=1` 可以清 `/var/lib/goosefs/workbench.sqlite`。开发机脚本 `scripts/deploy-local.sh` 不删除 sqlite，遇到 `DEPLOY_RESET_DB=1` 直接退出。
 5. 若用户实测后又改出一批：先把新项补进 [ship-gates-plane-like.md](ship-gates-plane-like.md)，再改代码。禁止只修这一次。
 
 ## 例外

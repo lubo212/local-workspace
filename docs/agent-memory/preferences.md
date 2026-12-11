@@ -55,4 +55,5 @@
 - 开发机是 `bollu-any7.devcloud.woa.com:36000`（`root`，密钥免密）。数据机仍是 VPS `124.222.242.120`。登录和机器规格见 [dev-machine.md](dev-machine.md)。
 - 数据库：轻量 VPS 上的 SQLite，不用 PostgreSQL。
 - 重新部署默认保留 `/var/lib/goosefs/workbench.sqlite`。只有 `DEPLOY_RESET_DB=1` 才清库。
+- 开发机本机用 `scripts/deploy-local.sh`：程序 `/root/working/workerspace`，库 `/root/working/sqlite/workbench.sqlite`。这个脚本不删除 sqlite；`DEPLOY_RESET_DB=1` 直接退出。
 - 客户端：优先桌面快捷入口 / 窗口；手机随后做同步。
