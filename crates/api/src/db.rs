@@ -1,0 +1,284 @@
+use std::path::{Path, PathBuf};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use sha2::{Digest, Sha256};
+
+use crate::auth::{self, hash_password};
+use crate::error::Fail;
+use crate::time::{now_iso, today_in_shanghai};
+
+const MIGRATION_SQL: &str = include_str!("../../../packages/db/drizzle/0000_lovely_kat_farrell.sql");
+/// 与 `packages/db/drizzle/meta/_journal.json` 里 0000 的 `when` 一致。
+const MIGRATION_CREATED_AT: i64 = 1795848078529;
+
+pub struct Db {
+    pub conn: Connection,
+    pub workspace_id: String,
+}
+
+pub fn repo_root() -> PathBuf {
+    let start = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut dir = start.clone();
+    for _ in 0..8 {
+        if dir.join("pnpm-workspace.yaml").is_file() {
+            return dir;
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    start
+}
+
+pub fn resolve_database_path(raw: &str) -> PathBuf {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        repo_root().join(path)
+    }
+}
+
+pub fn open(raw_path: &str) -> Result<Db, Fail> {
+    let path = resolve_database_path(raw_path);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| Fail::internal(err.to_string()))?;
+    }
+    let conn = Connection::open(&path).map_err(|err| Fail::internal(err.to_string()))?;
+    conn.pragma_update(None, "busy_timeout", 5000)
+        .map_err(|err| Fail::internal(err.to_string()))?;
+    conn.pragma_update(None, "journal_mode", "WAL")
+        .map_err(|err| Fail::internal(err.to_string()))?;
+    conn.pragma_update(None, "foreign_keys", "OFF")
+        .map_err(|err| Fail::internal(err.to_string()))?;
+    ensure_schema(&conn)?;
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .map_err(|err| Fail::internal(err.to_string()))?;
+    let workspace_id = seed_if_empty(&conn)?;
+    auth::upgrade_stub_passwords(&conn)?;
+    auth::purge_expired_sessions(&conn)?;
+    Ok(Db { conn, workspace_id })
+}
+
+fn table_exists(conn: &Connection, name: &str) -> Result<bool, Fail> {
+    let found: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| Fail::internal(err.to_string()))?;
+    Ok(found.is_some())
+}
+
+fn ensure_schema(conn: &Connection) -> Result<(), Fail> {
+    if table_exists(conn, "users")? {
+        return Ok(());
+    }
+    for statement in MIGRATION_SQL.split("--> statement-breakpoint") {
+        let statement = statement.trim();
+        if statement.is_empty() {
+            continue;
+        }
+        conn.execute_batch(statement)
+            .map_err(|err| Fail::internal(format!("迁移失败: {err}")))?;
+    }
+    let hash = hex::encode(Sha256::digest(MIGRATION_SQL.as_bytes()));
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS \"__drizzle_migrations\" (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            hash TEXT NOT NULL,
+            created_at NUMERIC
+        )",
+    )
+    .map_err(|err| Fail::internal(err.to_string()))?;
+    conn.execute(
+        "INSERT INTO \"__drizzle_migrations\" (hash, created_at) VALUES (?1, ?2)",
+        params![hash, MIGRATION_CREATED_AT],
+    )
+    .map_err(|err| Fail::internal(err.to_string()))?;
+    Ok(())
+}
+
+fn seed_if_empty(conn: &Connection) -> Result<String, Fail> {
+    let user_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))
+        .map_err(|err| Fail::internal(err.to_string()))?;
+    if user_count > 0 {
+        let workspace_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM workspaces ORDER BY rowid LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| Fail::internal(err.to_string()))?;
+        return workspace_id.ok_or_else(|| Fail::internal("存在用户但缺少工作区"));
+    }
+
+    let created_at = now_iso();
+    let user_id = auth::new_id();
+    let workspace_id = auth::new_id();
+    let password_hash = hash_password(&auth::bootstrap_password(), None)?;
+    conn.execute(
+        "INSERT INTO users (id, account, password_hash, created_at) VALUES (?1, 'demo', ?2, ?3)",
+        params![user_id, password_hash, created_at],
+    )
+    .map_err(|err| Fail::internal(err.to_string()))?;
+    conn.execute(
+        "INSERT INTO workspaces (id, user_id, name, created_at) VALUES (?1, ?2, '默认工作区', ?3)",
+        params![workspace_id, user_id, created_at],
+    )
+    .map_err(|err| Fail::internal(err.to_string()))?;
+
+    let columns = [
+        ("backlog", "积压", 0),
+        ("todo", "待办", 1),
+        ("in_progress", "进行中", 2),
+        ("done", "完毕", 3),
+        ("cancelled", "取消", 4),
+    ];
+    let mut column_ids = std::collections::HashMap::new();
+    for (key, name, sort_order) in columns {
+        let id = auth::new_id();
+        conn.execute(
+            "INSERT INTO board_columns (id, workspace_id, key, name, sort_order) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, workspace_id, key, name, sort_order],
+        )
+        .map_err(|err| Fail::internal(err.to_string()))?;
+        column_ids.insert(key, id);
+    }
+
+    let label_frontend = auth::new_id();
+    let label_api = auth::new_id();
+    let label_design = auth::new_id();
+    for (id, name, color, sort_order) in [
+        (label_frontend.as_str(), "前端", "#006399", 0),
+        (label_api.as_str(), "API", "#30a46c", 1),
+        (label_design.as_str(), "设计", "#f76b15", 2),
+    ] {
+        conn.execute(
+            "INSERT INTO labels (id, workspace_id, name, color, sort_order, created_at, updated_at, deleted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, NULL)",
+            params![id, workspace_id, name, color, sort_order, created_at],
+        )
+        .map_err(|err| Fail::internal(err.to_string()))?;
+    }
+
+    let project_alpha = auth::new_id();
+    let project_beta = auth::new_id();
+    for (id, name, slug, sort_order) in [
+        (project_alpha.as_str(), "Alpha", "alpha", 0),
+        (project_beta.as_str(), "Beta", "beta", 1),
+    ] {
+        conn.execute(
+            "INSERT INTO projects (id, workspace_id, name, slug, sort_order, archived, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
+            params![id, workspace_id, name, slug, sort_order, created_at],
+        )
+        .map_err(|err| Fail::internal(err.to_string()))?;
+    }
+
+    let yesterday = chrono::Utc::now() - chrono::Duration::days(1);
+    let yesterday_iso = format!(
+        "{}.{:03}Z",
+        yesterday.format("%Y-%m-%dT%H:%M:%S"),
+        yesterday.timestamp_subsec_millis()
+    );
+    let soon = chrono::Utc::now() + chrono::Duration::days(2);
+    let soon_iso = format!(
+        "{}.{:03}Z",
+        soon.format("%Y-%m-%dT%H:%M:%S"),
+        soon.timestamp_subsec_millis()
+    );
+    let start_day = created_at.get(..10).unwrap_or("").to_string();
+
+    let t1 = auth::new_id();
+    let t1_child = auth::new_id();
+    let t2 = auth::new_id();
+    let t3 = auth::new_id();
+    let t4 = auth::new_id();
+    let t5 = auth::new_id();
+    let todo = column_ids["todo"].as_str();
+    let backlog = column_ids["backlog"].as_str();
+    let in_progress = column_ids["in_progress"].as_str();
+    let done = column_ids["done"].as_str();
+
+    insert_task(conn, &t1, &project_alpha, None, todo, "梳理看板交互", "拖拽与状态菜单共用 move 语义。", "high", None, Some(&yesterday_iso), 0, 0, None, &created_at)?;
+    insert_task(conn, &t1_child, &project_alpha, Some(&t1), todo, "列内滚动与横滑", "", "medium", None, None, 1, 0, None, &created_at)?;
+    insert_task(conn, &t2, &project_alpha, None, backlog, "补齐 OpenAPI 契约", "", "low", None, None, 0, 0, None, &created_at)?;
+    insert_task(conn, &t3, &project_alpha, None, in_progress, "实现详情抽屉骨架", "状态 / 优先级 / 日期先可编辑；活动与评论后置完整。", "urgent", Some(&start_day), Some(&soon_iso), 0, 0, None, &created_at)?;
+    insert_task(conn, &t4, &project_alpha, None, done, "Phase 1 应用壳", "", "none", None, None, 0, 0, Some(&created_at), &created_at)?;
+    insert_task(conn, &t5, &project_beta, None, todo, "Beta 起步任务", "", "none", None, None, 0, 0, None, &created_at)?;
+
+    for (task_id, label_id) in [
+        (t1.as_str(), label_frontend.as_str()),
+        (t1.as_str(), label_design.as_str()),
+        (t3.as_str(), label_frontend.as_str()),
+        (t2.as_str(), label_api.as_str()),
+    ] {
+        conn.execute(
+            "INSERT INTO task_labels (task_id, label_id, created_at) VALUES (?1, ?2, ?3)",
+            params![task_id, label_id, created_at],
+        )
+        .map_err(|err| Fail::internal(err.to_string()))?;
+    }
+
+    conn.execute(
+        "INSERT INTO journal_entries (id, workspace_id, entry_day, body_md, sort_order, created_at, updated_at, deleted_at)
+         VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5, NULL)",
+        params![
+            auth::new_id(),
+            workspace_id,
+            today_in_shanghai(),
+            "日记种子：今天想到要把 overdue 左边线做明显一点。",
+            created_at
+        ],
+    )
+    .map_err(|err| Fail::internal(err.to_string()))?;
+
+    println!("演示数据已写入");
+    Ok(workspace_id)
+}
+
+fn insert_task(
+    conn: &Connection,
+    id: &str,
+    project_id: &str,
+    parent_id: Option<&str>,
+    column_id: &str,
+    title: &str,
+    description: &str,
+    priority: &str,
+    start_at: Option<&str>,
+    due_at: Option<&str>,
+    depth: i64,
+    sort_order: i64,
+    completed_at: Option<&str>,
+    created_at: &str,
+) -> Result<(), Fail> {
+    conn.execute(
+        "INSERT INTO tasks (
+            id, project_id, parent_id, column_id, title, description_md, priority,
+            start_at, due_at, task_type, depth, sort_order, completed_at, created_at, updated_at, deleted_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'human', ?10, ?11, ?12, ?13, ?13, NULL)",
+        params![
+            id,
+            project_id,
+            parent_id,
+            column_id,
+            title,
+            description,
+            priority,
+            start_at,
+            due_at,
+            depth,
+            sort_order,
+            completed_at,
+            created_at
+        ],
+    )
+    .map_err(|err| Fail::internal(err.to_string()))?;
+    Ok(())
+}

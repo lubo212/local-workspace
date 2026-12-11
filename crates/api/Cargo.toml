@@ -1,0 +1,27 @@
+[package]
+name = "goosefs-api"
+version = "0.1.0"
+edition = "2021"
+description = "个人工作台 API。此后 API、鉴权、迁移和任务规则只改这个 crate，不再往 TypeScript API 加功能。"
+publish = false
+
+[dependencies]
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["clock"] }
+chrono-tz = "0.10"
+hex = "0.4"
+rusqlite = { version = "0.32", features = ["bundled"] }
+scrypt = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yml = "0.0.12"
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+tower = { version = "0.5", features = ["util"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

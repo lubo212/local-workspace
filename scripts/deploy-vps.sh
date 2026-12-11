@@ -3,7 +3,7 @@
 # 用法:
 #   DEPLOY_HOST=1.2.3.4 DEPLOY_USER=root DEPLOY_PASS='***' ./scripts/deploy-vps.sh
 # 默认保留 /var/lib/goosefs/workbench.sqlite；仅当 DEPLOY_RESET_DB=1 时清库。
-# OpenCloudOS / RHEL / Debian 均可；若机器无法访问 GitHub，自动改为本机 tar 上传。
+# Web 在部署机构建，API 在部署机交叉编译成 Linux 二进制再上传。VPS 不安装 Node，也不安装 Rust。
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -13,12 +13,11 @@ PORT="${DEPLOY_SSH_PORT:-22}"
 APP_DIR="${DEPLOY_APP_DIR:-/opt/goosefs}"
 SERVICE_NAME="${DEPLOY_SERVICE_NAME:-goosefs}"
 APP_PORT="${DEPLOY_APP_PORT:-8787}"
-GIT_URL="${DEPLOY_GIT_URL:-https://github.com/lubo212/local-workspace.git}"
-GIT_REF="${DEPLOY_GIT_REF:-main}"
 ENABLE_CADDY="${DEPLOY_ENABLE_CADDY:-1}"
 RESET_DB="${DEPLOY_RESET_DB:-0}"
 DATA_DIR="${DEPLOY_DATA_DIR:-/var/lib/goosefs}"
 DB_FILE="${DATA_DIR}/workbench.sqlite"
+BIN_NAME="goosefs-api"
 
 SSH_BASE=(ssh -o StrictHostKeyChecking=accept-new -p "$PORT")
 SCP_BASE=(scp -o StrictHostKeyChecking=accept-new -P "$PORT")
@@ -54,9 +53,9 @@ set -euo pipefail
 for s in goosefs workbench plane personal-workbench node-app; do
   systemctl stop "\$s" 2>/dev/null || true
 done
-pkill -f '/opt/goosefs/apps/api' 2>/dev/null || true
+pkill -f '${APP_DIR}/${BIN_NAME}' 2>/dev/null || true
 pkill -f '${APP_DIR}/apps/api' 2>/dev/null || true
-# 只清代码目录，不动数据目录
+pkill -f '/opt/goosefs/apps/api' 2>/dev/null || true
 rm -rf /opt/workbench 2>/dev/null || true
 if [[ '${RESET_DB}' == '1' ]]; then
   echo "DEPLOY_RESET_DB=1 → 清空数据库"
@@ -68,99 +67,58 @@ else
   mkdir -p '${DATA_DIR}'
   chmod 700 '${DATA_DIR}'
 fi
+mkdir -p '${APP_DIR}/apps/web'
 echo stopped
 EOF
 
-echo "==> 安装运行时（Node 20 + pnpm）"
-remote "bash -s" <<'EOF'
-set -euo pipefail
-export PATH="/usr/local/bin:/usr/local/lib/nodejs/current/bin:${PATH:-/usr/bin}"
+ARCH="$(remote "uname -m")"
+case "$ARCH" in
+  x86_64) TARGET="x86_64-unknown-linux-gnu" ;;
+  aarch64|arm64) TARGET="aarch64-unknown-linux-gnu" ;;
+  *)
+    echo "不支持的 VPS 架构: $ARCH" >&2
+    exit 1
+    ;;
+esac
 
-install_node_tarball() {
-  local ver="v20.19.0"
-  local arch
-  arch="$(uname -m)"
-  case "$arch" in
-    x86_64) arch=x64 ;;
-    aarch64|arm64) arch=arm64 ;;
-    *) echo "不支持的架构: $arch" >&2; exit 1 ;;
-  esac
-  curl -fsSL "https://nodejs.org/dist/${ver}/node-${ver}-linux-${arch}.tar.xz" -o /tmp/node.tar.xz
-  rm -rf /usr/local/lib/nodejs
-  mkdir -p /usr/local/lib/nodejs
-  tar -xJf /tmp/node.tar.xz -C /usr/local/lib/nodejs
-  ln -sfn "/usr/local/lib/nodejs/node-${ver}-linux-${arch}" /usr/local/lib/nodejs/current
-  ln -sfn /usr/local/lib/nodejs/current/bin/node /usr/local/bin/node
-  ln -sfn /usr/local/lib/nodejs/current/bin/npm /usr/local/bin/npm
-  ln -sfn /usr/local/lib/nodejs/current/bin/npx /usr/local/bin/npx
-  ln -sfn /usr/local/lib/nodejs/current/bin/corepack /usr/local/bin/corepack
-}
-
-if command -v dnf >/dev/null 2>&1; then
-  dnf install -y curl ca-certificates git gcc-c++ make python3 tar xz || true
-elif command -v yum >/dev/null 2>&1; then
-  yum install -y curl ca-certificates git gcc-c++ make python3 tar xz || true
-elif command -v apt-get >/dev/null 2>&1; then
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update -y
-  apt-get install -y curl ca-certificates git build-essential python3 tar xz-utils
+echo "==> 本机构建 Web"
+if ! command -v pnpm >/dev/null 2>&1; then
+  echo "部署机缺少 pnpm，无法构建 Web。VPS 上不再安装 Node。" >&2
+  exit 1
 fi
+(cd "$ROOT_DIR" && pnpm --filter @goosefs/web build)
 
-if ! command -v node >/dev/null 2>&1 || ! node -v | grep -qE 'v2[0-9]'; then
-  install_node_tarball
+echo "==> 本机交叉编译 API（${TARGET}）"
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "部署机缺少 cargo。请在本机安装 Rust，不要在 VPS 上安装。" >&2
+  exit 1
 fi
-export PATH="/usr/local/bin:/usr/local/lib/nodejs/current/bin:$PATH"
-rm -f /usr/local/bin/pnpm /usr/local/bin/yarn
-corepack enable
-corepack prepare pnpm@9.15.0 --activate
-node -v
-pnpm -v
-EOF
-
-echo "==> 同步代码（优先 git；失败则本机 tar 上传）"
-if remote "bash -s" <<EOF
-set -euo pipefail
-export PATH="/usr/local/bin:/usr/local/lib/nodejs/current/bin:\$PATH"
-mkdir -p '$APP_DIR'
-cd '$APP_DIR'
-if git ls-remote --heads '$GIT_URL' '$GIT_REF' >/dev/null 2>&1; then
-  if [[ -d .git ]]; then
-    git fetch origin
-    git checkout '$GIT_REF'
-    git reset --hard "origin/$GIT_REF"
-  else
-    # 仅清空代码目录；数据在 ${DATA_DIR}，不受影响
-    rm -rf '$APP_DIR'
-    git clone --branch '$GIT_REF' --depth 1 '$GIT_URL' '$APP_DIR'
-  fi
-  echo GIT_OK
+if command -v cargo-zigbuild >/dev/null 2>&1; then
+  (cd "$ROOT_DIR" && cargo zigbuild --release --target "$TARGET" --manifest-path crates/api/Cargo.toml)
+elif command -v cross >/dev/null 2>&1; then
+  (cd "$ROOT_DIR" && cross build --release --target "$TARGET" --manifest-path crates/api/Cargo.toml)
 else
-  echo GIT_FAIL
-  exit 42
-fi
-EOF
-then
-  echo "已用 git 拉取 $GIT_REF"
-else
-  echo "GitHub 不可达，改为 tar 上传本地 $ROOT_DIR"
-  TMP_TGZ="$(mktemp /tmp/goosefs-deploy.XXXXXX.tgz)"
-  tar -C "$ROOT_DIR" \
-    --exclude node_modules --exclude .git --exclude tmp --exclude .turbo \
-    --exclude '*.sqlite' --exclude '*.sqlite-*' \
-    -czf "$TMP_TGZ" .
-  remote "rm -rf '$APP_DIR' && mkdir -p '$APP_DIR'"
-  "${SCP_BASE[@]}" "$TMP_TGZ" "${USER_NAME}@${HOST}:/tmp/goosefs-deploy.tgz"
-  remote "tar -xzf /tmp/goosefs-deploy.tgz -C '$APP_DIR'"
-  rm -f "$TMP_TGZ"
+  echo "部署机缺少 cargo-zigbuild 或 cross，无法交叉编译 Linux 二进制。" >&2
+  echo "请在本机安装其一，并执行: rustup target add ${TARGET}" >&2
+  echo "不要在 VPS 上安装 Rust。" >&2
+  exit 1
 fi
 
-echo "==> 构建并写入 systemd"
+BIN_PATH="${ROOT_DIR}/crates/api/target/${TARGET}/release/${BIN_NAME}"
+if [[ ! -x "$BIN_PATH" ]]; then
+  echo "未找到二进制: $BIN_PATH" >&2
+  exit 1
+fi
+
+echo "==> 上传二进制和页面"
+remote "rm -rf '${APP_DIR}/apps/web/dist'"
+"${SCP_BASE[@]}" "$BIN_PATH" "${USER_NAME}@${HOST}:${APP_DIR}/${BIN_NAME}"
+"${SCP_BASE[@]}" -r "${ROOT_DIR}/apps/web/dist" "${USER_NAME}@${HOST}:${APP_DIR}/apps/web/dist"
+remote "chmod 755 '${APP_DIR}/${BIN_NAME}'"
+
+echo "==> 写入 systemd"
 remote "bash -s" <<EOF
 set -euo pipefail
-export PATH="/usr/local/bin:/usr/local/lib/nodejs/current/bin:\$PATH"
-cd '$APP_DIR'
-pnpm install --frozen-lockfile
-pnpm build
 mkdir -p '${DATA_DIR}'
 chmod 700 '${DATA_DIR}'
 if [[ '${RESET_DB}' == '1' ]]; then
@@ -170,7 +128,7 @@ else
   if [[ -f '${DB_FILE}' ]]; then
     echo "复用已有库 ${DB_FILE} (\$(du -h '${DB_FILE}' | awk '{print \$1}'))"
   else
-    echo "尚无库文件，首次启动将 migrate + seed"
+    echo "尚无库文件，首次启动将建表并写入演示数据"
   fi
 fi
 
@@ -182,12 +140,10 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=${APP_DIR}
-Environment=NODE_ENV=production
 Environment=PORT=${APP_PORT}
 Environment=DATABASE_PATH=${DB_FILE}
 Environment=WEB_DIST=${APP_DIR}/apps/web/dist
-Environment=PATH=/usr/local/bin:/usr/local/lib/nodejs/current/bin:/usr/bin
-ExecStart=/usr/local/bin/node ${APP_DIR}/apps/api/dist/index.js
+ExecStart=${APP_DIR}/${BIN_NAME}
 Restart=on-failure
 RestartSec=3
 User=root
@@ -233,6 +189,7 @@ if [[ "$RESET_DB" == "1" ]]; then
 else
   echo "数据库: 已保留 → ${DB_FILE}（清库请设 DEPLOY_RESET_DB=1）"
 fi
+echo "进程: ${APP_DIR}/${BIN_NAME}"
 echo "建议公网: http://${HOST}/  （Caddy:80）"
 echo "直连进程: http://${HOST}:${APP_PORT}/  （需安全组放行）"
 echo "健康检查: http://${HOST}/api/v1/health"

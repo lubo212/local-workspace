@@ -1,4 +1,4 @@
-# 由 scripts/sync-openapi 自 createApp() 生成（JSON-compatible YAML）；改路由后请重跑。
+# 个人工作台 OpenAPI。路由改动在 crates/api，并同步这份 YAML。
 {
   "openapi": "3.1.0",
   "info": {

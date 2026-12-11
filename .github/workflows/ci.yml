@@ -30,3 +30,8 @@ jobs:
 
       - name: Migrate temp SQLite
         run: DATABASE_PATH=tmp/ci-workbench.sqlite pnpm db:migrate
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo test
+        run: cargo test --manifest-path crates/api/Cargo.toml

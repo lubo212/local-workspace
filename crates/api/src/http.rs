@@ -1,0 +1,1040 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, patch, post, put};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use crate::auth::{self, AuthUser};
+use crate::db::Db;
+use crate::error::json_error;
+use crate::store::{self, MoveTask, PatchTask};
+use crate::time::today_in_shanghai;
+
+#[derive(Clone)]
+pub struct AppState {
+    db: Arc<Mutex<Db>>,
+    web_dist: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct CurrentUser(AuthUser);
+
+pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
+    let state = AppState {
+        db: Arc::new(Mutex::new(db)),
+        web_dist,
+    };
+    let public = Router::new()
+        .route("/api/v1/health", get(health))
+        .route("/api/v1/auth/login", post(login))
+        .route("/api/v1/openapi.json", get(openapi_json))
+        .route("/api/docs", get(docs));
+    let protected = Router::new()
+        .route("/api/v1/auth/logout", post(logout))
+        .route("/api/v1/auth/refresh", post(refresh))
+        .route("/api/v1/auth/me", get(me))
+        .route("/api/v1/workspace", get(workspace))
+        .route("/api/v1/projects", get(list_projects).post(create_project))
+        .route("/api/v1/projects/{project_id}", delete(delete_project))
+        .route("/api/v1/projects/{project_id}/board", get(board))
+        .route("/api/v1/projects/{project_id}/tasks", post(create_task))
+        .route("/api/v1/projects/{project_id}/calendar", get(calendar))
+        .route("/api/v1/tasks", get(list_tasks))
+        .route(
+            "/api/v1/tasks/{task_id}",
+            get(get_task).patch(patch_task).delete(delete_task),
+        )
+        .route("/api/v1/tasks/{task_id}/move", post(move_task))
+        .route("/api/v1/tasks/{task_id}/activities", get(activities))
+        .route(
+            "/api/v1/tasks/{task_id}/comments",
+            get(list_comments).post(create_comment),
+        )
+        .route(
+            "/api/v1/tasks/{task_id}/comments/{comment_id}",
+            patch(patch_comment).delete(delete_comment),
+        )
+        .route(
+            "/api/v1/tasks/{task_id}/comments/{comment_id}/reactions/{emoji}",
+            put(add_reaction).delete(remove_reaction),
+        )
+        .route("/api/v1/labels", get(list_labels).post(create_label))
+        .route(
+            "/api/v1/labels/{label_id}",
+            patch(patch_label).delete(delete_label),
+        )
+        .route("/api/v1/journal", get(journal).post(create_journal))
+        .route("/api/v1/journal/entries/{entry_id}", delete(delete_journal))
+        .layer(middleware::from_fn_with_state(state.clone(), require_auth));
+    public
+        .merge(protected)
+        .fallback(fallback)
+        .with_state(state)
+}
+
+async fn require_auth(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    let header = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let user = {
+        let db = state.db.lock().expect("db");
+        match auth::resolve_session(
+            &db.conn,
+            auth::bearer_from_header(header.as_deref()).as_deref(),
+        ) {
+            Ok(user) => user,
+            Err(err) => return err.into_response(),
+        }
+    };
+    let Some(user) = user else {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "请先登录");
+    };
+    req.extensions_mut().insert(CurrentUser(user));
+    next.run(req).await
+}
+
+async fn health() -> impl IntoResponse {
+    Json(json!({
+        "status": "ok",
+        "message": "服务正常",
+        "product": "个人工作台"
+    }))
+}
+
+#[derive(Deserialize)]
+struct LoginBody {
+    account: String,
+    password: String,
+}
+
+async fn login(State(state): State<AppState>, body: Result<Json<LoginBody>, axum::extract::rejection::JsonRejection>) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    if body.account.trim().is_empty()
+        || body.account.chars().count() > 80
+        || body.password.is_empty()
+        || body.password.chars().count() > 200
+    {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    }
+    let db = state.db.lock().expect("db");
+    match auth::login(&db.conn, &body.account, &body.password) {
+        Ok(Some(session)) => Json(json!({
+            "token": session.token,
+            "expiresAt": session.expires_at,
+            "user": { "id": session.user.id, "account": session.user.account }
+        }))
+        .into_response(),
+        Ok(None) => json_error(StatusCode::UNAUTHORIZED, "unauthorized", "账号或密码错误"),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let token = bearer(&headers);
+    let db = state.db.lock().expect("db");
+    if let Err(err) = auth::logout(&db.conn, token.as_deref()) {
+        return err.into_response();
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn refresh(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let token = bearer(&headers);
+    let db = state.db.lock().expect("db");
+    match auth::refresh_session(&db.conn, token.as_deref()) {
+        Ok(Some(session)) => Json(json!({
+            "token": session.token,
+            "expiresAt": session.expires_at,
+            "user": { "id": session.user.id, "account": session.user.account }
+        }))
+        .into_response(),
+        Ok(None) => json_error(StatusCode::UNAUTHORIZED, "unauthorized", "会话无效或已过期"),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn me(axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>) -> impl IntoResponse {
+    Json(json!({ "id": user.id, "account": user.account }))
+}
+
+fn bearer(headers: &HeaderMap) -> Option<String> {
+    auth::bearer_from_header(headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()))
+}
+
+async fn workspace(State(state): State<AppState>) -> Response {
+    let db = state.db.lock().expect("db");
+    match store::workspace(&db.conn, &db.workspace_id) {
+        Ok(value) => Json(value).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn list_projects(State(state): State<AppState>) -> Response {
+    let db = state.db.lock().expect("db");
+    match store::list_projects(&db.conn, &db.workspace_id) {
+        Ok(projects) => Json(json!({ "projects": projects })).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateProjectBody {
+    name: String,
+    slug: Option<String>,
+}
+
+async fn create_project(
+    State(state): State<AppState>,
+    body: Result<Json<CreateProjectBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    match store::create_project(&db.conn, &db.workspace_id, &body.name, body.slug.as_deref()) {
+        Ok(project) => (StatusCode::CREATED, Json(project)).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn delete_project(State(state): State<AppState>, AxumPath(project_id): AxumPath<String>) -> Response {
+    let db = state.db.lock().expect("db");
+    match store::archive_project(&db.conn, &db.workspace_id, &project_id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "not_found", "项目不存在"),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn board(State(state): State<AppState>, AxumPath(project_id): AxumPath<String>) -> Response {
+    let db = state.db.lock().expect("db");
+    match store::get_board(&db.conn, &db.workspace_id, &project_id) {
+        Ok(Some(board)) => Json(board).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "not_found", "项目不存在"),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateTaskBody {
+    title: String,
+    column_id: Option<String>,
+    parent_id: Option<String>,
+    priority: Option<String>,
+    label_ids: Option<Vec<String>>,
+    start_at: Option<String>,
+    due_at: Option<String>,
+    description_md: Option<String>,
+}
+
+async fn create_task(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+    body: Result<Json<CreateTaskBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    if store::get_project(&db.conn, &db.workspace_id, &project_id)
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "项目不存在");
+    }
+    let columns = match store::list_columns(&db.conn, &db.workspace_id) {
+        Ok(columns) => columns,
+        Err(err) => return err.into_response(),
+    };
+    let Some(todo) = columns.iter().find(|column| column.key == "todo") else {
+        return json_error(StatusCode::BAD_REQUEST, "internal", "缺少待办列");
+    };
+    let labels = body.label_ids.clone().unwrap_or_default();
+    match store::create_task(
+        &db.conn,
+        &project_id,
+        &todo.id,
+        store::CreateTask {
+            title: &body.title,
+            column_id: body.column_id.as_deref(),
+            parent_id: body.parent_id.as_deref(),
+            priority: body.priority.as_deref(),
+            label_ids: &labels,
+            start_at: body.start_at.as_deref(),
+            due_at: body.due_at.as_deref(),
+            description_md: body.description_md.as_deref(),
+        },
+    ) {
+        Ok(task) => (StatusCode::CREATED, Json(task)).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct TaskListQuery {
+    overdue: Option<String>,
+    project_id: Option<String>,
+    label_id: Option<String>,
+    priority: Option<String>,
+}
+
+async fn list_tasks(State(state): State<AppState>, Query(query): Query<TaskListQuery>) -> Response {
+    if let Some(priority) = &query.priority {
+        if !matches!(priority.as_str(), "none" | "urgent" | "high" | "medium" | "low") {
+            return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+        }
+    }
+    let overdue = matches!(query.overdue.as_deref(), Some("true") | Some("1"));
+    let db = state.db.lock().expect("db");
+    match store::list_tasks(
+        &db.conn,
+        &db.workspace_id,
+        store::TaskListQuery {
+            overdue,
+            project_id: query.project_id.as_deref(),
+            label_id: query.label_id.as_deref(),
+            priority: query.priority.as_deref(),
+        },
+    ) {
+        Ok(tasks) => Json(json!({ "tasks": tasks })).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn get_task(State(state): State<AppState>, AxumPath(task_id): AxumPath<String>) -> Response {
+    let db = state.db.lock().expect("db");
+    match store::get_task(&db.conn, &task_id) {
+        Ok(Some(task)) => Json(task).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "not_found", "任务不存在"),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PatchTaskBody {
+    title: Option<String>,
+    description_md: Option<String>,
+    priority: Option<String>,
+    #[serde(default)]
+    start_at: Option<Option<String>>,
+    #[serde(default)]
+    due_at: Option<Option<String>>,
+    column_id: Option<String>,
+    label_ids: Option<Vec<String>>,
+    #[serde(default)]
+    parent_id: Option<Option<String>>,
+}
+
+async fn patch_task(
+    State(state): State<AppState>,
+    AxumPath(task_id): AxumPath<String>,
+    body: Result<Json<PatchTaskBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    let labels = body.label_ids.clone();
+    match store::patch_task(
+        &db.conn,
+        &task_id,
+        PatchTask {
+            title: body.title.as_deref(),
+            description_md: body.description_md.as_deref(),
+            priority: body.priority.as_deref(),
+            start_at: body.start_at.as_ref().map(|value| value.as_deref()),
+            due_at: body.due_at.as_ref().map(|value| value.as_deref()),
+            column_id: body.column_id.as_deref(),
+            label_ids: labels.as_deref(),
+            parent_id: body.parent_id.as_ref().map(|value| value.as_deref()),
+        },
+    ) {
+        Ok(task) => Json(task).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn delete_task(State(state): State<AppState>, AxumPath(task_id): AxumPath<String>) -> Response {
+    let db = state.db.lock().expect("db");
+    match store::soft_delete_task(&db.conn, &task_id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "not_found", "任务不存在"),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MoveBody {
+    column_id: Option<String>,
+    #[serde(default)]
+    parent_id: Option<Option<String>>,
+    sort_order: Option<i64>,
+}
+
+async fn move_task(
+    State(state): State<AppState>,
+    AxumPath(task_id): AxumPath<String>,
+    body: Result<Json<MoveBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    match store::move_task(
+        &db.conn,
+        &task_id,
+        MoveTask {
+            column_id: body.column_id.as_deref(),
+            parent_id: body.parent_id.as_ref().map(|value| value.as_deref()),
+            sort_order: body.sort_order,
+        },
+    ) {
+        Ok(task) => Json(task).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ActivityQuery {
+    order: Option<String>,
+}
+
+async fn activities(
+    State(state): State<AppState>,
+    AxumPath(task_id): AxumPath<String>,
+    Query(query): Query<ActivityQuery>,
+) -> Response {
+    if let Some(order) = &query.order {
+        if order != "asc" && order != "desc" {
+            return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+        }
+    }
+    let db = state.db.lock().expect("db");
+    if matches!(store::get_task(&db.conn, &task_id), Ok(None)) {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "任务不存在");
+    }
+    let desc = query.order.as_deref() != Some("asc");
+    match store::list_activities(&db.conn, &task_id, desc) {
+        Ok(activities) => Json(json!({ "activities": activities })).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn list_comments(
+    State(state): State<AppState>,
+    axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
+    AxumPath(task_id): AxumPath<String>,
+) -> Response {
+    let db = state.db.lock().expect("db");
+    match store::list_comments(&db.conn, &task_id, &user.id) {
+        Ok(comments) => Json(json!({ "comments": comments })).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommentBody {
+    body_md: String,
+    parent_id: Option<String>,
+}
+
+async fn create_comment(
+    State(state): State<AppState>,
+    axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
+    AxumPath(task_id): AxumPath<String>,
+    body: Result<Json<CommentBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    match store::create_comment(
+        &db.conn,
+        &task_id,
+        &user,
+        &body.body_md,
+        body.parent_id.as_deref(),
+    ) {
+        Ok(comment) => (StatusCode::CREATED, Json(comment)).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CommentIds {
+    task_id: String,
+    comment_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PatchCommentBody {
+    body_md: String,
+}
+
+async fn patch_comment(
+    State(state): State<AppState>,
+    axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
+    AxumPath(ids): AxumPath<CommentIds>,
+    body: Result<Json<PatchCommentBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    match store::patch_comment(&db.conn, &ids.task_id, &ids.comment_id, &user, &body.body_md) {
+        Ok(comment) => Json(comment).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn delete_comment(
+    State(state): State<AppState>,
+    axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
+    AxumPath(ids): AxumPath<CommentIds>,
+) -> Response {
+    let db = state.db.lock().expect("db");
+    match store::delete_comment(&db.conn, &ids.task_id, &ids.comment_id, &user) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "not_found", "评论不存在"),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReactionIds {
+    task_id: String,
+    comment_id: String,
+    emoji: String,
+}
+
+async fn add_reaction(
+    State(state): State<AppState>,
+    axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
+    AxumPath(ids): AxumPath<ReactionIds>,
+) -> Response {
+    let db = state.db.lock().expect("db");
+    match store::add_reaction(&db.conn, &ids.task_id, &ids.comment_id, &user, &ids.emoji) {
+        Ok(comment) => Json(comment).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn remove_reaction(
+    State(state): State<AppState>,
+    axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
+    AxumPath(ids): AxumPath<ReactionIds>,
+) -> Response {
+    let db = state.db.lock().expect("db");
+    match store::remove_reaction(&db.conn, &ids.task_id, &ids.comment_id, &user, &ids.emoji) {
+        Ok(comment) => Json(comment).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn list_labels(State(state): State<AppState>) -> Response {
+    let db = state.db.lock().expect("db");
+    match store::list_labels(&db.conn, &db.workspace_id) {
+        Ok(labels) => Json(json!({ "labels": labels })).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LabelBody {
+    name: String,
+    color: Option<String>,
+}
+
+async fn create_label(
+    State(state): State<AppState>,
+    body: Result<Json<LabelBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    match store::create_label(
+        &db.conn,
+        &db.workspace_id,
+        &body.name,
+        body.color.as_deref().unwrap_or("#6b7280"),
+    ) {
+        Ok(label) => (StatusCode::CREATED, Json(label)).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LabelPatch {
+    name: Option<String>,
+    color: Option<String>,
+}
+
+async fn patch_label(
+    State(state): State<AppState>,
+    AxumPath(label_id): AxumPath<String>,
+    body: Result<Json<LabelPatch>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    match store::patch_label(
+        &db.conn,
+        &db.workspace_id,
+        &label_id,
+        body.name.as_deref(),
+        body.color.as_deref(),
+    ) {
+        Ok(label) => Json(label).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn delete_label(State(state): State<AppState>, AxumPath(label_id): AxumPath<String>) -> Response {
+    let db = state.db.lock().expect("db");
+    match store::delete_label(&db.conn, &db.workspace_id, &label_id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "not_found", "标签不存在"),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CalendarQuery {
+    from: String,
+    to: String,
+}
+
+async fn calendar(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+    Query(query): Query<CalendarQuery>,
+) -> Response {
+    let db = state.db.lock().expect("db");
+    if store::get_project(&db.conn, &db.workspace_id, &project_id)
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "项目不存在");
+    }
+    match store::list_calendar(&db.conn, &project_id, &query.from, &query.to) {
+        Ok(tasks) => Json(json!({ "tasks": tasks })).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct JournalQuery {
+    day: Option<String>,
+}
+
+async fn journal(State(state): State<AppState>, Query(query): Query<JournalQuery>) -> Response {
+    let db = state.db.lock().expect("db");
+    let workspace_id = db.workspace_id.clone();
+    if let Some(day) = query.day {
+        match (
+            store::journal_by_day(&db.conn, &workspace_id, &day),
+            store::journal_days(&db.conn, &workspace_id, 30),
+        ) {
+            (Ok(entries), Ok(days)) => Json(json!({ "day": day, "entries": entries, "days": days })).into_response(),
+            (Err(err), _) | (_, Err(err)) => err.into_response(),
+        }
+    } else {
+        match store::journal_recent(&db.conn, &workspace_id) {
+            Ok((days, entries)) => {
+                Json(json!({ "day": Value::Null, "entries": entries, "days": days })).into_response()
+            }
+            Err(err) => err.into_response(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JournalBody {
+    body_md: String,
+    entry_day: Option<String>,
+}
+
+async fn create_journal(
+    State(state): State<AppState>,
+    body: Result<Json<JournalBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    if body.body_md.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    }
+    let day = body
+        .entry_day
+        .filter(|day| !day.is_empty())
+        .unwrap_or_else(today_in_shanghai);
+    let db = state.db.lock().expect("db");
+    match store::create_journal(&db.conn, &db.workspace_id, body.body_md.trim(), &day) {
+        Ok(entry) => (StatusCode::CREATED, Json(entry)).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn delete_journal(State(state): State<AppState>, AxumPath(entry_id): AxumPath<String>) -> Response {
+    let db = state.db.lock().expect("db");
+    match store::delete_journal(&db.conn, &db.workspace_id, &entry_id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "not_found", "条目不存在"),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn openapi_json() -> Response {
+    let yaml: serde_yml::Value = match serde_yml::from_str(include_str!("../openapi.yaml")) {
+        Ok(value) => value,
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", &err.to_string()),
+    };
+    match serde_json::to_value(yaml) {
+        Ok(value) => Json(value).into_response(),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", &err.to_string()),
+    }
+}
+
+async fn docs() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        "<!doctype html><meta charset=\"utf-8\"><title>个人工作台 API</title><p>OpenAPI：<a href=\"/api/v1/openapi.json\">/api/v1/openapi.json</a></p>",
+    )
+}
+
+async fn fallback(State(state): State<AppState>, req: Request) -> Response {
+    let path = req.uri().path().to_string();
+    if path.starts_with("/api") {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "不存在");
+    }
+    let Some(root) = state.web_dist.clone() else {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "不存在");
+    };
+    serve_static(&root, &path)
+}
+
+fn serve_static(root: &Path, pathname: &str) -> Response {
+    let rel = if pathname == "/" { "/index.html" } else { pathname };
+    let candidate = safe_join(root, rel);
+    let use_index = candidate.as_ref().map(|path| !path.exists() || path.extension().is_none()).unwrap_or(true);
+    let file = if use_index {
+        root.join("index.html")
+    } else {
+        candidate.unwrap()
+    };
+    let Ok(bytes) = std::fs::read(&file) else {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "不存在");
+    };
+    let content_type = match file.extension().and_then(|ext| ext.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        Some("json") => "application/json",
+        Some("woff2") => "font/woff2",
+        _ => "application/octet-stream",
+    };
+    ([(header::CONTENT_TYPE, content_type)], bytes).into_response()
+}
+
+fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
+    let rel = rel.trim_start_matches('/');
+    if rel.split('/').any(|part| part == "..") {
+        return None;
+    }
+    Some(root.join(rel))
+}
+
+pub async fn serve(db: Db, web_dist: Option<PathBuf>, port: u16) -> Result<(), std::io::Error> {
+    let app = router(db, web_dist);
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
+    println!("服务监听 http://0.0.0.0:{port}");
+    println!("健康检查 http://127.0.0.1:{port}/api/v1/health");
+    println!("OpenAPI 文档 http://127.0.0.1:{port}/api/docs");
+    axum::serve(listener, app).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    fn test_app() -> Router {
+        let path = std::env::temp_dir().join(format!("goosefs-api-{}.sqlite", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_file(&path);
+        let db = crate::db::open(path.to_str().unwrap()).expect("open");
+        router(db, None)
+    }
+
+    async fn body_json(response: Response) -> Value {
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    }
+
+    #[tokio::test]
+    async fn health_and_login_round_trip() {
+        let app = test_app();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let health = body_json(response).await;
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["product"], "个人工作台");
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"account":"demo","password":"demo"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let session = body_json(response).await;
+        let token = session["token"].as_str().unwrap().to_string();
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/projects")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let projects = body_json(response).await;
+        assert!(projects["projects"].as_array().unwrap().len() >= 2);
+
+        let denied = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/projects")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    async fn login_token(app: &Router) -> String {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"account":"demo","password":"demo"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        body_json(response).await["token"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn board_overdue_comment_and_delete() {
+        let app = test_app();
+        let token = login_token(&app).await;
+        let auth = format!("Bearer {token}");
+        let projects = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/projects")
+                        .header("authorization", &auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let alpha = projects["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|project| project["slug"] == "alpha")
+            .unwrap();
+        let project_id = alpha["id"].as_str().unwrap();
+        let board = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/projects/{project_id}/board"))
+                        .header("authorization", &auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(board["columns"].as_array().unwrap().len() == 5);
+        assert!(board["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["title"] == "梳理看板交互"));
+
+        let overdue = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/tasks?overdue=true")
+                        .header("authorization", &auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let titles: Vec<_> = overdue["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|task| task["title"].as_str().unwrap())
+            .collect();
+        assert!(titles.contains(&"梳理看板交互"));
+
+        let bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{project_id}/tasks"))
+                    .header("authorization", &auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"title":"日期不对","startAt":"2026-12-10","dueAt":"2026-12-01"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(bad).await["error"]["message"], "到期日不能早于开始日期");
+
+        let created = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/projects/{project_id}/tasks"))
+                        .header("authorization", &auth)
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"title":"契约任务","priority":"low"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let task_id = created["id"].as_str().unwrap();
+        let comment = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/tasks/{task_id}/comments"))
+                        .header("authorization", &auth)
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"bodyMd":"第一条"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let comment_id = comment["id"].as_str().unwrap();
+        let reply = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/tasks/{task_id}/comments"))
+                    .header("authorization", &auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"bodyMd":"回复","parentId":"{comment_id}"}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::CREATED);
+
+        let removed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/tasks/{task_id}"))
+                    .header("authorization", &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+        let board_after = body_json(
+            app.oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/projects/{project_id}/board"))
+                    .header("authorization", &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert!(!board_after["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["id"] == task_id));
+    }
+}

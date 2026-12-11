@@ -17,8 +17,8 @@
 
 ```
 apps/web          # React + Vite
-apps/api          # Hono REST（生产可托管 web dist）
-packages/db       # Drizzle + SQLite
+crates/api        # Rust API（Axum，生产托管 web dist）
+packages/db       # Drizzle 表结构文本；运行时由 Rust 打开同一份 SQLite
 packages/types    # 共享类型 / 文案
 packages/ui       # 设计令牌
 scripts/deploy-vps.sh
@@ -28,12 +28,12 @@ scripts/deploy-vps.sh
 
 ```bash
 pnpm install
-pnpm build
-DATABASE_PATH=./tmp/workbench.sqlite pnpm db:migrate   # 可选；API 启动也会 migrate+seed
+pnpm --filter @goosefs/web build   # 可选；只看页面时用 dev
 
 # 终端 1
-pnpm --filter @goosefs/api dev
+cargo run --manifest-path crates/api/Cargo.toml
 # → http://localhost:8787/api/v1/health
+# DATABASE_PATH 默认 tmp/workbench.sqlite
 
 # 终端 2
 pnpm --filter @goosefs/web dev
@@ -43,17 +43,18 @@ pnpm --filter @goosefs/web dev
 ## 生产一键（本机进程）
 
 ```bash
-pnpm build
+pnpm --filter @goosefs/web build
+cargo build --release --manifest-path crates/api/Cargo.toml
 DATABASE_PATH=/var/lib/goosefs/workbench.sqlite \
 WEB_DIST="$PWD/apps/web/dist" \
 PORT=8787 \
-node apps/api/dist/index.js
+./crates/api/target/release/goosefs-api
 ```
 
-VPS 部署见仓库 `scripts/deploy-vps.sh` 与 Project store `docs/deploy.md`（不含密码）。
+VPS 是 `124.222.242.120`。部署见 `scripts/deploy-vps.sh` 与 [docs/deploy.md](docs/deploy.md)（不含密码）。
 
 ```bash
-DEPLOY_HOST=… DEPLOY_USER=root DEPLOY_PASS='…' ./scripts/deploy-vps.sh
+DEPLOY_HOST=124.222.242.120 DEPLOY_USER=root DEPLOY_PASS='…' ./scripts/deploy-vps.sh
 # 默认保留 /var/lib/goosefs/workbench.sqlite；清库才加：DEPLOY_RESET_DB=1
 ```
 
