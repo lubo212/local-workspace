@@ -40,6 +40,13 @@ export type CatalogEntryBody = {
   description?: string;
 };
 
+export type SkillFile = { path: string; content: string };
+export type McpTransport = "stdio" | "http";
+export type McpConfigSummary = { transport: McpTransport | null };
+export type McpConfig =
+  | { type: "stdio"; command: string; args?: string[]; env?: Record<string, string> }
+  | { type: "http"; url: string; headers?: Record<string, string> };
+
 export const ProjectDtoSchema = z.object({
   id: z.string(),
   name: z.string(),

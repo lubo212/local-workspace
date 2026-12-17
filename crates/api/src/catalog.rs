@@ -46,7 +46,7 @@ impl EntryBody {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
-    id: String,
+    pub(crate) id: String,
     name: String,
     description: String,
     created_at: String,
@@ -159,6 +159,15 @@ pub fn update(
     .optional()
     .map_err(sql_error)?
     .ok_or_else(|| Fail::not_found("条目不存在"))
+}
+
+pub fn touch(conn: &Connection, catalog: Catalog, workspace_id: &str, id: &str) -> Result<(), Fail> {
+    let table = catalog.table();
+    conn.execute(
+        &format!("UPDATE {table} SET updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3"),
+        params![now_iso(), workspace_id, id],
+    ).map_err(sql_error)?;
+    Ok(())
 }
 
 pub fn delete(conn: &Connection, catalog: Catalog, workspace_id: &str, id: &str) -> Result<(), Fail> {

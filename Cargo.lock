@@ -366,6 +366,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http-body-util",
+ "ring",
  "rusqlite",
  "scrypt",
  "serde",
@@ -375,6 +376,7 @@ dependencies = [
  "subtle",
  "tokio",
  "tower",
+ "url",
  "uuid",
 ]
 

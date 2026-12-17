@@ -2471,6 +2471,7 @@ select {
 }
 
 .catalog-row,
+.catalog-panel,
 .catalog-content > .catalog-form {
   min-width: 0;
   border: 1px solid var(--border-subtle);
@@ -2480,7 +2481,6 @@ select {
 
 .catalog-toggle {
   display: flex;
-  justify-content: space-between;
   align-items: center;
   gap: 0.75rem;
   width: 100%;
@@ -2495,6 +2495,11 @@ select {
   font-weight: 550;
   text-align: left;
   overflow-wrap: anywhere;
+}
+
+.catalog-toggle span {
+  flex: 1;
+  min-width: 0;
 }
 
 .catalog-toggle:not(:disabled):hover {
@@ -2560,6 +2565,105 @@ select {
   justify-content: flex-end;
   flex-wrap: wrap;
   gap: 0.5rem;
+}
+
+.catalog-actions a,
+.catalog-content > a {
+  color: var(--accent-primary);
+  font-size: 0.875rem;
+}
+
+.catalog-search {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+}
+
+.catalog-search svg {
+  flex: none;
+}
+
+.catalog-search input {
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+}
+
+.catalog-search:focus-within {
+  border-color: var(--accent-primary);
+}
+
+.catalog-panel {
+  display: grid;
+  gap: 1rem;
+  padding: 1rem;
+}
+
+.catalog-detail-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.catalog-detail-header :is(h1, h2) {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 1.25rem;
+}
+
+.catalog-detail-header h2 {
+  font-size: 1rem;
+}
+
+.catalog-upload {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.catalog-file-select,
+.catalog-file-source {
+  display: grid;
+  gap: 0.35rem;
+  min-width: 0;
+  font-size: 0.875rem;
+}
+
+.catalog-file-source textarea,
+.catalog-file-preview {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0.65rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+  font: 0.875rem/1.55 monospace;
+}
+
+.catalog-file-source textarea {
+  resize: vertical;
+}
+
+.catalog-file-preview {
+  overflow: auto;
+  max-height: 26rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .agents-page {

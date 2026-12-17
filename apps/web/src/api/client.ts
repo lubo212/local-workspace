@@ -22,6 +22,9 @@ import type {
   ChatView,
   CatalogEntry,
   CatalogEntryBody,
+  SkillFile,
+  McpConfig,
+  McpConfigSummary,
   RuntimeDto,
   DaemonTokenIssued,
   DaemonTokenRow,
@@ -156,6 +159,30 @@ function catalogApi(path: string) {
 export const api = {
   skills: catalogApi("/api/v1/skills"),
   mcp: catalogApi("/api/v1/mcp-servers"),
+  importSkill: (entry: CatalogEntryBody, files: SkillFile[]) =>
+    request<CatalogEntry>("/api/v1/skills/import", {
+      method: "POST",
+      body: JSON.stringify({ entry, files }),
+    }),
+  importMcp: (entry: CatalogEntryBody, configuration: McpConfig) =>
+    request<CatalogEntry>("/api/v1/mcp-servers/import", {
+      method: "POST",
+      body: JSON.stringify({ entry, configuration }),
+    }),
+  skillFiles: (id: string, signal: AbortSignal) =>
+    request<{ files: SkillFile[] }>(`/api/v1/skills/${encodeURIComponent(id)}/files`, { signal }),
+  saveSkillFiles: (id: string, files: SkillFile[]) =>
+    request<void>(`/api/v1/skills/${encodeURIComponent(id)}/files`, {
+      method: "PUT",
+      body: JSON.stringify({ files }),
+    }),
+  mcpConfiguration: (id: string, signal: AbortSignal) =>
+    request<McpConfigSummary>(`/api/v1/mcp-servers/${encodeURIComponent(id)}/configuration`, { signal }),
+  saveMcpConfiguration: (id: string, config: McpConfig) =>
+    request<McpConfigSummary>(`/api/v1/mcp-servers/${encodeURIComponent(id)}/configuration`, {
+      method: "PUT",
+      body: JSON.stringify(config),
+    }),
   login: (account: string, password: string) =>
     request<AuthSessionDto>("/api/v1/auth/login", {
       method: "POST",

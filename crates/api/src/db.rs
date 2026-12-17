@@ -14,6 +14,7 @@ const MIGRATION_CREATED_AT: i64 = 1795848078529;
 pub struct Db {
     pub conn: Connection,
     pub workspace_id: String,
+    pub(crate) path: PathBuf,
 }
 
 pub fn repo_root() -> PathBuf {
@@ -55,6 +56,7 @@ pub fn open(raw_path: &str) -> Result<Db, Fail> {
     ensure_agent_schema(&conn)?;
     ensure_theme_schema(&conn)?;
     crate::catalog::ensure_schema(&conn)?;
+    crate::catalog_assets::ensure_schema(&conn)?;
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(|err| Fail::internal(err.to_string()))?;
     let workspace_id = seed_if_empty(&conn)?;
@@ -62,7 +64,7 @@ pub fn open(raw_path: &str) -> Result<Db, Fail> {
     auth::upgrade_stub_passwords(&conn)?;
     auth::ensure_api_credentials(&conn)?;
     auth::purge_expired_sessions(&conn)?;
-    Ok(Db { conn, workspace_id })
+    Ok(Db { conn, workspace_id, path })
 }
 
 fn table_exists(conn: &Connection, name: &str) -> Result<bool, Fail> {

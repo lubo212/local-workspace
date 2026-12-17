@@ -54,6 +54,16 @@
       },
       "CatalogItem": {
         "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "get": {
+          "tags": ["Skill 和 MCP"],
+          "summary": "按 ID 读取目录条目",
+          "security": [{ "bearerAuth": [] }],
+          "responses": {
+            "200": { "$ref": "#/components/responses/CatalogEntry" },
+            "401": { "description": "请先登录" },
+            "404": { "description": "条目不存在" }
+          }
+        },
         "put": {
           "tags": ["Skill 和 MCP"],
           "summary": "更新名称和描述，保留条目 ID",
@@ -79,6 +89,43 @@
       }
     },
     "schemas": {
+      "SkillFiles": {
+        "type": "object",
+        "required": ["files"],
+        "properties": {
+          "files": {
+            "type": "array", "maxItems": 128,
+            "items": { "type": "object", "required": ["path", "content"], "properties": {
+              "path": { "type": "string", "description": "Skill 内的相对路径，根目录必须包含 SKILL.md" },
+              "content": { "type": "string", "description": "UTF-8 文本，单文件 1 MiB，整组文件 8 MiB" }
+            } }
+          }
+        }
+      },
+      "McpConfiguration": {
+        "oneOf": [
+          {
+            "type": "object", "additionalProperties": false, "required": ["type", "command"],
+            "properties": {
+              "type": { "const": "stdio" }, "command": { "type": "string" },
+              "args": { "type": "array", "items": { "type": "string" } },
+              "env": { "type": "object", "additionalProperties": { "type": "string" } }
+            }
+          },
+          {
+            "type": "object", "additionalProperties": false, "required": ["type", "url"],
+            "properties": {
+              "type": { "const": "http" }, "url": { "type": "string", "format": "uri" },
+              "headers": { "type": "object", "additionalProperties": { "type": "string" } }
+            }
+          }
+        ]
+      },
+      "McpConfigurationSummary": {
+        "type": "object",
+        "required": ["transport"],
+        "properties": { "transport": { "enum": ["stdio", "http", null] } }
+      },
       "CatalogEntryBody": {
         "type": "object",
         "additionalProperties": false,
@@ -610,6 +657,96 @@
     "/api/v1/skills/{id}": { "$ref": "#/components/pathItems/CatalogItem" },
     "/api/v1/mcp-servers": { "$ref": "#/components/pathItems/CatalogCollection" },
     "/api/v1/mcp-servers/{id}": { "$ref": "#/components/pathItems/CatalogItem" },
+    "/api/v1/skills/import": {
+      "post": {
+        "summary": "同时创建 Skill 条目和配套文件",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "allOf": [
+              { "$ref": "#/components/schemas/SkillFiles" },
+              { "type": "object", "required": ["entry"], "properties": {
+                "entry": { "$ref": "#/components/schemas/CatalogEntryBody" }
+              } }
+            ]
+          } } }
+        },
+        "responses": {
+          "201": { "$ref": "#/components/responses/CatalogEntry" },
+          "400": { "description": "名称或文件无效，或名称已存在" },
+          "401": { "description": "请先登录" }
+        }
+      }
+    },
+    "/api/v1/mcp-servers/import": {
+      "post": {
+        "summary": "同时创建 MCP 条目和加密配置",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "required": ["entry", "configuration"],
+            "properties": {
+              "entry": { "$ref": "#/components/schemas/CatalogEntryBody" },
+              "configuration": { "$ref": "#/components/schemas/McpConfiguration" }
+            }
+          } } }
+        },
+        "responses": {
+          "201": { "$ref": "#/components/responses/CatalogEntry" },
+          "400": { "description": "名称或配置无效，或名称已存在" },
+          "401": { "description": "请先登录" }
+        }
+      }
+    },
+    "/api/v1/skills/{id}/files": {
+      "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+      "get": {
+        "summary": "读取 Skill 主文件和配套文件",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": { "description": "已保存的文件", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SkillFiles" } } } },
+          "401": { "description": "请先登录" },
+          "404": { "description": "条目不存在" }
+        }
+      },
+      "put": {
+        "summary": "完整替换指定 Skill 的文件",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SkillFiles" } } } },
+        "responses": {
+          "204": { "description": "已保存" },
+          "400": { "description": "文件或路径无效，原文件保留" },
+          "401": { "description": "请先登录" },
+          "404": { "description": "条目不存在" }
+        }
+      }
+    },
+    "/api/v1/mcp-servers/{id}/configuration": {
+      "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+      "get": {
+        "summary": "读取 MCP 连接类型和配置状态",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": { "description": "配置摘要", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/McpConfigurationSummary" } } } },
+          "401": { "description": "请先登录" },
+          "404": { "description": "条目不存在" }
+        }
+      },
+      "put": {
+        "summary": "加密保存一份完整 MCP 配置",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/McpConfiguration" } } } },
+        "responses": {
+          "200": { "description": "配置摘要", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/McpConfigurationSummary" } } } },
+          "400": { "description": "配置无效，原配置保留" },
+          "401": { "description": "请先登录" },
+          "404": { "description": "条目不存在" }
+        }
+      }
+    },
     "/api/v1/agents/{agentId}": {
       "patch": {
         "tags": ["智能体"],

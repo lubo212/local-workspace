@@ -5,6 +5,7 @@
 mod agents;
 mod auth;
 mod catalog;
+mod catalog_assets;
 mod chat;
 pub mod db;
 mod error;

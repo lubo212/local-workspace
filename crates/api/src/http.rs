@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -16,6 +16,7 @@ use tokio::sync::watch;
 use crate::agents::{self, DaemonAuth};
 use crate::auth::{self, AuthUser};
 use crate::catalog::{self, Catalog, EntryBody};
+use crate::catalog_assets::{self, McpConfig, McpConfigSummary, McpImport, SkillFiles, SkillImport};
 use crate::db::Db;
 use crate::error::json_error;
 use crate::store::{self, MoveTask, PatchTask};
@@ -94,6 +95,19 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
         .route("/api/v1/agents/{agent_id}", patch(patch_agent))
         .merge(catalog_routes("/api/v1/skills", Catalog::Skills))
         .merge(catalog_routes("/api/v1/mcp-servers", Catalog::McpServers))
+        .route(
+            "/api/v1/skills/import",
+            post(import_skill).layer(DefaultBodyLimit::max(52 * 1024 * 1024)),
+        )
+        .route("/api/v1/mcp-servers/import", post(import_mcp))
+        .route(
+            "/api/v1/skills/{id}/files",
+            get(get_skill_files).put(put_skill_files).layer(DefaultBodyLimit::max(52 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/mcp-servers/{id}/configuration",
+            get(get_mcp_configuration).put(put_mcp_configuration),
+        )
         .route("/api/v1/runtimes", get(list_runtimes))
         .route("/api/v1/chat", get(get_chat))
         .route("/api/v1/chat/stream", get(stream_chat))
@@ -1231,6 +1245,63 @@ fn catalog_routes(path: &str, catalog: Catalog) -> Router<AppState> {
         .layer(Extension(catalog))
 }
 
+async fn get_skill_files(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<SkillFiles>, crate::Fail> {
+    let db = state.db.lock().expect("db");
+    catalog_assets::skill_files(&db, &id).map(Json)
+}
+
+async fn import_skill(
+    State(state): State<AppState>,
+    body: Result<Json<SkillImport>, axum::extract::rejection::JsonRejection>,
+) -> Result<(StatusCode, Json<catalog::Entry>), crate::Fail> {
+    let Json(body) = body.map_err(|_| crate::Fail::bad("Skill 导入数据无效或过大"))?;
+    let db = state.db.lock().expect("db");
+    let entry = catalog_assets::import_skill(&db, body)?;
+    Ok((StatusCode::CREATED, Json(entry)))
+}
+
+async fn import_mcp(
+    State(state): State<AppState>,
+    body: Result<Json<McpImport>, axum::extract::rejection::JsonRejection>,
+) -> Result<(StatusCode, Json<catalog::Entry>), crate::Fail> {
+    let Json(body) = body.map_err(|_| crate::Fail::bad("请输入有效的 STDIO 或 HTTP 配置"))?;
+    let db = state.db.lock().expect("db");
+    let entry = catalog_assets::import_mcp(&db, body)?;
+    Ok((StatusCode::CREATED, Json(entry)))
+}
+
+async fn put_skill_files(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Json<SkillFiles>, axum::extract::rejection::JsonRejection>,
+) -> Result<StatusCode, crate::Fail> {
+    let Json(body) = body.map_err(|_| crate::Fail::bad("Skill 文件数据无效或过大"))?;
+    let db = state.db.lock().expect("db");
+    catalog_assets::replace_skill_files(&db, &id, &body)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_mcp_configuration(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<McpConfigSummary>, crate::Fail> {
+    let db = state.db.lock().expect("db");
+    catalog_assets::mcp_summary(&db, &id).map(Json)
+}
+
+async fn put_mcp_configuration(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Json<McpConfig>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<McpConfigSummary>, crate::Fail> {
+    let Json(body) = body.map_err(|_| crate::Fail::bad("请输入有效的 STDIO 或 HTTP 配置"))?;
+    let db = state.db.lock().expect("db");
+    catalog_assets::replace_mcp_config(&db, &id, &body).map(Json)
+}
+
 async fn get_catalog_entry(
     State(state): State<AppState>,
     Extension(catalog): Extension<Catalog>,
@@ -1590,11 +1661,14 @@ mod tests {
             assert_eq!(updated["id"], id);
             assert_eq!(updated["createdAt"], entry["createdAt"]);
             assert_eq!(updated["description"], "");
+            assert_eq!(body_json(request("GET", &item, Value::Null).await.unwrap()).await, updated);
             assert_eq!(body_json(request("GET", path, Value::Null).await.unwrap()).await,
                 json!({ "entries": [updated] }));
         }
         assert_ne!(ids[0], ids[1]);
         let wrong_kind = format!("{skills}/{}", ids[1]);
+        let response = request("GET", &wrong_kind, Value::Null).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let response = request("DELETE", &wrong_kind, Value::Null).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         for (path, id) in [skills, mcp].into_iter().zip(ids) {

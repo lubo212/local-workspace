@@ -5,6 +5,8 @@ target/
 tmp/
 *.sqlite
 *.sqlite-*
+*.mcp-key
+*.mcp-key-*
 *.tsbuildinfo
 .env
 .env.local
