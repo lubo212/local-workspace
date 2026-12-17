@@ -47,6 +47,7 @@ export const TaskDtoSchema = z.object({
   id: z.string(),
   projectId: z.string(),
   parentId: z.string().nullable(),
+  themeId: z.string(),
   columnId: z.string(),
   title: z.string(),
   descriptionMd: z.string(),
@@ -54,7 +55,7 @@ export const TaskDtoSchema = z.object({
   startAt: z.string().nullable(),
   dueAt: z.string().nullable(),
   taskType: TaskTypeSchema,
-  depth: z.number().int().min(0).max(4),
+  depth: z.number().int().min(0).max(1),
   sortOrder: z.number().int(),
   completedAt: z.string().nullable(),
   updatedAt: z.string(),
@@ -71,11 +72,20 @@ export const WorkspaceDtoSchema = z.object({
 });
 export type WorkspaceDto = z.infer<typeof WorkspaceDtoSchema>;
 
+export const ThemeDtoSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  isDefault: z.boolean(),
+  sortOrder: z.number().int(),
+});
+export type ThemeDto = z.infer<typeof ThemeDtoSchema>;
+
 export const BoardResponseSchema = z.object({
   project: ProjectDtoSchema,
   columns: z.array(BoardColumnDtoSchema),
   tasks: z.array(TaskDtoSchema),
   labels: z.array(LabelDtoSchema),
+  themes: z.array(ThemeDtoSchema),
 });
 export type BoardResponse = z.infer<typeof BoardResponseSchema>;
 
@@ -95,6 +105,7 @@ export const CreateTaskBodySchema = z.object({
   dueAt: z.string().nullable().optional(),
   descriptionMd: z.string().optional(),
   agentId: z.string().nullable().optional(),
+  themeId: z.string().optional(),
 });
 export type CreateTaskBody = z.infer<typeof CreateTaskBodySchema>;
 
@@ -115,6 +126,7 @@ export const MoveTaskBodySchema = z.object({
   columnId: z.string().optional(),
   parentId: z.string().nullable().optional(),
   sortOrder: z.number().int().optional(),
+  themeId: z.string().optional(),
 });
 export type MoveTaskBody = z.infer<typeof MoveTaskBodySchema>;
 
@@ -201,10 +213,46 @@ export const AgentDtoSchema = z.object({
   instructions: z.string(),
   runtimeId: z.string(),
   archived: z.boolean(),
+  acpSessionId: z.string().nullable(),
+  acpConnectionCount: z.number().int().nonnegative(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
 export type AgentDto = z.infer<typeof AgentDtoSchema>;
+
+export const ChatEventDtoSchema = z.object({
+  seq: z.number(),
+  kind: z.enum(["thinking", "text", "tool_use", "tool_result", "error"]),
+  tool: z.string().nullable().optional(),
+  content: z.string(),
+});
+export type ChatEventDto = z.infer<typeof ChatEventDtoSchema>;
+
+export const ChatMessageDtoSchema = z.object({
+  id: z.string(),
+  role: z.enum(["user", "assistant"]),
+  content: z.string(),
+  createdAt: z.string(),
+  timeline: z.array(ChatEventDtoSchema).optional(),
+});
+export type ChatMessageDto = z.infer<typeof ChatMessageDtoSchema>;
+
+export const ChatAgentDtoSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  runtimeId: z.string(),
+  runtimeStatus: z.enum(["online", "offline"]),
+});
+export type ChatAgentDto = z.infer<typeof ChatAgentDtoSchema>;
+
+export const ChatViewSchema = z.object({
+  id: z.string(),
+  phase: z.enum(["idle", "waiting", "running"]),
+  agent: ChatAgentDtoSchema.nullable(),
+  messages: z.array(ChatMessageDtoSchema),
+  timeline: z.array(ChatEventDtoSchema).optional(),
+});
+export type ChatView = z.infer<typeof ChatViewSchema>;
 
 export const TaskRunDtoSchema = z.object({
   id: z.string(),

@@ -14,6 +14,8 @@ type Props = {
   tasks: TaskDto[];
   columns: BoardColumnDto[];
   labelsById: Map<string, LabelDto>;
+  childProgress: Map<string, { done: number; total: number }>;
+  dropId: string;
   onCreateWorkItem: (columnId: string) => void;
   onOpenTask: (taskId: string) => void;
   onChangeStatus: (taskId: string, columnId: string) => void;
@@ -24,11 +26,13 @@ export function BoardColumnView({
   tasks,
   columns,
   labelsById,
+  childProgress,
+  dropId,
   onCreateWorkItem,
   onOpenTask,
   onChangeStatus,
 }: Props) {
-  const { setNodeRef, isOver } = useDroppable({ id: column.id });
+  const { setNodeRef, isOver } = useDroppable({ id: dropId });
 
   return (
     <section
@@ -48,6 +52,7 @@ export function BoardColumnView({
             columnKey={column.key as BoardColumnKey}
             columns={columns}
             labelsById={labelsById}
+            childProgress={childProgress.get(task.id)}
             onOpen={onOpenTask}
             onChangeStatus={onChangeStatus}
           />

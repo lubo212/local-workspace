@@ -18,6 +18,7 @@ type Props = {
   columnKey: BoardColumnKey;
   columns: BoardColumnDto[];
   labelsById: Map<string, LabelDto>;
+  childProgress?: { done: number; total: number };
   onOpen: (taskId: string) => void;
   onChangeStatus: (taskId: string, columnId: string) => void;
 };
@@ -27,6 +28,7 @@ export function TaskCard({
   columnKey,
   columns,
   labelsById,
+  childProgress,
   onOpen,
   onChangeStatus,
 }: Props) {
@@ -119,8 +121,10 @@ export function TaskCard({
             {task.agentName}
           </span>
         ) : null}
-        {(task.childCount ?? 0) > 0 ? (
-          <span className="task-child-count">子 {task.childCount}</span>
+        {childProgress && childProgress.total > 0 ? (
+          <span className="task-child-count" title="子任务已完毕 / 总数">
+            {childProgress.done}/{childProgress.total}
+          </span>
         ) : null}
         {isOverdue ? (
           <span className="task-overdue-badge">逾期</span>

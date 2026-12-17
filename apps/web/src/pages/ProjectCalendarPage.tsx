@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, Navigate, useParams } from "react-router-dom";
-import type { ProjectDto, TaskDto } from "@goosefs/types";
+import type { BoardResponse, TaskDto } from "@goosefs/types";
 import { isDueDateOverdue, UI_COPY } from "@goosefs/types";
 import { api } from "../api/client";
+import { ThemeBar, useThemeSelection } from "../components/board/ThemeBar";
 import { ViewSwitch } from "../components/ViewSwitch";
 import { MainHeader } from "../layout/MainHeader";
 
@@ -39,21 +40,28 @@ export function ProjectCalendarPage() {
     year: now.getFullYear(),
     month: now.getMonth(),
   });
-  const [project, setProject] = useState<ProjectDto | null>(null);
+  const [board, setBoard] = useState<BoardResponse | null>(null);
   const [tasks, setTasks] = useState<TaskDto[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const theme = useThemeSelection(board?.themes ?? []);
+
+  const load = useCallback(async () => {
+    const { from, to } = monthBounds(cursor.year, cursor.month);
+    const [nextBoard, calTasks] = await Promise.all([
+      api.board(projectId),
+      api.calendar(projectId, from, to),
+    ]);
+    return { nextBoard, calTasks };
+  }, [projectId, cursor.year, cursor.month]);
 
   useEffect(() => {
     let cancelled = false;
-    const { from, to } = monthBounds(cursor.year, cursor.month);
-    void Promise.all([
-      api.board(projectId),
-      api.calendar(projectId, from, to),
-    ])
-      .then(([board, calTasks]) => {
+    void load()
+      .then(({ nextBoard, calTasks }) => {
         if (cancelled) return;
-        setProject(board.project);
+        setBoard(nextBoard);
         setTasks(calTasks);
+        setError(null);
       })
       .catch((err: unknown) => {
         if (!cancelled) {
@@ -63,11 +71,28 @@ export function ProjectCalendarPage() {
     return () => {
       cancelled = true;
     };
-  }, [projectId, cursor.year, cursor.month]);
+  }, [load]);
+
+  const reload = useCallback(async () => {
+    const { nextBoard, calTasks } = await load();
+    setBoard(nextBoard);
+    setTasks(calTasks);
+    setError(null);
+  }, [load]);
+
+  const themesById = useMemo(() => {
+    const map = new Map(board?.themes.map((item) => [item.id, item]) ?? []);
+    return map;
+  }, [board?.themes]);
+
+  const visibleTasks = useMemo(() => {
+    if (!theme.focusThemeId) return tasks;
+    return tasks.filter((task) => task.themeId === theme.focusThemeId);
+  }, [tasks, theme.focusThemeId]);
 
   const byDay = useMemo(() => {
     const map = new Map<string, TaskDto[]>();
-    for (const task of tasks) {
+    for (const task of visibleTasks) {
       if (!task.dueAt) continue;
       const key = task.dueAt.slice(0, 10);
       const list = map.get(key) ?? [];
@@ -75,7 +100,7 @@ export function ProjectCalendarPage() {
       map.set(key, list);
     }
     return map;
-  }, [tasks]);
+  }, [visibleTasks]);
 
   if (error?.includes("不存在")) {
     return <Navigate to="/projects" replace />;
@@ -83,6 +108,9 @@ export function ProjectCalendarPage() {
 
   const cells = buildCells(cursor.year, cursor.month);
   const title = `${cursor.year}-${String(cursor.month + 1).padStart(2, "0")}`;
+  const themeSearch = theme.focusThemeId
+    ? `?theme=${encodeURIComponent(theme.focusThemeId)}`
+    : "";
 
   return (
     <>
@@ -90,15 +118,28 @@ export function ProjectCalendarPage() {
         items={[
           { label: UI_COPY.projects, to: "/projects" },
           {
-            label: project?.name ?? "…",
-            to: project ? `/projects/${project.id}/board` : undefined,
+            label: board?.project.name ?? "…",
+            to: board
+              ? `/projects/${board.project.id}/board${themeSearch}`
+              : undefined,
           },
+          { label: theme.label },
           { label: UI_COPY.calendar },
         ]}
         trailing={
-          project ? <ViewSwitch projectId={project.id} /> : undefined
+          board ? <ViewSwitch projectId={board.project.id} /> : undefined
         }
       />
+      {board ? (
+        <ThemeBar
+          projectId={board.project.id}
+          themes={board.themes}
+          tasks={board.tasks}
+          selectedThemeId={theme.focusThemeId}
+          onSelect={theme.select}
+          onChanged={reload}
+        />
+      ) : null}
       <div className="page-body">
         <div className="calendar-nav">
           <button
@@ -144,14 +185,26 @@ export function ProjectCalendarPage() {
                 {dayTasks.slice(0, 3).map((task) => {
                   const overdue =
                     !task.completedAt && isDueDateOverdue(task.dueAt);
+                  const parentTitle = task.parentId
+                    ? board?.tasks.find((item) => item.id === task.parentId)?.title
+                    : undefined;
                   return (
                     <Link
                       key={task.id}
                       className={`calendar-task${overdue ? " is-overdue" : ""}`}
-                      to={`/projects/${projectId}/board`}
+                      to={`/projects/${projectId}/board${themeSearch}`}
                       title={task.title}
                     >
-                      {task.title}
+                      <span className="calendar-task-title">{task.title}</span>
+                      {parentTitle ? (
+                        <span className="calendar-task-parent">{parentTitle}</span>
+                      ) : null}
+                      {theme.aggregate &&
+                      themesById.get(task.themeId)?.isDefault === false ? (
+                        <span className="calendar-task-theme">
+                          {themesById.get(task.themeId)?.name}
+                        </span>
+                      ) : null}
                     </Link>
                   );
                 })}

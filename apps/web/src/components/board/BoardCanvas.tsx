@@ -2,6 +2,7 @@ import {
   DndContext,
   DragOverlay,
   PointerSensor,
+  pointerWithin,
   useSensor,
   useSensors,
   type DragEndEvent,
@@ -19,6 +20,7 @@ import type {
 import { isDueDateOverdue, UI_COPY } from "@goosefs/types";
 import { api } from "../../api/client";
 import { BoardColumnView } from "./BoardColumn";
+import { ThemeSectionHead } from "./ThemeBar";
 import {
   TaskDetailDrawer,
   type TaskDraft,
@@ -27,12 +29,34 @@ import {
 type Props = {
   board: BoardResponse;
   onBoardChange: (board: BoardResponse) => void;
+  /** 默认主题：按主题分段展开全部看板。 */
+  aggregate: boolean;
+  focusThemeId: string | null;
 };
 
 type PanelState =
   | { mode: "edit"; taskId: string }
-  | { mode: "create"; draft: TaskDraft; session: number }
+  | { mode: "create"; draft: TaskDraft; session: number; themeId: string }
   | null;
+
+function dropTarget(
+  overId: string,
+  tasks: TaskDto[],
+  columns: BoardColumnDto[],
+): { themeId: string; columnId: string } | null {
+  if (overId.startsWith("drop:")) {
+    const rest = overId.slice("drop:".length);
+    const sep = rest.indexOf(":");
+    if (sep <= 0) return null;
+    const themeId = rest.slice(0, sep);
+    const columnId = rest.slice(sep + 1);
+    if (!columns.some((column) => column.id === columnId)) return null;
+    return { themeId, columnId };
+  }
+  const task = tasks.find((item) => item.id === overId);
+  if (!task?.themeId) return null;
+  return { themeId: task.themeId, columnId: task.columnId };
+}
 
 let createSessionSeq = 0;
 
@@ -62,11 +86,12 @@ function isOverdueTask(task: TaskDto, columns: BoardColumnDto[]): boolean {
   return isDueDateOverdue(task.dueAt);
 }
 
-export function BoardCanvas({ board, onBoardChange }: Props) {
+export function BoardCanvas({ board, onBoardChange, aggregate, focusThemeId }: Props) {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [panel, setPanel] = useState<PanelState>(null);
   const [selectedLabelIds, setSelectedLabelIds] = useState<string[]>([]);
   const [onlyOverdue, setOnlyOverdue] = useState(false);
+  const [collapsedThemeIds, setCollapsedThemeIds] = useState<string[]>([]);
   const [searchParams, setSearchParams] = useSearchParams();
 
   const sensors = useSensors(
@@ -175,18 +200,67 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
     });
   }, [rootTasks, selectedLabelIds, onlyOverdue, board.columns]);
 
-  const tasksByColumn = useMemo(() => {
-    const map = new Map<string, TaskDto[]>();
-    for (const col of board.columns) map.set(col.id, []);
+  const tasksByTheme = useMemo(() => {
+    const byTheme = new Map<string, Map<string, TaskDto[]>>();
+    for (const theme of board.themes) {
+      const columns = new Map<string, TaskDto[]>();
+      for (const column of board.columns) columns.set(column.id, []);
+      byTheme.set(theme.id, columns);
+    }
     for (const task of filteredRoots) {
-      const list = map.get(task.columnId);
+      const columns = byTheme.get(task.themeId);
+      const list = columns?.get(task.columnId);
       if (list) list.push(task);
     }
-    for (const list of map.values()) {
-      list.sort((a, b) => a.sortOrder - b.sortOrder);
+    for (const columns of byTheme.values()) {
+      for (const list of columns.values()) {
+        list.sort((a, b) => a.sortOrder - b.sortOrder);
+      }
+    }
+    return byTheme;
+  }, [board.columns, board.themes, filteredRoots]);
+
+  const shownThemes = aggregate
+    ? board.themes
+    : board.themes.filter((theme) => theme.id === focusThemeId);
+
+  const openCreate = (themeId: string, columnId: string) => {
+    setPanel({
+      mode: "create",
+      draft: emptyDraft(columnId),
+      session: ++createSessionSeq,
+      themeId,
+    });
+    syncQuery({ taskId: null });
+  };
+
+  const childProgress = useMemo(() => {
+    const map = new Map<string, { done: number; total: number }>();
+    for (const task of board.tasks) {
+      if (!task.parentId) continue;
+      const slot = map.get(task.parentId) ?? { done: 0, total: 0 };
+      slot.total += 1;
+      if (task.completedAt) slot.done += 1;
+      map.set(task.parentId, slot);
     }
     return map;
-  }, [board.columns, filteredRoots]);
+  }, [board.tasks]);
+
+  const renderColumns = (themeId: string) =>
+    board.columns.map((column: BoardColumnDto) => (
+      <BoardColumnView
+        key={`${themeId}:${column.id}`}
+        column={column}
+        dropId={`drop:${themeId}:${column.id}`}
+        tasks={tasksByTheme.get(themeId)?.get(column.id) ?? []}
+        columns={board.columns}
+        labelsById={labelsById}
+        childProgress={childProgress}
+        onCreateWorkItem={(columnId) => openCreate(themeId, columnId)}
+        onOpenTask={openTask}
+        onChangeStatus={(taskId, columnId) => void onChangeStatus(taskId, columnId)}
+      />
+    ));
 
   const selectedTask =
     panel?.mode === "edit"
@@ -196,13 +270,6 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
   const upsertTask = (task: TaskDto) => {
     const others = board.tasks.filter((t) => t.id !== task.id);
     onBoardChange({ ...board, tasks: [...others, task] });
-  };
-
-  const removeTask = (taskId: string) => {
-    onBoardChange({
-      ...board,
-      tasks: board.tasks.filter((t) => t.id !== taskId),
-    });
   };
 
   const handleDragStart = (event: DragStartEvent) => {
@@ -215,20 +282,23 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
     const overId = event.over ? String(event.over.id) : null;
     if (!overId) return;
 
-    const overColumn =
-      board.columns.find((c) => c.id === overId) ??
-      board.columns.find(
-        (c) => board.tasks.find((t) => t.id === overId)?.columnId === c.id,
-      );
-    if (!overColumn) return;
-
+    const target = dropTarget(overId, board.tasks, board.columns);
     const current = board.tasks.find((t) => t.id === taskId);
-    if (!current || current.columnId === overColumn.id) return;
+    if (!target || !current) return;
+    if (current.columnId === target.columnId && current.themeId === target.themeId) {
+      return;
+    }
 
-    upsertTask({ ...current, columnId: overColumn.id });
+    const columnChanged = current.columnId !== target.columnId;
+    const themeChanged = current.themeId !== target.themeId;
+    upsertTask({ ...current, columnId: target.columnId, themeId: target.themeId });
     try {
-      const updated = await api.moveTask(taskId, { columnId: overColumn.id });
+      const updated = await api.moveTask(taskId, {
+        ...(columnChanged ? { columnId: target.columnId } : {}),
+        ...(themeChanged ? { themeId: target.themeId } : {}),
+      });
       upsertTask(updated);
+      if (themeChanged) onBoardChange(await api.board(board.project.id));
     } catch (err) {
       console.error(err);
       const refreshed = await api.board(board.project.id);
@@ -274,6 +344,10 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
     if (!trimmed) {
       throw new Error("请填写工作项标题");
     }
+    const themeId = panel?.mode === "create" ? panel.themeId : focusThemeId;
+    if (!themeId) {
+      throw new Error("请先选择主题");
+    }
     const created = await api.createTask(board.project.id, {
       title: trimmed,
       columnId: draft.columnId,
@@ -283,6 +357,7 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
       dueAt: draft.dueAt,
       labelIds: draft.labelIds,
       agentId: draft.agentId,
+      themeId,
     });
     upsertTask(created);
     try {
@@ -295,10 +370,31 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
 
   const onDeleteTask = async () => {
     if (panel?.mode !== "edit") return;
-    const taskId = panel.taskId;
-    await api.deleteTask(taskId);
-    removeTask(taskId);
+    await api.deleteTask(panel.taskId);
     closePanel();
+    onBoardChange(await api.board(board.project.id));
+  };
+
+  const onCreateSubtask = async (title: string) => {
+    if (panel?.mode !== "edit") {
+      throw new Error("请先保存工作项");
+    }
+    const parent = board.tasks.find((task) => task.id === panel.taskId);
+    if (!parent || parent.depth >= 1) {
+      throw new Error("只支持一层子任务");
+    }
+    const todo = board.columns.find((column) => column.key === "todo");
+    if (!todo) {
+      throw new Error("缺少待办列");
+    }
+    await api.createTask(board.project.id, {
+      title,
+      parentId: parent.id,
+      columnId: todo.id,
+      priority: "none",
+      themeId: parent.themeId,
+    });
+    onBoardChange(await api.board(board.project.id));
   };
 
   const activeTask = activeId
@@ -358,32 +454,37 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
       <div className="board-stage">
         <DndContext
           sensors={sensors}
+          collisionDetection={pointerWithin}
           onDragStart={handleDragStart}
           onDragEnd={(e) => void handleDragEnd(e)}
         >
-          <div className="board-canvas">
-            {board.columns.map((column: BoardColumnDto) => (
-              <BoardColumnView
-                key={column.id}
-                column={column}
-                tasks={tasksByColumn.get(column.id) ?? []}
-                columns={board.columns}
-                labelsById={labelsById}
-                onCreateWorkItem={(columnId) => {
-                  setPanel({
-                    mode: "create",
-                    draft: emptyDraft(columnId),
-                    session: ++createSessionSeq,
-                  });
-                  syncQuery({ taskId: null });
-                }}
-                onOpenTask={openTask}
-                onChangeStatus={(taskId, columnId) =>
-                  void onChangeStatus(taskId, columnId)
-                }
-              />
-            ))}
-          </div>
+          {aggregate ? (
+            <div className="theme-stack">
+              {shownThemes.map((theme) => {
+                const collapsed = collapsedThemeIds.includes(theme.id);
+                return (
+                  <section key={theme.id} className="theme-section">
+                    <ThemeSectionHead
+                      name={theme.name}
+                      collapsed={collapsed}
+                      onToggle={() =>
+                        setCollapsedThemeIds((prev) =>
+                          prev.includes(theme.id)
+                            ? prev.filter((id) => id !== theme.id)
+                            : [...prev, theme.id],
+                        )
+                      }
+                    />
+                    {collapsed ? null : (
+                      <div className="board-canvas is-section">{renderColumns(theme.id)}</div>
+                    )}
+                  </section>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="board-canvas">{renderColumns(focusThemeId ?? "")}</div>
+          )}
           <DragOverlay>
             {activeTask ? (
               <div className="task-card task-card-overlay">{activeTask.title}</div>
@@ -403,6 +504,9 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
             draft={panel.mode === "create" ? panel.draft : null}
             columns={board.columns}
             labels={board.labels}
+            tasks={board.tasks}
+            onOpenTask={openTask}
+            onCreateSubtask={onCreateSubtask}
             onClose={closePanel}
             onDraftChange={(patch) =>
               setPanel((prev) =>
@@ -410,6 +514,7 @@ export function BoardCanvas({ board, onBoardChange }: Props) {
                   ? {
                       mode: "create",
                       session: prev.session,
+                      themeId: prev.themeId,
                       draft: { ...prev.draft, ...patch },
                     }
                   : prev,

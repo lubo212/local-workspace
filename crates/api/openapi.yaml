@@ -95,6 +95,29 @@
           "archived"
         ]
       },
+      "Theme": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "isDefault": {
+            "type": "boolean"
+          },
+          "sortOrder": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "isDefault",
+          "sortOrder"
+        ]
+      },
       "BoardColumn": {
         "type": "object",
         "properties": {
@@ -138,6 +161,9 @@
             "type": "string",
             "nullable": true
           },
+          "themeId": {
+            "type": "string"
+          },
           "columnId": {
             "type": "string"
           },
@@ -169,7 +195,10 @@
             "type": "string"
           },
           "depth": {
-            "type": "integer"
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "0 是看板上的根工作项，1 是它的子任务。子任务不能再挂子任务。"
           },
           "sortOrder": {
             "type": "integer"
@@ -203,6 +232,7 @@
           "id",
           "projectId",
           "parentId",
+          "themeId",
           "columnId",
           "title",
           "descriptionMd",
@@ -430,6 +460,27 @@
         "responses": { "204": { "description": "已作废" } }
       }
     },
+    "/api/v1/chat": {
+      "get": {
+        "tags": ["答疑"],
+        "summary": "唯一一场答疑，多次打开仍是这个会话",
+        "responses": { "200": { "description": "会话、消息、进行中的过程和已结束回复上的思考与工具" } }
+      }
+    },
+    "/api/v1/chat/agent": {
+      "post": {
+        "tags": ["答疑"],
+        "summary": "没有「聊天框」时用所选运行时创建，并绑到这场会话",
+        "responses": { "200": { "description": "会话主键不变" } }
+      }
+    },
+    "/api/v1/chat/messages": {
+      "post": {
+        "tags": ["答疑"],
+        "summary": "发送一句。运行时离线或还没有「聊天框」时拒绝",
+        "responses": { "200": { "description": "带回最新消息" } }
+      }
+    },
     "/api/v1/runtimes": {
       "get": {
         "tags": ["智能体"],
@@ -441,7 +492,7 @@
       "get": {
         "tags": ["智能体"],
         "summary": "智能体列表",
-        "responses": { "200": { "description": "含已归档" } }
+        "responses": { "200": { "description": "含已归档，以及 ACP 会话编号和连接数" } }
       },
       "post": {
         "tags": ["智能体"],
@@ -473,6 +524,31 @@
         "responses": { "200": { "description": "同一机器重复注册是更新" } }
       }
     },
+    "/api/v1/daemon/chat/events": {
+      "post": {
+        "tags": ["本机"],
+        "summary": "答疑进行中追加思考和工具步骤，同一序号重复提交忽略",
+        "responses": { "204": { "description": "已写入" } }
+      }
+    },
+    "/api/v1/daemon/agents/{agentId}/acp": {
+      "get": {
+        "tags": ["本机"],
+        "summary": "读取智能体上的 ACP 会话编号和连接数",
+        "parameters": [
+          { "name": "agentId", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "connectionCount 为 0 或 1，sessionId 关闭后仍保留" } }
+      },
+      "post": {
+        "tags": ["本机"],
+        "summary": "写下智能体上的 ACP 会话编号和连接数",
+        "parameters": [
+          { "name": "agentId", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "204": { "description": "已写入。一个智能体同时只记一路" } }
+      }
+    },
     "/api/v1/daemon/heartbeat": {
       "post": {
         "tags": ["本机"],
@@ -483,7 +559,7 @@
     "/api/v1/daemon/tasks/claim": {
       "post": {
         "tags": ["本机"],
-        "summary": "原子领取一条任务。同一条任务再次领取时带回原会话编号",
+        "summary": "原子领取一件工作。答疑等待中时优先于看板；同一场再次领取时带回原会话编号",
         "responses": {
           "200": { "description": "领到一条" },
           "204": { "description": "没有可领的任务" }
@@ -856,13 +932,20 @@
                       "items": {
                         "$ref": "#/components/schemas/Label"
                       }
+                    },
+                    "themes": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Theme"
+                      }
                     }
                   },
                   "required": [
                     "project",
                     "columns",
                     "tasks",
-                    "labels"
+                    "labels",
+                    "themes"
                   ]
                 }
               }
@@ -914,6 +997,9 @@
                   "parentId": {
                     "type": "string",
                     "nullable": true
+                  },
+                  "themeId": {
+                    "type": "string"
                   },
                   "priority": {
                     "type": "string",
@@ -1271,6 +1357,9 @@
                   },
                   "sortOrder": {
                     "type": "integer"
+                  },
+                  "themeId": {
+                    "type": "string"
                   }
                 }
               }

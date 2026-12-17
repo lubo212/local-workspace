@@ -1,3 +1,4 @@
+mod acp;
 mod api;
 mod config;
 mod daemon;
@@ -16,6 +17,7 @@ fn main() {
         "start" => cmd_start(args),
         "status" => cmd_status(),
         "stop" => cmd_stop(),
+        "acp" => acp::run(args),
         "help" | "--help" | "-h" => {
             print_usage();
             Ok(())
@@ -35,7 +37,9 @@ fn print_usage() {
          goosefs-agent login --server http://127.0.0.1:8787 --token gfs_...\n  \
          goosefs-agent start [--foreground]\n  \
          goosefs-agent status\n  \
-         goosefs-agent stop"
+         goosefs-agent stop\n  \
+         goosefs-agent acp --agent <智能体 id> [--cwd 目录] [--text 第一句] [--mcp 配置.json] [--skill 目录]\n  \
+         goosefs-agent acp close --agent <智能体 id>"
     );
 }
 

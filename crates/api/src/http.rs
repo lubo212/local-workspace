@@ -44,6 +44,11 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
         .route("/api/v1/projects", get(list_projects).post(create_project))
         .route("/api/v1/projects/{project_id}", delete(delete_project))
         .route("/api/v1/projects/{project_id}/board", get(board))
+        .route("/api/v1/projects/{project_id}/themes", post(create_theme))
+        .route(
+            "/api/v1/themes/{theme_id}",
+            patch(rename_theme).delete(delete_theme),
+        )
         .route("/api/v1/projects/{project_id}/tasks", post(create_task))
         .route("/api/v1/projects/{project_id}/calendar", get(calendar))
         .route("/api/v1/tasks", get(list_tasks))
@@ -81,12 +86,20 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
         .route("/api/v1/agents", get(list_agents).post(create_agent))
         .route("/api/v1/agents/{agent_id}", patch(patch_agent))
         .route("/api/v1/runtimes", get(list_runtimes))
+        .route("/api/v1/chat", get(get_chat))
+        .route("/api/v1/chat/agent", post(ensure_chat_agent))
+        .route("/api/v1/chat/messages", post(send_chat_message))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
     let daemon = Router::new()
         .route("/api/v1/daemon/register", post(daemon_register))
         .route("/api/v1/daemon/heartbeat", post(daemon_heartbeat))
         .route("/api/v1/daemon/tasks/claim", post(daemon_claim))
         .route("/api/v1/daemon/tasks/{task_id}/finish", post(daemon_finish))
+        .route("/api/v1/daemon/chat/events", post(daemon_chat_events))
+        .route(
+            "/api/v1/daemon/agents/{agent_id}/acp",
+            get(daemon_acp_state).post(daemon_record_acp),
+        )
         .layer(middleware::from_fn_with_state(state.clone(), require_daemon));
     public
         .merge(protected)
@@ -383,6 +396,53 @@ async fn patch_agent(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatAgentBody {
+    runtime_id: String,
+}
+
+#[derive(Deserialize)]
+struct ChatMessageBody {
+    body: String,
+}
+
+async fn get_chat(State(state): State<AppState>) -> Response {
+    let db = state.db.lock().expect("db");
+    match crate::chat::view(&db.conn) {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn ensure_chat_agent(
+    State(state): State<AppState>,
+    body: Result<Json<ChatAgentBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    match crate::chat::ensure_agent(&db.conn, &body.runtime_id) {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn send_chat_message(
+    State(state): State<AppState>,
+    body: Result<Json<ChatMessageBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    match crate::chat::send(&db.conn, &body.body) {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
 async fn list_runtimes(State(state): State<AppState>) -> Response {
     let db = state.db.lock().expect("db");
     let workspace_id = match agents::shared_workspace(&db.conn) {
@@ -481,6 +541,94 @@ struct FinishBody {
     summary: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatEventsBody {
+    run_id: String,
+    events: Vec<ChatEventBody>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatEventBody {
+    seq: i64,
+    kind: String,
+    #[serde(default)]
+    tool: Option<String>,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    input_json: Option<String>,
+}
+
+async fn daemon_chat_events(
+    State(state): State<AppState>,
+    axum::Extension(CurrentDaemon(auth)): axum::Extension<CurrentDaemon>,
+    body: Result<Json<ChatEventsBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let events: Vec<crate::chat::ChatEventInput> = body
+        .events
+        .into_iter()
+        .map(|event| crate::chat::ChatEventInput {
+            seq: event.seq,
+            kind: event.kind,
+            tool: event.tool,
+            content: event.content,
+            input_json: event.input_json,
+        })
+        .collect();
+    let db = state.db.lock().expect("db");
+    match crate::chat::append_events(&db.conn, &auth, &body.run_id, &events) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn daemon_acp_state(
+    State(state): State<AppState>,
+    axum::Extension(CurrentDaemon(auth)): axum::Extension<CurrentDaemon>,
+    AxumPath(agent_id): AxumPath<String>,
+) -> Response {
+    let db = state.db.lock().expect("db");
+    match agents::acp_state(&db.conn, &auth.workspace_id, &agent_id) {
+        Ok(value) => Json(value).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AcpRecordBody {
+    #[serde(default)]
+    session_id: Option<String>,
+    connection_count: i64,
+}
+
+async fn daemon_record_acp(
+    State(state): State<AppState>,
+    axum::Extension(CurrentDaemon(auth)): axum::Extension<CurrentDaemon>,
+    AxumPath(agent_id): AxumPath<String>,
+    body: Result<Json<AcpRecordBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    match agents::record_acp(
+        &db.conn,
+        &auth.workspace_id,
+        &agent_id,
+        body.session_id.as_deref(),
+        body.connection_count,
+    ) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
 async fn daemon_finish(
     State(state): State<AppState>,
     axum::Extension(CurrentDaemon(auth)): axum::Extension<CurrentDaemon>,
@@ -552,6 +700,59 @@ async fn board(State(state): State<AppState>, AxumPath(project_id): AxumPath<Str
 }
 
 #[derive(Deserialize)]
+struct ThemeNameBody {
+    name: String,
+}
+
+async fn create_theme(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+    body: Result<Json<ThemeNameBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    match store::create_theme(&db.conn, &db.workspace_id, &project_id, &body.name) {
+        Ok(theme) => (StatusCode::CREATED, Json(theme)).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn rename_theme(
+    State(state): State<AppState>,
+    AxumPath(theme_id): AxumPath<String>,
+    body: Result<Json<ThemeNameBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    match store::rename_theme(&db.conn, &db.workspace_id, &theme_id, &body.name) {
+        Ok(theme) => Json(theme).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeleteThemeQuery {
+    mode: Option<String>,
+}
+
+async fn delete_theme(
+    State(state): State<AppState>,
+    AxumPath(theme_id): AxumPath<String>,
+    Query(query): Query<DeleteThemeQuery>,
+) -> Response {
+    let mode = query.mode.as_deref().unwrap_or("");
+    let db = state.db.lock().expect("db");
+    match store::delete_theme(&db.conn, &db.workspace_id, &theme_id, mode) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateTaskBody {
     title: String,
@@ -563,6 +764,7 @@ struct CreateTaskBody {
     due_at: Option<String>,
     description_md: Option<String>,
     agent_id: Option<String>,
+    theme_id: Option<String>,
 }
 
 async fn create_task(
@@ -603,6 +805,7 @@ async fn create_task(
             due_at: body.due_at.as_deref(),
             description_md: body.description_md.as_deref(),
             agent_id: body.agent_id.as_deref(),
+            theme_id: body.theme_id.as_deref(),
         },
     ) {
         Ok(task) => (StatusCode::CREATED, Json(task)).into_response(),
@@ -714,6 +917,7 @@ struct MoveBody {
     #[serde(default)]
     parent_id: Option<Option<String>>,
     sort_order: Option<i64>,
+    theme_id: Option<String>,
 }
 
 async fn move_task(
@@ -732,6 +936,7 @@ async fn move_task(
             column_id: body.column_id.as_deref(),
             parent_id: body.parent_id.as_ref().map(|value| value.as_deref()),
             sort_order: body.sort_order,
+            theme_id: body.theme_id.as_deref(),
         },
     ) {
         Ok(task) => Json(task).into_response(),

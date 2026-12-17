@@ -37,8 +37,17 @@ pub struct AgentDto {
     pub instructions: String,
     pub runtime_id: String,
     pub archived: bool,
+    pub acp_session_id: Option<String>,
+    pub acp_connection_count: i64,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpState {
+    pub session_id: Option<String>,
+    pub connection_count: i64,
 }
 
 #[derive(Serialize)]
@@ -55,6 +64,7 @@ pub struct ClaimedTask {
     pub session_id: String,
     pub resume: bool,
     pub prompt: String,
+    pub kind: String,
 }
 
 pub struct RuntimeInput<'a> {
@@ -159,26 +169,42 @@ pub fn list_runtimes(conn: &Connection, workspace_id: &str) -> Result<Vec<Runtim
         .collect())
 }
 
+fn map_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentDto> {
+    let session: Option<String> = row.get(5)?;
+    Ok(AgentDto {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        instructions: row.get(2)?,
+        runtime_id: row.get(3)?,
+        archived: row.get::<_, i64>(4)? != 0,
+        acp_session_id: blank_to_none(session),
+        acp_connection_count: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+    })
+}
+
+fn blank_to_none(value: Option<String>) -> Option<String> {
+    value.and_then(|text| {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
 pub fn list_agents(conn: &Connection, workspace_id: &str) -> Result<Vec<AgentDto>, Fail> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, name, instructions, runtime_id, archived, created_at, updated_at
+            "SELECT id, name, instructions, runtime_id, archived, acp_session_id, acp_connection_count, created_at, updated_at
              FROM agents WHERE workspace_id = ?1
              ORDER BY archived ASC, created_at ASC",
         )
         .map_err(sql_err)?;
     let rows = stmt
-        .query_map(params![workspace_id], |row| {
-            Ok(AgentDto {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                instructions: row.get(2)?,
-                runtime_id: row.get(3)?,
-                archived: row.get::<_, i64>(4)? != 0,
-                created_at: row.get(5)?,
-                updated_at: row.get(6)?,
-            })
-        })
+        .query_map(params![workspace_id], map_agent)
         .map_err(sql_err)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(sql_err)?;
@@ -225,6 +251,8 @@ pub fn create_agent(
         instructions: instructions.to_string(),
         runtime_id: runtime_id.to_string(),
         archived: false,
+        acp_session_id: None,
+        acp_connection_count: 0,
         created_at: now.clone(),
         updated_at: now,
     })
@@ -286,8 +314,70 @@ pub fn patch_agent(
         instructions,
         runtime_id,
         archived,
+        acp_session_id: current.acp_session_id,
+        acp_connection_count: current.acp_connection_count,
         created_at: current.created_at,
         updated_at: now,
+    })
+}
+
+fn valid_acp_session_id(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && value.len() <= 200
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == ':')
+}
+
+/// 守护进程写下这一路 ACP 的会话编号和当前连接数。关闭时连接数归零，编号留着。
+pub fn record_acp(
+    conn: &Connection,
+    workspace_id: &str,
+    agent_id: &str,
+    session_id: Option<&str>,
+    connection_count: i64,
+) -> Result<(), Fail> {
+    if connection_count != 0 && connection_count != 1 {
+        return Err(Fail::bad("一个智能体同时只能有一路 ACP 连接"));
+    }
+    let session_id = blank_to_none(session_id.map(str::to_string));
+    if let Some(value) = session_id.as_deref() {
+        if !valid_acp_session_id(value) {
+            return Err(Fail::bad("会话编号无效"));
+        }
+    }
+    if connection_count == 1 && session_id.is_none() {
+        return Err(Fail::bad("接入后要记下会话编号"));
+    }
+    let current = list_agents(conn, workspace_id)?
+        .into_iter()
+        .find(|agent| agent.id == agent_id)
+        .ok_or_else(|| Fail::not_found("智能体不存在"))?;
+    if current.archived {
+        return Err(Fail::bad("智能体已删除"));
+    }
+    conn.execute(
+        "UPDATE agents
+         SET acp_session_id = ?1, acp_connection_count = ?2, updated_at = ?3
+         WHERE id = ?4 AND workspace_id = ?5",
+        params![session_id, connection_count, now_iso(), agent_id, workspace_id],
+    )
+    .map_err(sql_err)?;
+    Ok(())
+}
+
+pub fn acp_state(conn: &Connection, workspace_id: &str, agent_id: &str) -> Result<AcpState, Fail> {
+    let current = list_agents(conn, workspace_id)?
+        .into_iter()
+        .find(|agent| agent.id == agent_id)
+        .ok_or_else(|| Fail::not_found("智能体不存在"))?;
+    Ok(AcpState {
+        session_id: current.acp_session_id,
+        connection_count: current.acp_connection_count,
     })
 }
 
@@ -482,6 +572,10 @@ pub fn claim(conn: &mut Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_err)?;
+    if let Some(claimed) = crate::chat::try_claim(&tx, auth, &daemon_id)? {
+        tx.commit().map_err(sql_err)?;
+        return Ok(Some(claimed));
+    }
     let candidate: Option<ClaimCandidate> = tx
         .query_row(
             "SELECT t.id, t.title, t.description_md, a.id, a.instructions, r.provider, r.id, t.column_id, c.key, c.workspace_id
@@ -647,6 +741,7 @@ pub fn claim(conn: &mut Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         session_id,
         resume,
         prompt,
+        kind: "board".to_string(),
     };
     tx.commit().map_err(sql_err)?;
     Ok(Some(claimed))
@@ -674,6 +769,9 @@ pub fn finish(
     ok: bool,
     summary: &str,
 ) -> Result<(), Fail> {
+    if crate::chat::finish_if_chat(conn, auth, task_id, run_id, ok, summary)? {
+        return Ok(());
+    }
     let row: Option<(String, String, Option<String>)> = conn
         .query_row(
             "SELECT status, daemon_token_id, finished_at FROM task_runs WHERE id = ?1 AND task_id = ?2",
@@ -997,6 +1095,7 @@ mod tests {
                     due_at: None,
                     description_md: Some("描述"),
                     agent_id: Some(&agent.id),
+                    theme_id: None,
                 },
             )
             .unwrap();
@@ -1075,6 +1174,7 @@ mod tests {
                 due_at: None,
                 description_md: Some("先写草稿"),
                 agent_id: Some(&agent.id),
+                theme_id: None,
             },
         )
         .unwrap();
@@ -1195,6 +1295,7 @@ mod tests {
                 due_at: None,
                 description_md: None,
                 agent_id: Some(&agent.id),
+                theme_id: None,
             },
         )
         .unwrap();
@@ -1217,5 +1318,59 @@ mod tests {
             )
             .unwrap();
         assert_eq!(column_key, "in_progress");
+    }
+
+    #[test]
+    fn acp_record_keeps_the_session_after_the_connection_closes() {
+        let mut db = temp_db();
+        let conn = &mut db.conn;
+        let uid = user_id(conn);
+        let (_token, token_id) = auth::issue_daemon_token(conn, &uid).unwrap();
+        let auth = DaemonAuth {
+            token_id,
+            user_id: uid,
+            workspace_id: db.workspace_id.clone(),
+        };
+        register(
+            conn,
+            &auth,
+            "machine-1",
+            "本机",
+            &[RuntimeInput {
+                provider: "codebuddy",
+                name: "codebuddy",
+                version: "1",
+            }],
+        )
+        .unwrap();
+        let runtime_id: String = conn
+            .query_row(
+                "SELECT id FROM runtimes WHERE provider = 'codebuddy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let agent = create_agent(conn, &db.workspace_id, "搭档", "", &runtime_id).unwrap();
+        assert_eq!(agent.acp_connection_count, 0);
+        assert!(agent.acp_session_id.is_none());
+
+        let err = record_acp(conn, &db.workspace_id, &agent.id, None, 1).unwrap_err();
+        assert_eq!(err.message, "接入后要记下会话编号");
+        let err = record_acp(conn, &db.workspace_id, &agent.id, Some("sess-1"), 2).unwrap_err();
+        assert_eq!(err.message, "一个智能体同时只能有一路 ACP 连接");
+
+        record_acp(conn, &db.workspace_id, &agent.id, Some("sess-1"), 1).unwrap();
+        let state = acp_state(conn, &db.workspace_id, &agent.id).unwrap();
+        assert_eq!(state.session_id.as_deref(), Some("sess-1"));
+        assert_eq!(state.connection_count, 1);
+
+        record_acp(conn, &db.workspace_id, &agent.id, Some("sess-1"), 0).unwrap();
+        let state = acp_state(conn, &db.workspace_id, &agent.id).unwrap();
+        assert_eq!(state.session_id.as_deref(), Some("sess-1"));
+        assert_eq!(state.connection_count, 0);
+
+        patch_agent(conn, &db.workspace_id, &agent.id, None, None, None, Some(true)).unwrap();
+        let err = record_acp(conn, &db.workspace_id, &agent.id, Some("sess-1"), 1).unwrap_err();
+        assert_eq!(err.message, "智能体已删除");
     }
 }

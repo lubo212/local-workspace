@@ -59,6 +59,8 @@
 
 第一版只真正执行 `codebuddy`。其它探测到的命令行可以登记为在线，但领到任务会立刻失败，评论写「这个运行时还不能执行」。失败留在「进行中」，上一次运行结束后可以再领。成功则进入「完毕」，写 `completed_at`，并把 `task_type` 改成 `agent`。
 
+右下角有一枚可拖拽的答疑浮标。点开始终是同一场对话，主键固定，消息和 `codebuddy` 会话都留在这场里。执行它的智能体名字是「聊天框」；没有这个名字时，弹窗里选一个在线运行时创建。回复只进弹窗，不进看板。进行中再发的话排到这次结束之后。
+
 同一条任务共用一场 `codebuddy` 会话。第一次领取写入 `tasks.cli_session_id`，执行时用 `--session-id`。失败后再次领取，或人在评论里补充之后，用 `--resume` 接回这场会话。智能体自己写下的完成评论不会再次触发。运行过程中或完成后如果还有人的评论，成功也不停在「完毕」，而是回到「待办」，下一轮继续同一场会话。
 
 命令（不要把令牌或密码写进仓库）：
@@ -71,6 +73,8 @@ goosefs-agent stop
 ```
 
 `login` 只提交服务器地址，换一枚机器令牌，写进 `~/.goosefs-agent/config.json`。不需要账号。设置页也可以签发令牌，明文只显示一次，复制 `goosefs-agent login --server <地址> --token <令牌>`。`daemon_id` 第一次生成后固定，重复登记仍是同一台机器。`start` 默认后台；`--foreground` 打在当前终端。探测名单是 `codebuddy`、`claude`、`cursor-agent`、`grok`。执行 `codebuddy` 时用它自己的登录，不用 `--dangerously-skip-permissions`。追加行为说明用 `--append-system-prompt`（当前安装的 codebuddy 没有 `--append-system-prompt-file`）。
+
+ACP 基础连接还没接到聊天框和看板认领。`goosefs-agent acp --agent <智能体 id>` 单独拉起 `codebuddy --acp`（不带 `-p`），一个智能体同时一路，整个进程默认最多 8 路。会话编号记在 `agents.acp_session_id`，活着的路数记在 `agents.acp_connection_count`。关闭后编号留着，路数归零；下次接入用 `session/load`。这一路可以单独带 `--mcp <json 文件>` 和 `--skill <目录>`，只在这次 `session/new` 或 `session/load` 里传递，不写进智能体。MCP 进 `mcpServers`，skill 进 `_meta.goosefs.skills`。需要授权时在这次命令里输入 `allow` 或 `reject`，不传 `-y`。进程已经没了但数字还是 1 时，用 `goosefs-agent acp close --agent <id>` 把路数记回 0。
 
 ## 数据、客户端与部署
 

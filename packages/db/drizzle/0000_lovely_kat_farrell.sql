@@ -135,7 +135,7 @@ CREATE TABLE `tasks` (
 	FOREIGN KEY (`project_id`) REFERENCES `projects`(`id`) ON UPDATE no action ON DELETE no action,
 	FOREIGN KEY (`parent_id`) REFERENCES `tasks`(`id`) ON UPDATE no action ON DELETE no action,
 	FOREIGN KEY (`column_id`) REFERENCES `board_columns`(`id`) ON UPDATE no action ON DELETE no action,
-	CONSTRAINT "tasks_depth_check" CHECK("tasks"."depth" BETWEEN 0 AND 4),
+	CONSTRAINT "tasks_depth_check" CHECK("tasks"."depth" BETWEEN 0 AND 1),
 	CONSTRAINT "tasks_parent_depth_check" CHECK("tasks"."parent_id" IS NULL OR "tasks"."depth" > 0),
 	CONSTRAINT "tasks_priority_check" CHECK("tasks"."priority" IN ('none','urgent','high','medium','low'))
 );

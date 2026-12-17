@@ -21,12 +21,30 @@ pub struct ClaimedTask {
     pub resume: bool,
     #[serde(default)]
     pub prompt: String,
+    #[serde(default)]
+    pub kind: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpState {
+    pub session_id: Option<String>,
+    pub connection_count: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatEventReport {
+    pub seq: i64,
+    pub kind: String,
+    pub tool: Option<String>,
+    pub content: String,
+    pub input_json: Option<String>,
 }
 
 pub struct Client {
     agent: ureq::Agent,
-    server: String,
-    token: String,
+    pub(crate) server: String,
+    pub(crate) token: String,
 }
 
 impl Client {
@@ -132,6 +150,66 @@ impl Client {
         }
         let task = response.into_json().map_err(|err| err.to_string())?;
         Ok(Some(task))
+    }
+
+    pub fn post_chat_events(&self, run_id: &str, events: &[ChatEventReport]) -> Result<(), String> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let events: Vec<Value> = events
+            .iter()
+            .map(|event| {
+                json!({
+                    "seq": event.seq,
+                    "kind": event.kind,
+                    "tool": event.tool,
+                    "content": event.content,
+                    "inputJson": event.input_json,
+                })
+            })
+            .collect();
+        self.agent
+            .post(&format!("{}/api/v1/daemon/chat/events", self.server))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .send_json(json!({
+                "runId": run_id,
+                "events": events,
+            }))
+            .map_err(explain)?;
+        Ok(())
+    }
+
+    pub fn acp_state(&self, agent_id: &str) -> Result<AcpState, String> {
+        let response = self
+            .agent
+            .get(&format!(
+                "{}/api/v1/daemon/agents/{agent_id}/acp",
+                self.server
+            ))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .call()
+            .map_err(explain)?;
+        response.into_json().map_err(|err| err.to_string())
+    }
+
+    pub fn record_acp(
+        &self,
+        agent_id: &str,
+        session_id: Option<&str>,
+        connection_count: u64,
+    ) -> Result<(), String> {
+        self.agent
+            .post(&format!(
+                "{}/api/v1/daemon/agents/{agent_id}/acp",
+                self.server
+            ))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .send_json(json!({
+                "sessionId": session_id,
+                "connectionCount": connection_count,
+            }))
+            .map_err(explain)?;
+        Ok(())
     }
 
     pub fn finish(&self, task_id: &str, run_id: &str, ok: bool, summary: &str) -> Result<(), String> {

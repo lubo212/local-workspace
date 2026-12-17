@@ -67,6 +67,25 @@ export const projects = sqliteTable(
   ],
 );
 
+export const themes = sqliteTable(
+  "themes",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id),
+    name: text("name").notNull(),
+    isDefault: integer("is_default").notNull().default(0),
+    sortOrder: integer("sort_order").notNull().default(0),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+    deletedAt: text("deleted_at"),
+  },
+  (t) => [
+    index("themes_project_sort_idx").on(t.projectId, t.sortOrder),
+  ],
+);
+
 export const boardColumns = sqliteTable(
   "board_columns",
   {
@@ -112,6 +131,7 @@ export const tasks = sqliteTable(
       .notNull()
       .references(() => projects.id),
     parentId: text("parent_id").references((): AnySQLiteColumn => tasks.id),
+    themeId: text("theme_id"),
     columnId: text("column_id")
       .notNull()
       .references(() => boardColumns.id),
@@ -132,7 +152,7 @@ export const tasks = sqliteTable(
     deletedAt: text("deleted_at"),
   },
   (t) => [
-    check("tasks_depth_check", sql`${t.depth} BETWEEN 0 AND 4`),
+    check("tasks_depth_check", sql`${t.depth} BETWEEN 0 AND 1`),
     check(
       "tasks_parent_depth_check",
       sql`${t.parentId} IS NULL OR ${t.depth} > 0`,
@@ -151,6 +171,7 @@ export const tasks = sqliteTable(
       t.parentId,
       t.sortOrder,
     ),
+    index("tasks_project_theme_idx").on(t.projectId, t.themeId),
     index("tasks_project_priority_idx").on(t.projectId, t.priority),
     index("tasks_updated_at_idx").on(t.updatedAt),
     index("tasks_project_due_at_idx").on(t.projectId, t.dueAt),
@@ -320,6 +341,8 @@ export const agents = sqliteTable(
     createdAt: text("created_at").notNull(),
     updatedAt: text("updated_at").notNull(),
     archived: integer("archived").notNull().default(0),
+    acpSessionId: text("acp_session_id"),
+    acpConnectionCount: integer("acp_connection_count").notNull().default(0),
   },
   (t) => [index("agents_workspace_archived_idx").on(t.workspaceId, t.archived)],
 );
@@ -346,5 +369,77 @@ export const taskRuns = sqliteTable(
     finishedAt: text("finished_at"),
   },
   (t) => [index("task_runs_task_status_idx").on(t.taskId, t.status)],
+);
+
+export const chatSessions = sqliteTable("chat_sessions", {
+  id: text("id").primaryKey(),
+  agentId: text("agent_id").references(() => agents.id),
+  cliSessionId: text("cli_session_id"),
+  followUp: text("follow_up"),
+  phase: text("phase").notNull().default("idle"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const chatMessages = sqliteTable(
+  "chat_messages",
+  {
+    id: text("id").primaryKey(),
+    sessionId: text("session_id")
+      .notNull()
+      .references(() => chatSessions.id),
+    role: text("role").notNull(),
+    content: text("content").notNull(),
+    createdAt: text("created_at").notNull(),
+    runId: text("run_id"),
+  },
+  (t) => [index("chat_messages_session_idx").on(t.sessionId, t.createdAt)],
+);
+
+export const chatRuns = sqliteTable(
+  "chat_runs",
+  {
+    id: text("id").primaryKey(),
+    sessionId: text("session_id")
+      .notNull()
+      .references(() => chatSessions.id),
+    agentId: text("agent_id")
+      .notNull()
+      .references(() => agents.id),
+    runtimeId: text("runtime_id")
+      .notNull()
+      .references(() => runtimes.id),
+    daemonTokenId: text("daemon_token_id")
+      .notNull()
+      .references(() => daemonTokens.id),
+    status: text("status").notNull(),
+    error: text("error"),
+    startedAt: text("started_at").notNull(),
+    finishedAt: text("finished_at"),
+  },
+  (t) => [index("chat_runs_session_status_idx").on(t.sessionId, t.status)],
+);
+
+export const chatEvents = sqliteTable(
+  "chat_events",
+  {
+    id: text("id").primaryKey(),
+    sessionId: text("session_id")
+      .notNull()
+      .references(() => chatSessions.id),
+    runId: text("run_id")
+      .notNull()
+      .references(() => chatRuns.id),
+    seq: integer("seq").notNull(),
+    kind: text("kind").notNull(),
+    tool: text("tool"),
+    content: text("content").notNull().default(""),
+    inputJson: text("input_json"),
+    createdAt: text("created_at").notNull(),
+  },
+  (t) => [
+    uniqueIndex("chat_events_run_seq_uidx").on(t.runId, t.seq),
+    index("chat_events_run_idx").on(t.runId, t.seq),
+  ],
 );
 

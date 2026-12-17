@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Navigate, useParams } from "react-router-dom";
 import type { BoardResponse } from "@goosefs/types";
 import { UI_COPY } from "@goosefs/types";
 import { api } from "../api/client";
 import { BoardCanvas } from "../components/board/BoardCanvas";
+import { ThemeBar, useThemeSelection } from "../components/board/ThemeBar";
 import { ViewSwitch } from "../components/ViewSwitch";
 import { MainHeader } from "../layout/MainHeader";
 
@@ -12,6 +13,10 @@ export function ProjectBoardPage() {
   const [board, setBoard] = useState<BoardResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const theme = useThemeSelection(board?.themes ?? []);
+  const reload = useCallback(async () => {
+    setBoard(await api.board(projectId));
+  }, [projectId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -47,18 +52,42 @@ export function ProjectBoardPage() {
           { label: UI_COPY.projects, to: "/projects" },
           {
             label: board?.project.name ?? "…",
-            to: board ? `/projects/${board.project.id}/board` : undefined,
+            to: board
+              ? `/projects/${board.project.id}/board${
+                  theme.focusThemeId
+                    ? `?theme=${encodeURIComponent(theme.focusThemeId)}`
+                    : ""
+                }`
+              : undefined,
           },
+          { label: theme.label },
           { label: UI_COPY.board },
         ]}
         trailing={
           board ? <ViewSwitch projectId={board.project.id} /> : undefined
         }
       />
+      {board ? (
+        <ThemeBar
+          projectId={board.project.id}
+          themes={board.themes}
+          tasks={board.tasks}
+          selectedThemeId={theme.focusThemeId}
+          onSelect={theme.select}
+          onChanged={reload}
+        />
+      ) : null}
       <div className="page-body is-fill is-board">
         {loading ? <p className="page-lead">加载看板…</p> : null}
         {error && !board ? <p className="page-error">{error}</p> : null}
-        {board ? <BoardCanvas board={board} onBoardChange={setBoard} /> : null}
+        {board ? (
+          <BoardCanvas
+            board={board}
+            onBoardChange={setBoard}
+            aggregate={theme.aggregate}
+            focusThemeId={theme.focusThemeId}
+          />
+        ) : null}
       </div>
     </>
   );

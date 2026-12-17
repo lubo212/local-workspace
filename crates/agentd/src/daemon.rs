@@ -82,7 +82,15 @@ pub fn run(config: Config) -> Result<(), String> {
                         .find(|item| item.provider == task.provider)
                         .map(|item| item.path.clone());
                     let work = config::work_root()?;
-                    let (ok, summary) = runner::execute(&task, cli.as_deref(), &work);
+                    let (ok, summary) = if task.kind == "chat" {
+                        runner::execute_chat(&task, cli.as_deref(), &work, |events| {
+                            if let Err(err) = client.post_chat_events(&task.run_id, events) {
+                                log(&format!("过程上报失败: {err}"));
+                            }
+                        })
+                    } else {
+                        runner::execute(&task, cli.as_deref(), &work)
+                    };
                     if let Err(err) = client.finish(&task.task_id, &task.run_id, ok, &summary) {
                         log(&format!("回写结果失败: {err}"));
                     } else {

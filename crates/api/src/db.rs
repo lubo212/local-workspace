@@ -53,9 +53,11 @@ pub fn open(raw_path: &str) -> Result<Db, Fail> {
         .map_err(|err| Fail::internal(err.to_string()))?;
     ensure_schema(&conn)?;
     ensure_agent_schema(&conn)?;
+    ensure_theme_schema(&conn)?;
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(|err| Fail::internal(err.to_string()))?;
     let workspace_id = seed_if_empty(&conn)?;
+    crate::store::backfill_themes(&conn)?;
     auth::upgrade_stub_passwords(&conn)?;
     auth::purge_expired_sessions(&conn)?;
     Ok(Db { conn, workspace_id })
@@ -146,7 +148,9 @@ fn ensure_agent_schema(conn: &Connection) -> Result<(), Fail> {
             runtime_id TEXT NOT NULL,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
-            archived INTEGER NOT NULL DEFAULT 0
+            archived INTEGER NOT NULL DEFAULT 0,
+            acp_session_id TEXT,
+            acp_connection_count INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS agents_workspace_archived_idx ON agents(workspace_id, archived);
         CREATE TABLE IF NOT EXISTS task_runs (
@@ -160,9 +164,66 @@ fn ensure_agent_schema(conn: &Connection) -> Result<(), Fail> {
             started_at TEXT NOT NULL,
             finished_at TEXT
         );
-        CREATE INDEX IF NOT EXISTS task_runs_task_status_idx ON task_runs(task_id, status);",
+        CREATE INDEX IF NOT EXISTS task_runs_task_status_idx ON task_runs(task_id, status);
+        CREATE TABLE IF NOT EXISTS chat_sessions (
+            id TEXT PRIMARY KEY,
+            agent_id TEXT,
+            cli_session_id TEXT,
+            follow_up TEXT,
+            phase TEXT NOT NULL DEFAULT 'idle',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS chat_messages (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS chat_messages_session_idx ON chat_messages(session_id, created_at);
+        CREATE TABLE IF NOT EXISTS chat_runs (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            agent_id TEXT NOT NULL,
+            runtime_id TEXT NOT NULL,
+            daemon_token_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            error TEXT,
+            started_at TEXT NOT NULL,
+            finished_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS chat_runs_session_status_idx ON chat_runs(session_id, status);
+        CREATE TABLE IF NOT EXISTS chat_events (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            tool TEXT,
+            content TEXT NOT NULL DEFAULT '',
+            input_json TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE (run_id, seq)
+        );
+        CREATE INDEX IF NOT EXISTS chat_events_run_idx ON chat_events(run_id, seq);",
     )
     .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
+    if table_exists(conn, "chat_messages")? && !column_exists(conn, "chat_messages", "run_id")? {
+        conn.execute("ALTER TABLE chat_messages ADD COLUMN run_id TEXT", [])
+            .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
+    }
+    if table_exists(conn, "agents")? && !column_exists(conn, "agents", "acp_session_id")? {
+        conn.execute("ALTER TABLE agents ADD COLUMN acp_session_id TEXT", [])
+            .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
+    }
+    if table_exists(conn, "agents")? && !column_exists(conn, "agents", "acp_connection_count")? {
+        conn.execute(
+            "ALTER TABLE agents ADD COLUMN acp_connection_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
+    }
     if table_exists(conn, "tasks")? && !column_exists(conn, "tasks", "agent_id")? {
         conn.execute("ALTER TABLE tasks ADD COLUMN agent_id TEXT", [])
             .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
@@ -174,6 +235,39 @@ fn ensure_agent_schema(conn: &Connection) -> Result<(), Fail> {
     if table_exists(conn, "tasks")? && !column_exists(conn, "tasks", "agent_follow_up")? {
         conn.execute("ALTER TABLE tasks ADD COLUMN agent_follow_up TEXT", [])
             .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
+    }
+    Ok(())
+}
+
+/// 已有库不会重跑 drizzle。主题表和 tasks.theme_id 每次启动补齐。
+fn ensure_theme_schema(conn: &Connection) -> Result<(), Fail> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS themes (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            is_default INTEGER NOT NULL DEFAULT 0,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            deleted_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS themes_project_sort_idx ON themes(project_id, sort_order);
+        CREATE UNIQUE INDEX IF NOT EXISTS themes_project_active_name_uidx
+            ON themes(project_id, name) WHERE deleted_at IS NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS themes_project_default_uidx
+            ON themes(project_id) WHERE is_default = 1 AND deleted_at IS NULL;",
+    )
+    .map_err(|err| Fail::internal(format!("主题迁移失败: {err}")))?;
+    if table_exists(conn, "tasks")? && !column_exists(conn, "tasks", "theme_id")? {
+        conn.execute("ALTER TABLE tasks ADD COLUMN theme_id TEXT", [])
+            .map_err(|err| Fail::internal(format!("主题迁移失败: {err}")))?;
+    }
+    if table_exists(conn, "tasks")? {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS tasks_project_theme_idx ON tasks(project_id, theme_id);",
+        )
+        .map_err(|err| Fail::internal(format!("主题迁移失败: {err}")))?;
     }
     Ok(())
 }
@@ -281,13 +375,15 @@ fn seed_if_empty(conn: &Connection) -> Result<String, Fail> {
     let backlog = column_ids["backlog"].as_str();
     let in_progress = column_ids["in_progress"].as_str();
     let done = column_ids["done"].as_str();
+    let alpha_theme = crate::store::ensure_default_theme(conn, &project_alpha)?;
+    let beta_theme = crate::store::ensure_default_theme(conn, &project_beta)?;
 
-    insert_task(conn, &t1, &project_alpha, None, todo, "梳理看板交互", "拖拽与状态菜单共用 move 语义。", "high", None, Some(&yesterday_iso), 0, 0, None, &created_at)?;
-    insert_task(conn, &t1_child, &project_alpha, Some(&t1), todo, "列内滚动与横滑", "", "medium", None, None, 1, 0, None, &created_at)?;
-    insert_task(conn, &t2, &project_alpha, None, backlog, "补齐 OpenAPI 契约", "", "low", None, None, 0, 0, None, &created_at)?;
-    insert_task(conn, &t3, &project_alpha, None, in_progress, "实现详情抽屉骨架", "状态 / 优先级 / 日期先可编辑；活动与评论后置完整。", "urgent", Some(&start_day), Some(&soon_iso), 0, 0, None, &created_at)?;
-    insert_task(conn, &t4, &project_alpha, None, done, "Phase 1 应用壳", "", "none", None, None, 0, 0, Some(&created_at), &created_at)?;
-    insert_task(conn, &t5, &project_beta, None, todo, "Beta 起步任务", "", "none", None, None, 0, 0, None, &created_at)?;
+    insert_task(conn, &t1, &project_alpha, None, &alpha_theme, todo, "梳理看板交互", "拖拽与状态菜单共用 move 语义。", "high", None, Some(&yesterday_iso), 0, 0, None, &created_at)?;
+    insert_task(conn, &t1_child, &project_alpha, Some(&t1), &alpha_theme, todo, "列内滚动与横滑", "", "medium", None, None, 1, 0, None, &created_at)?;
+    insert_task(conn, &t2, &project_alpha, None, &alpha_theme, backlog, "补齐 OpenAPI 契约", "", "low", None, None, 0, 0, None, &created_at)?;
+    insert_task(conn, &t3, &project_alpha, None, &alpha_theme, in_progress, "实现详情抽屉骨架", "状态 / 优先级 / 日期先可编辑；活动与评论后置完整。", "urgent", Some(&start_day), Some(&soon_iso), 0, 0, None, &created_at)?;
+    insert_task(conn, &t4, &project_alpha, None, &alpha_theme, done, "Phase 1 应用壳", "", "none", None, None, 0, 0, Some(&created_at), &created_at)?;
+    insert_task(conn, &t5, &project_beta, None, &beta_theme, todo, "Beta 起步任务", "", "none", None, None, 0, 0, None, &created_at)?;
 
     for (task_id, label_id) in [
         (t1.as_str(), label_frontend.as_str()),
@@ -324,6 +420,7 @@ fn insert_task(
     id: &str,
     project_id: &str,
     parent_id: Option<&str>,
+    theme_id: &str,
     column_id: &str,
     title: &str,
     description: &str,
@@ -337,13 +434,14 @@ fn insert_task(
 ) -> Result<(), Fail> {
     conn.execute(
         "INSERT INTO tasks (
-            id, project_id, parent_id, column_id, title, description_md, priority,
+            id, project_id, parent_id, theme_id, column_id, title, description_md, priority,
             start_at, due_at, task_type, depth, sort_order, completed_at, created_at, updated_at, deleted_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'human', ?10, ?11, ?12, ?13, ?13, NULL)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'human', ?11, ?12, ?13, ?14, ?14, NULL)",
         params![
             id,
             project_id,
             parent_id,
+            theme_id,
             column_id,
             title,
             description,

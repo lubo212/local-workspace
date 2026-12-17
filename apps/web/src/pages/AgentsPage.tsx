@@ -1,15 +1,38 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState } from "react";
+import { Bot, ChevronDown, Trash2, X } from "lucide-react";
 import {
   Alert,
   BezelButton,
   DefaultInput,
-  FlatButton,
+  LinkButton,
   StatusBadge,
   TextArea,
 } from "@shadeui/ui";
 import { UI_COPY, type AgentDto, type RuntimeDto } from "@goosefs/types";
 import { api } from "../api/client";
 import { MainHeader } from "../layout/MainHeader";
+
+const QA_AGENT_NAME = "聊天框";
+
+type Draft = {
+  mode: "create" | "edit";
+  agentId: string | null;
+  savedName: string;
+  name: string;
+  instructions: string;
+  runtimeId: string;
+  acpSessionId: string | null;
+  acpConnectionCount: number;
+};
+
+function acpLine(count: number | undefined, sessionId: string | null | undefined): string {
+  const live = count ?? 0;
+  if (live <= 0) return "ACP 未连接";
+  const session = sessionId?.trim();
+  if (!session) return `ACP ${live} 路`;
+  const short = session.length > 14 ? `${session.slice(0, 8)}…${session.slice(-4)}` : session;
+  return `ACP ${live} 路 · ${short}`;
+}
 
 function formatSeen(value: string): string {
   const date = new Date(value);
@@ -22,16 +45,23 @@ function formatSeen(value: string): string {
   });
 }
 
+function preferredRuntimeId(runtimes: RuntimeDto[]): string {
+  return (
+    runtimes.find((runtime) => runtime.status === "online")?.id ??
+    runtimes[0]?.id ??
+    ""
+  );
+}
+
 export function AgentsPage() {
   const [runtimes, setRuntimes] = useState<RuntimeDto[]>([]);
   const [agents, setAgents] = useState<AgentDto[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [pageError, setPageError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [name, setName] = useState("");
-  const [instructions, setInstructions] = useState("");
-  const [runtimeId, setRuntimeId] = useState("");
-  const [editing, setEditing] = useState<AgentDto | null>(null);
+  const [draft, setDraft] = useState<Draft | null>(null);
+  const [drawerError, setDrawerError] = useState<string | null>(null);
+  const [archivedOpen, setArchivedOpen] = useState(false);
   const origin = window.location.origin;
 
   const reload = async () => {
@@ -41,10 +71,6 @@ export function AgentsPage() {
     ]);
     setRuntimes(nextRuntimes);
     setAgents(nextAgents);
-    setRuntimeId((current) => {
-      if (nextRuntimes.some((runtime) => runtime.id === current)) return current;
-      return nextRuntimes[0]?.id ?? "";
-    });
   };
 
   useEffect(() => {
@@ -52,7 +78,7 @@ export function AgentsPage() {
     reload()
       .catch((err: unknown) => {
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : "加载失败");
+          setPageError(err instanceof Error ? err.message : "加载失败");
         }
       })
       .finally(() => {
@@ -63,247 +89,462 @@ export function AgentsPage() {
     };
   }, []);
 
-  const onCreate = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!name.trim() || !runtimeId) return;
+  const openCreate = () => {
+    setDrawerError(null);
+    setDraft({
+      mode: "create",
+      agentId: null,
+      savedName: "",
+      name: "",
+      instructions: "",
+      runtimeId: preferredRuntimeId(runtimes),
+      acpSessionId: null,
+      acpConnectionCount: 0,
+    });
+  };
+
+  const openEdit = (agent: AgentDto) => {
+    setDrawerError(null);
+    setDraft({
+      mode: "edit",
+      agentId: agent.id,
+      savedName: agent.name,
+      name: agent.name,
+      instructions: agent.instructions,
+      runtimeId: agent.runtimeId,
+      acpSessionId: agent.acpSessionId,
+      acpConnectionCount: agent.acpConnectionCount,
+    });
+  };
+
+  const onSubmit = async () => {
+    if (!draft) return;
+    const name = draft.name.trim();
+    if (!name) {
+      setDrawerError("请填写名字");
+      return;
+    }
+    if (!draft.runtimeId || !runtimes.some((runtime) => runtime.id === draft.runtimeId)) {
+      setDrawerError("请选择运行时");
+      return;
+    }
     setBusy(true);
-    setError(null);
+    setDrawerError(null);
     try {
-      await api.createAgent({
-        name: name.trim(),
-        instructions: instructions.trim(),
-        runtimeId,
-      });
-      setName("");
-      setInstructions("");
+      if (draft.mode === "create") {
+        await api.createAgent({
+          name,
+          instructions: draft.instructions.trim(),
+          runtimeId: draft.runtimeId,
+        });
+      } else if (draft.agentId) {
+        await api.patchAgent(draft.agentId, {
+          name,
+          instructions: draft.instructions.trim(),
+          runtimeId: draft.runtimeId,
+        });
+      }
+      setDraft(null);
       await reload();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "创建失败");
+      setDrawerError(err instanceof Error ? err.message : "保存失败");
     } finally {
       setBusy(false);
     }
   };
 
-  const onSave = async () => {
-    if (!editing) return;
+  const onDelete = async () => {
+    if (!draft?.agentId || draft.savedName === QA_AGENT_NAME) return;
+    const named = `删除「${draft.savedName}」后不会再出现在「交给」里，也不会再认领新任务。已经做过的工作和评论还在。正在跑的这一次让它跑完。可以恢复。`;
+    if (!window.confirm(named)) return;
     setBusy(true);
-    setError(null);
+    setDrawerError(null);
     try {
-      await api.patchAgent(editing.id, {
-        name: editing.name.trim(),
-        instructions: editing.instructions,
-        runtimeId: editing.runtimeId,
-      });
-      setEditing(null);
+      await api.patchAgent(draft.agentId, { archived: true });
+      setDraft(null);
       await reload();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "保存失败");
+      setDrawerError(err instanceof Error ? err.message : "删除失败");
     } finally {
       setBusy(false);
     }
   };
 
-  const onArchive = async (agent: AgentDto, archived: boolean) => {
+  const onRestore = async (agent: AgentDto) => {
     setBusy(true);
-    setError(null);
+    setPageError(null);
     try {
-      await api.patchAgent(agent.id, { archived });
-      if (editing?.id === agent.id) setEditing(null);
+      await api.patchAgent(agent.id, { archived: false });
       await reload();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "更新失败");
+      setPageError(err instanceof Error ? err.message : "恢复失败");
     } finally {
       setBusy(false);
     }
   };
+
+  const active = agents.filter((agent) => !agent.archived);
+  const archived = agents.filter((agent) => agent.archived);
+  const runtimeById = new Map(runtimes.map((runtime) => [runtime.id, runtime]));
 
   return (
     <>
-      <MainHeader items={[{ label: UI_COPY.agents }]} />
+      <MainHeader
+        items={[{ label: UI_COPY.agents }]}
+        trailing={
+          !loading && runtimes.length > 0 ? (
+            <BezelButton
+              type="button"
+              color="slate"
+              size="sm"
+              label="新建"
+              disabled={busy}
+              onClick={openCreate}
+            />
+          ) : null
+        }
+      />
       <div className="page-body agents-page">
-        <section className="settings-block">
-          <h2 className="settings-title">{UI_COPY.runtimes}</h2>
-          {loading ? <p className="page-lead">加载中…</p> : null}
-          {!loading && runtimes.length === 0 ? (
-            <div className="page-lead">
-              <p>还没有本机运行时。运行时和智能体所有账号共用。在这台机器上依次执行：</p>
-              <code className="command-line">
-                goosefs-agent login --server {origin}
-              </code>
-              <code className="command-line">goosefs-agent start</code>
-            </div>
-          ) : null}
-          <ul className="runtime-list">
-            {runtimes.map((runtime) => (
-              <li key={runtime.id} className="runtime-row">
-                <div className="runtime-row-main">
-                  <strong>{runtime.deviceName}</strong>
-                  <span>{runtime.name}</span>
-                  <span className="runtime-version">{runtime.version}</span>
-                </div>
-                <div className="runtime-row-meta">
-                  <StatusBadge
-                    size="sm"
-                    color={runtime.status === "online" ? "success" : "zinc"}
-                    label={runtime.status === "online" ? "在线" : "离线"}
-                  />
-                  <span>最后心跳 {formatSeen(runtime.lastSeenAt)}</span>
-                </div>
-              </li>
-            ))}
-          </ul>
-        </section>
-
-        <section className="settings-block">
-          <h2 className="settings-title">{UI_COPY.agents}</h2>
-          {runtimes.length > 0 ? (
-            <form className="agent-form" onSubmit={(event) => void onCreate(event)}>
-              <DefaultInput
-                headerLabel="名字"
-                showHeaderLabel
-                size="md"
-                value={name}
-                onChange={(event) => setName(event.target.value)}
-                placeholder="名字"
-                maxLength={80}
-                disabled={busy}
+        <div className="agents-scroll">
+          <div className="agents-column">
+            {loading ? <p className="page-lead">加载中…</p> : null}
+            {pageError ? (
+              <Alert
+                status="error"
+                variant="outline"
+                size="sm"
+                title={pageError}
+                showClose={false}
               />
-              <TextArea
-                headerLabel="行为说明"
-                showHeaderLabel
-                value={instructions}
-                onChange={(event) => setInstructions(event.target.value)}
-                placeholder="认领任务时会交给命令行"
-                rows={3}
-                disabled={busy}
-              />
-              <label className="agent-runtime-pick">
-                <span>运行时</span>
-                <select
-                  value={runtimeId}
-                  onChange={(event) => setRuntimeId(event.target.value)}
-                  disabled={busy}
-                >
+            ) : null}
+            {!loading && !pageError && runtimes.length === 0 ? (
+              <div className="agent-setup">
+                <p>还没有本机运行时。运行时和智能体所有账号共用。在这台机器上依次执行：</p>
+                <code className="command-line">
+                  goosefs-agent login --server {origin}
+                </code>
+                <code className="command-line">goosefs-agent start</code>
+              </div>
+            ) : null}
+            {!loading && runtimes.length > 0 ? (
+              <>
+                <div className="agent-runtime-strip" aria-label={UI_COPY.runtimes}>
                   {runtimes.map((runtime) => (
-                    <option key={runtime.id} value={runtime.id}>
-                      {runtime.deviceName} · {runtime.name}
-                      {runtime.status === "online" ? "" : "（离线）"}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <BezelButton
-                type="submit"
-                color="slate"
-                label="新建"
-                isLoading={busy}
-                disabled={busy || !name.trim() || !runtimeId}
-              />
-            </form>
-          ) : null}
-          {error ? (
-            <Alert status="error" variant="outline" size="sm" title={error} showClose={false} />
-          ) : null}
-          <ul className="agent-list">
-            {agents.map((agent) => {
-              const runtime = runtimes.find((item) => item.id === agent.runtimeId);
-              const isEditing = editing?.id === agent.id;
-              return (
-                <li key={agent.id} className="agent-row">
-                  {isEditing && editing ? (
-                    <div className="agent-form">
-                      <DefaultInput
-                        headerLabel="名字"
-                        showHeaderLabel
-                        size="md"
-                        value={editing.name}
-                        onChange={(event) =>
-                          setEditing({ ...editing, name: event.target.value })
-                        }
-                        maxLength={80}
+                    <span
+                      key={runtime.id}
+                      className="agent-runtime-chip"
+                      role="status"
+                      aria-label={
+                        runtime.status === "online"
+                          ? `${runtime.deviceName} ${runtime.name} 在线`
+                          : `${runtime.deviceName} ${runtime.name} 离线`
+                      }
+                    >
+                      <span
+                        className={`agent-status-dot${runtime.status === "online" ? " is-online" : ""}`}
+                        aria-hidden
                       />
-                      <TextArea
-                        headerLabel="行为说明"
-                        showHeaderLabel
-                        value={editing.instructions}
-                        onChange={(event) =>
-                          setEditing({
-                            ...editing,
-                            instructions: event.target.value,
-                          })
-                        }
-                        rows={3}
-                      />
-                      <select
-                        value={editing.runtimeId}
-                        onChange={(event) =>
-                          setEditing({ ...editing, runtimeId: event.target.value })
-                        }
-                      >
-                        {runtimes.map((item) => (
-                          <option key={item.id} value={item.id}>
-                            {item.deviceName} · {item.name}
-                          </option>
-                        ))}
-                      </select>
-                      <div className="agent-row-actions">
-                        <BezelButton
-                          type="button"
-                          color="slate"
-                          size="sm"
-                          label="保存"
-                          disabled={busy || !editing.name.trim()}
-                          onClick={() => void onSave()}
-                        />
-                        <FlatButton
-                          type="button"
-                          color="neutral"
-                          size="sm"
-                          label="取消"
-                          onClick={() => setEditing(null)}
-                        />
-                      </div>
-                    </div>
-                  ) : (
-                    <>
-                      <div className="runtime-row-main">
-                        <strong>{agent.name}</strong>
-                        {agent.archived ? (
-                          <StatusBadge size="sm" color="zinc" label="已归档" />
-                        ) : null}
-                        <span>{runtime ? `${runtime.deviceName} · ${runtime.name}` : "运行时已不在"}</span>
-                      </div>
-                      {agent.instructions ? (
-                        <p className="agent-instructions">{agent.instructions}</p>
+                      <span className="agent-runtime-chip-name">{runtime.deviceName}</span>
+                      <span className="agent-runtime-chip-cli">{runtime.name}</span>
+                      {runtime.status === "offline" ? (
+                        <span className="agent-runtime-chip-meta">
+                          {runtime.version} · 最后心跳 {formatSeen(runtime.lastSeenAt)}
+                        </span>
                       ) : null}
-                      <div className="agent-row-actions">
-                        {!agent.archived ? (
-                          <FlatButton
-                            type="button"
-                            color="neutral"
-                            size="sm"
-                            label="编辑"
-                            disabled={busy}
-                            onClick={() => setEditing(agent)}
-                          />
-                        ) : null}
-                        <FlatButton
-                          type="button"
-                          color="neutral"
-                          size="sm"
-                          label={agent.archived ? "恢复" : "归档"}
-                          disabled={busy}
-                          onClick={() => void onArchive(agent, !agent.archived)}
+                    </span>
+                  ))}
+                </div>
+                {active.length === 0 ? (
+                  <p className="page-lead">还没有智能体</p>
+                ) : (
+                  <ul className="agent-cards">
+                    {active.map((agent) => (
+                      <li key={agent.id}>
+                        <AgentCard
+                          agent={agent}
+                          runtime={runtimeById.get(agent.runtimeId)}
+                          onOpen={() => openEdit(agent)}
                         />
-                      </div>
-                    </>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        </section>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {archived.length > 0 ? (
+                  <section className="agent-archived">
+                    <button
+                      type="button"
+                      className="agent-archived-toggle"
+                      aria-expanded={archivedOpen}
+                      onClick={() => setArchivedOpen((open) => !open)}
+                    >
+                      <ChevronDown
+                        size={16}
+                        aria-hidden
+                        className={archivedOpen ? undefined : "is-collapsed"}
+                      />
+                      已删除 {archived.length}
+                    </button>
+                    {archivedOpen ? (
+                      <ul className="agent-cards">
+                        {archived.map((agent) => (
+                          <li key={agent.id}>
+                            <AgentCard
+                              agent={agent}
+                              runtime={runtimeById.get(agent.runtimeId)}
+                              archived
+                              busy={busy}
+                              onRestore={() => void onRestore(agent)}
+                            />
+                          </li>
+                        ))}
+                      </ul>
+                    ) : null}
+                  </section>
+                ) : null}
+              </>
+            ) : null}
+          </div>
+        </div>
+        {draft ? (
+          <AgentDrawer
+            draft={draft}
+            runtimes={runtimes}
+            busy={busy}
+            error={drawerError}
+            onChange={(patch) => {
+              setDraft((current) => (current ? { ...current, ...patch } : current));
+              if (drawerError) setDrawerError(null);
+            }}
+            onClose={() => {
+              if (busy) return;
+              setDraft(null);
+              setDrawerError(null);
+            }}
+            onSubmit={() => void onSubmit()}
+            onDelete={() => void onDelete()}
+          />
+        ) : null}
       </div>
     </>
+  );
+}
+
+function AgentCard({
+  agent,
+  runtime,
+  archived = false,
+  busy = false,
+  onOpen,
+  onRestore,
+}: {
+  agent: AgentDto;
+  runtime: RuntimeDto | undefined;
+  archived?: boolean;
+  busy?: boolean;
+  onOpen?: () => void;
+  onRestore?: () => void;
+}) {
+  const online = runtime?.status === "online";
+  const body = (
+    <>
+      <span className="agent-card-icon" aria-hidden>
+        <Bot size={16} />
+      </span>
+      <span className="agent-card-main">
+        <span className="agent-card-title-row">
+          <span className="agent-card-name">{agent.name}</span>
+          {agent.name === QA_AGENT_NAME ? (
+            <StatusBadge size="sm" color="zinc" label="答疑" />
+          ) : null}
+        </span>
+        {agent.instructions.trim() ? (
+          <span className="agent-card-instructions">{agent.instructions}</span>
+        ) : null}
+        <span className="agent-card-acp">{acpLine(agent.acpConnectionCount, agent.acpSessionId)}</span>
+      </span>
+    </>
+  );
+
+  if (archived) {
+    return (
+      <div className="agent-card is-archived">
+        {body}
+        <LinkButton
+          type="button"
+          color="slate"
+          size="sm"
+          disabled={busy}
+          onClick={onRestore}
+        >
+          恢复
+        </LinkButton>
+      </div>
+    );
+  }
+
+  return (
+    <button type="button" className="agent-card" onClick={onOpen}>
+      {body}
+      <span className="agent-card-side">
+        <span
+          className={`agent-status-dot${online ? " is-online" : ""}`}
+          aria-hidden
+        />
+        {runtime ? (
+          <>
+            <span className="agent-card-device">{runtime.deviceName}</span>
+            <span className="agent-card-cli">· {runtime.name}</span>
+          </>
+        ) : (
+          <span>运行时已不在</span>
+        )}
+      </span>
+    </button>
+  );
+}
+
+function AgentDrawer({
+  draft,
+  runtimes,
+  busy,
+  error,
+  onChange,
+  onClose,
+  onSubmit,
+  onDelete,
+}: {
+  draft: Draft;
+  runtimes: RuntimeDto[];
+  busy: boolean;
+  error: string | null;
+  onChange: (patch: Partial<Pick<Draft, "name" | "instructions" | "runtimeId">>) => void;
+  onClose: () => void;
+  onSubmit: () => void;
+  onDelete: () => void;
+}) {
+  const isCreate = draft.mode === "create";
+  const locked = !isCreate && draft.savedName === QA_AGENT_NAME;
+  const heading = isCreate
+    ? "新建智能体"
+    : draft.name.trim() || draft.savedName || "智能体";
+
+  return (
+    <aside className="task-drawer" aria-label={heading}>
+      <header className="task-drawer-header">
+        <h2 className="task-drawer-heading">{heading}</h2>
+        <div className="task-drawer-header-actions">
+          {!isCreate && !locked ? (
+            <LinkButton
+              type="button"
+              color="danger"
+              size="sm"
+              iconOnly
+              showLeftIcon
+              leftIcon={<Trash2 size={16} />}
+              aria-label="删除"
+              title="删除"
+              disabled={busy}
+              onClick={onDelete}
+            />
+          ) : null}
+          <LinkButton
+            type="button"
+            color="slate"
+            size="sm"
+            iconOnly
+            showLeftIcon
+            leftIcon={<X size={16} />}
+            aria-label="关闭"
+            disabled={busy}
+            onClick={onClose}
+          />
+        </div>
+      </header>
+      <div className="task-drawer-body">
+        <DefaultInput
+          headerLabel="名字"
+          showHeaderLabel
+          size="md"
+          value={draft.name}
+          maxLength={80}
+          placeholder="名字"
+          error={Boolean(error && !draft.name.trim())}
+          aria-invalid={Boolean(error && !draft.name.trim())}
+          disabled={busy}
+          onChange={(event) => onChange({ name: event.target.value })}
+        />
+        {locked ? (
+          <p className="agent-locked-note">答疑使用这个智能体，不能删除。</p>
+        ) : null}
+        {!isCreate ? (
+          <p className="agent-acp-note">
+            {(draft.acpConnectionCount ?? 0) > 0
+              ? `ACP ${draft.acpConnectionCount} 路`
+              : "ACP 未连接"}
+            {draft.acpSessionId ? `，会话 ${draft.acpSessionId}` : ""}
+          </p>
+        ) : null}
+        <TextArea
+          headerLabel="行为说明"
+          showHeaderLabel
+          value={draft.instructions}
+          placeholder="认领任务时会交给命令行"
+          rows={4}
+          disabled={busy}
+          onChange={(event) => onChange({ instructions: event.target.value })}
+        />
+        <div className="agent-runtime-field">
+          <span className="agent-field-label" id="agent-runtime-label">
+            运行时
+          </span>
+          <div
+            className="agent-runtime-choices"
+            role="radiogroup"
+            aria-labelledby="agent-runtime-label"
+          >
+            {runtimes.map((runtime) => {
+              const selected = runtime.id === draft.runtimeId;
+              return (
+                <label
+                  key={runtime.id}
+                  className={`agent-runtime-choice${selected ? " is-selected" : ""}`}
+                >
+                  <input
+                    type="radio"
+                    name="agent-runtime"
+                    value={runtime.id}
+                    checked={selected}
+                    disabled={busy}
+                    onChange={() => onChange({ runtimeId: runtime.id })}
+                  />
+                  <span
+                    className={`agent-status-dot${runtime.status === "online" ? " is-online" : ""}`}
+                    aria-hidden
+                  />
+                  <span className="agent-runtime-choice-name">{runtime.deviceName}</span>
+                  <span className="agent-runtime-choice-cli">{runtime.name}</span>
+                  <span className="agent-runtime-choice-status">
+                    {runtime.status === "online" ? "在线" : "离线"}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+      <footer className="task-drawer-footer">
+        {error ? (
+          <Alert status="error" variant="outline" size="sm" title={error} showClose={false} />
+        ) : null}
+        <BezelButton
+          type="button"
+          color="slate"
+          label={busy ? "提交中…" : UI_COPY.confirm}
+          isLoading={busy}
+          disabled={busy}
+          onClick={onSubmit}
+        />
+      </footer>
+    </aside>
   );
 }

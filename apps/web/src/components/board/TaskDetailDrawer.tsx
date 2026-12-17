@@ -15,6 +15,7 @@ import { api } from "../../api/client";
 import { PriorityIcon } from "../icons/PriorityIcon";
 import { StateIcon } from "../icons/StateIcon";
 import { DateField } from "./DateField";
+import { ancestorChain, descendantCount, SubtaskSection } from "./SubtaskSection";
 import { TaskActivityComments } from "./TaskActivityComments";
 
 export type TaskDraft = {
@@ -34,6 +35,9 @@ type Props = {
   draft: TaskDraft | null;
   columns: BoardColumnDto[];
   labels: LabelDto[];
+  tasks: TaskDto[];
+  onOpenTask: (taskId: string) => void;
+  onCreateSubtask: (title: string) => Promise<void>;
   onClose: () => void;
   onDraftChange: (patch: Partial<TaskDraft>) => void;
   onConfirmCreate: (draft: TaskDraft) => Promise<void>;
@@ -79,6 +83,9 @@ export function TaskDetailDrawer({
   draft,
   columns,
   labels,
+  tasks,
+  onOpenTask,
+  onCreateSubtask,
   onClose,
   onDraftChange,
   onConfirmCreate,
@@ -307,7 +314,12 @@ export function TaskDetailDrawer({
 
   const handleDelete = async () => {
     if (!onDelete || busy) return;
-    if (!window.confirm("确定删除此工作项？此操作不可撤销。")) return;
+    const extra = task ? descendantCount(tasks, task.id) : 0;
+    const message =
+      extra > 0
+        ? `将同时删除 ${extra} 个子任务。确定删除此工作项？此操作不可撤销。`
+        : "确定删除此工作项？此操作不可撤销。";
+    if (!window.confirm(message)) return;
     setBusy(true);
     setError(null);
     try {
@@ -357,6 +369,20 @@ export function TaskDetailDrawer({
       </header>
 
       <div className="task-drawer-body">
+        {!isCreate && task && ancestorChain(tasks, task).length > 0 ? (
+          <nav className="task-drawer-crumb" aria-label="上层工作项">
+            {ancestorChain(tasks, task).map((item, index) => (
+              <span key={item.id} className="task-drawer-crumb-item">
+                {index > 0 ? <span className="breadcrumb-sep">/</span> : null}
+                <button type="button" onClick={() => onOpenTask(item.id)}>
+                  {item.title}
+                </button>
+              </span>
+            ))}
+            <span className="breadcrumb-sep">/</span>
+            <span className="task-drawer-crumb-current">{task.title}</span>
+          </nav>
+        ) : null}
         <DefaultInput
           id={titleInputId}
           size="md"
@@ -546,6 +572,19 @@ export function TaskDetailDrawer({
             </p>
           ) : null}
         </div>
+
+        {!isCreate && task ? (
+          <SubtaskSection
+            parent={task}
+            tasks={tasks}
+            columns={columns}
+            onOpen={onOpenTask}
+            onChangeStatus={(taskId, columnId) => {
+              void patchAndRefresh(taskId, { columnId });
+            }}
+            onCreate={onCreateSubtask}
+          />
+        ) : null}
 
         {!isCreate ? (
           <>

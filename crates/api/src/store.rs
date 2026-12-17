@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -42,6 +42,7 @@ pub struct TaskDto {
     pub id: String,
     pub project_id: String,
     pub parent_id: Option<String>,
+    pub theme_id: String,
     pub column_id: String,
     pub title: String,
     pub description_md: String,
@@ -111,6 +112,7 @@ struct TaskRow {
     id: String,
     project_id: String,
     parent_id: Option<String>,
+    theme_id: String,
     column_id: String,
     title: String,
     description_md: String,
@@ -145,6 +147,7 @@ fn map_task(
         id: row.id.clone(),
         project_id: row.project_id.clone(),
         parent_id: row.parent_id.clone(),
+        theme_id: row.theme_id.clone(),
         column_id: row.column_id.clone(),
         title: row.title.clone(),
         description_md: row.description_md.clone(),
@@ -181,10 +184,11 @@ fn read_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRow> {
         created_at: row.get(13)?,
         updated_at: row.get(14)?,
         agent_id: row.get(15)?,
+        theme_id: row.get::<_, Option<String>>(16)?.unwrap_or_default(),
     })
 }
 
-const TASK_COLS: &str = "id, project_id, parent_id, column_id, title, description_md, priority, start_at, due_at, task_type, depth, sort_order, completed_at, created_at, updated_at, agent_id";
+const TASK_COLS: &str = "id, project_id, parent_id, column_id, title, description_md, priority, start_at, due_at, task_type, depth, sort_order, completed_at, created_at, updated_at, agent_id, theme_id";
 
 fn get_task_row(conn: &Connection, task_id: &str) -> Result<Option<TaskRow>, Fail> {
     conn.query_row(
@@ -318,6 +322,7 @@ pub fn create_project(conn: &Connection, workspace_id: &str, name: &str, slug: O
     if inserted.is_err() {
         return Err(Fail::conflict("项目 slug 已存在"));
     }
+    ensure_default_theme(conn, &id)?;
     get_project(conn, workspace_id, &id)?.ok_or_else(|| Fail::internal("创建后读取失败"))
 }
 
@@ -339,6 +344,259 @@ pub fn archive_project(conn: &Connection, workspace_id: &str, project_id: &str) 
     )
     .map_err(sql_err)?;
     Ok(true)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeDto {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    pub sort_order: i64,
+}
+
+pub fn list_themes(conn: &Connection, project_id: &str) -> Result<Vec<ThemeDto>, Fail> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, is_default, sort_order FROM themes
+             WHERE project_id = ?1 AND deleted_at IS NULL
+             ORDER BY is_default DESC, sort_order ASC, created_at ASC",
+        )
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params![project_id], |row| {
+            Ok(ThemeDto {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                is_default: row.get::<_, i64>(2)? == 1,
+                sort_order: row.get(3)?,
+            })
+        })
+        .map_err(sql_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
+}
+
+pub fn ensure_default_theme(conn: &Connection, project_id: &str) -> Result<String, Fail> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT id FROM themes WHERE project_id = ?1 AND is_default = 1 AND deleted_at IS NULL",
+            params![project_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    let created_at = now_iso();
+    let id = auth::new_id();
+    conn.execute(
+        "INSERT INTO themes (id, project_id, name, is_default, sort_order, created_at, updated_at, deleted_at)
+         VALUES (?1, ?2, '默认', 1, 0, ?3, ?3, NULL)",
+        params![id, project_id, created_at],
+    )
+    .map_err(sql_err)?;
+    Ok(id)
+}
+
+pub fn backfill_themes(conn: &Connection) -> Result<(), Fail> {
+    let mut stmt = conn.prepare("SELECT id FROM projects").map_err(sql_err)?;
+    let ids = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(sql_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql_err)?;
+    for project_id in ids {
+        let theme_id = ensure_default_theme(conn, &project_id)?;
+        conn.execute(
+            "UPDATE tasks SET theme_id = ?1
+             WHERE project_id = ?2 AND deleted_at IS NULL AND (theme_id IS NULL OR theme_id = '')",
+            params![theme_id, project_id],
+        )
+        .map_err(sql_err)?;
+    }
+    Ok(())
+}
+
+fn theme_name_ok(name: &str) -> Result<&str, Fail> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Fail::bad("请填写主题名称"));
+    }
+    if name.chars().count() > 40 {
+        return Err(Fail::bad("主题名称过长"));
+    }
+    if name == "默认" {
+        return Err(Fail::bad("不能使用「默认」作为主题名称"));
+    }
+    Ok(name)
+}
+
+fn theme_name_taken(conn: &Connection, project_id: &str, name: &str, except_id: Option<&str>) -> Result<bool, Fail> {
+    let found: Option<String> = conn
+        .query_row(
+            "SELECT id FROM themes WHERE project_id = ?1 AND name = ?2 AND deleted_at IS NULL",
+            params![project_id, name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    Ok(found.is_some_and(|id| except_id != Some(id.as_str())))
+}
+
+struct ThemeRow {
+    id: String,
+    project_id: String,
+    name: String,
+    is_default: bool,
+    sort_order: i64,
+}
+
+fn get_theme_row(conn: &Connection, theme_id: &str) -> Result<Option<ThemeRow>, Fail> {
+    conn.query_row(
+        "SELECT id, project_id, name, is_default, sort_order FROM themes
+         WHERE id = ?1 AND deleted_at IS NULL",
+        params![theme_id],
+        |row| {
+            Ok(ThemeRow {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                name: row.get(2)?,
+                is_default: row.get::<_, i64>(3)? == 1,
+                sort_order: row.get(4)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(sql_err)
+}
+
+fn theme_display(conn: &Connection, theme_id: &str) -> String {
+    conn.query_row(
+        "SELECT name FROM themes WHERE id = ?1",
+        params![theme_id],
+        |row| row.get(0),
+    )
+    .unwrap_or_else(|_| theme_id.to_string())
+}
+
+fn resolve_theme(conn: &Connection, project_id: &str, theme_id: Option<&str>) -> Result<String, Fail> {
+    let Some(theme_id) = theme_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return ensure_default_theme(conn, project_id);
+    };
+    let theme = get_theme_row(conn, theme_id)?.ok_or_else(|| Fail::bad("主题不存在"))?;
+    if theme.project_id != project_id {
+        return Err(Fail::bad("主题不存在"));
+    }
+    Ok(theme.id)
+}
+
+pub fn create_theme(conn: &Connection, workspace_id: &str, project_id: &str, name: &str) -> Result<ThemeDto, Fail> {
+    if get_project(conn, workspace_id, project_id)?.is_none() {
+        return Err(Fail::not_found("项目不存在"));
+    }
+    let name = theme_name_ok(name)?;
+    if theme_name_taken(conn, project_id, name, None)? {
+        return Err(Fail::bad("主题名称已存在"));
+    }
+    ensure_default_theme(conn, project_id)?;
+    let sort_order: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM themes
+             WHERE project_id = ?1 AND deleted_at IS NULL AND is_default = 0",
+            params![project_id],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    let created_at = now_iso();
+    let id = auth::new_id();
+    conn.execute(
+        "INSERT INTO themes (id, project_id, name, is_default, sort_order, created_at, updated_at, deleted_at)
+         VALUES (?1, ?2, ?3, 0, ?4, ?5, ?5, NULL)",
+        params![id, project_id, name, sort_order, created_at],
+    )
+    .map_err(sql_err)?;
+    Ok(ThemeDto {
+        id,
+        name: name.to_string(),
+        is_default: false,
+        sort_order,
+    })
+}
+
+pub fn rename_theme(conn: &Connection, workspace_id: &str, theme_id: &str, name: &str) -> Result<ThemeDto, Fail> {
+    let theme = get_theme_row(conn, theme_id)?.ok_or_else(|| Fail::not_found("主题不存在"))?;
+    if get_project(conn, workspace_id, &theme.project_id)?.is_none() {
+        return Err(Fail::not_found("主题不存在"));
+    }
+    if theme.is_default {
+        return Err(Fail::bad("不能修改默认主题"));
+    }
+    let name = theme_name_ok(name)?;
+    if theme_name_taken(conn, &theme.project_id, name, Some(&theme.id))? {
+        return Err(Fail::bad("主题名称已存在"));
+    }
+    conn.execute(
+        "UPDATE themes SET name = ?1, updated_at = ?2 WHERE id = ?3",
+        params![name, now_iso(), theme.id],
+    )
+    .map_err(sql_err)?;
+    Ok(ThemeDto {
+        id: theme.id,
+        name: name.to_string(),
+        is_default: false,
+        sort_order: theme.sort_order,
+    })
+}
+
+pub fn delete_theme(conn: &Connection, workspace_id: &str, theme_id: &str, mode: &str) -> Result<(), Fail> {
+    if mode != "move" && mode != "purge" {
+        return Err(Fail::bad("参数错误"));
+    }
+    let theme = get_theme_row(conn, theme_id)?.ok_or_else(|| Fail::not_found("主题不存在"))?;
+    if get_project(conn, workspace_id, &theme.project_id)?.is_none() {
+        return Err(Fail::not_found("主题不存在"));
+    }
+    if theme.is_default {
+        return Err(Fail::bad("不能删除默认主题"));
+    }
+    let mut stmt = conn
+        .prepare("SELECT id FROM tasks WHERE theme_id = ?1 AND deleted_at IS NULL")
+        .map_err(sql_err)?;
+    let task_ids = stmt
+        .query_map(params![theme.id], |row| row.get::<_, String>(0))
+        .map_err(sql_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql_err)?;
+    if mode == "move" {
+        let default_id = ensure_default_theme(conn, &theme.project_id)?;
+        for task_id in &task_ids {
+            conn.execute(
+                "UPDATE tasks SET theme_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![default_id, now_iso(), task_id],
+            )
+            .map_err(sql_err)?;
+            record_activity(
+                conn,
+                task_id,
+                "moved",
+                Some("theme"),
+                Some(&theme.name),
+                Some("默认"),
+                None,
+            )?;
+        }
+    } else {
+        for task_id in &task_ids {
+            soft_delete_task(conn, task_id)?;
+        }
+    }
+    conn.execute(
+        "UPDATE themes SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
+        params![now_iso(), theme.id],
+    )
+    .map_err(sql_err)?;
+    Ok(())
 }
 
 fn slugify(name: &str) -> String {
@@ -425,11 +683,13 @@ pub fn get_board(conn: &Connection, workspace_id: &str, project_id: &str) -> Res
     let columns = list_columns(conn, workspace_id)?;
     let labels = list_labels(conn, workspace_id)?;
     let tasks = load_project_tasks(conn, project_id)?;
+    let themes = list_themes(conn, project_id)?;
     Ok(Some(json!({
         "project": project,
         "columns": columns,
         "tasks": tasks,
         "labels": labels,
+        "themes": themes,
     })))
 }
 
@@ -565,6 +825,7 @@ pub struct CreateTask<'a> {
     pub due_at: Option<&'a str>,
     pub description_md: Option<&'a str>,
     pub agent_id: Option<&'a str>,
+    pub theme_id: Option<&'a str>,
 }
 
 pub fn create_task(
@@ -581,16 +842,19 @@ pub fn create_task(
         return Err(Fail::bad("参数错误"));
     }
     let mut depth = 0i64;
-    if let Some(parent_id) = body.parent_id {
+    let theme_id = if let Some(parent_id) = body.parent_id {
         let parent = get_task_row(conn, parent_id)?.ok_or_else(|| Fail::bad("父任务不存在"))?;
         if parent.project_id != project_id {
             return Err(Fail::bad("父任务不存在"));
         }
-        if parent.depth >= 4 {
-            return Err(Fail::bad("子任务深度不能超过 5 层"));
+        if parent.depth >= 1 {
+            return Err(Fail::bad("只支持一层子任务"));
         }
         depth = parent.depth + 1;
-    }
+        parent.theme_id
+    } else {
+        resolve_theme(conn, project_id, body.theme_id)?
+    };
     let column_id = body.column_id.unwrap_or(default_todo_column_id);
     let column_key = column_key(conn, column_id)?.ok_or_else(|| Fail::bad("看板列不存在"))?;
     assert_due_not_before_start(body.start_at, body.due_at)?;
@@ -612,8 +876,8 @@ pub fn create_task(
     conn.execute(
         "INSERT INTO tasks (
             id, project_id, parent_id, column_id, title, description_md, priority,
-            start_at, due_at, task_type, depth, sort_order, completed_at, created_at, updated_at, deleted_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'human', ?10, ?11, ?12, ?13, ?13, NULL)",
+            start_at, due_at, task_type, depth, sort_order, completed_at, created_at, updated_at, deleted_at, theme_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'human', ?10, ?11, ?12, ?13, ?13, NULL, ?14)",
         params![
             task_id,
             project_id,
@@ -627,7 +891,8 @@ pub fn create_task(
             depth,
             sort_order,
             completed_at,
-            created_at
+            created_at,
+            theme_id
         ],
     )
     .map_err(sql_err)?;
@@ -727,11 +992,13 @@ pub struct MoveTask<'a> {
     pub column_id: Option<&'a str>,
     pub parent_id: Option<Option<&'a str>>,
     pub sort_order: Option<i64>,
+    pub theme_id: Option<&'a str>,
 }
 
 pub fn move_task(conn: &Connection, task_id: &str, body: MoveTask<'_>) -> Result<TaskDto, Fail> {
     let row = get_task_row(conn, task_id)?.ok_or_else(|| Fail::not_found("任务不存在"))?;
     let next_column_id = body.column_id.unwrap_or(row.column_id.as_str()).to_string();
+    let mut next_theme_id = resolve_theme(conn, &row.project_id, body.theme_id.or(Some(row.theme_id.as_str())))?;
     let prev_key = column_key(conn, &row.column_id)?;
     let next_key = column_key(conn, &next_column_id)?.ok_or_else(|| Fail::bad("看板列不存在"))?;
     let (next_parent, next_depth) = if let Some(parent) = body.parent_id {
@@ -739,11 +1006,11 @@ pub fn move_task(conn: &Connection, task_id: &str, body: MoveTask<'_>) -> Result
             None => (None, 0),
             Some(parent_id) => {
                 let parent = get_task_row(conn, parent_id)?.ok_or_else(|| Fail::bad("父任务不存在"))?;
-                if parent.project_id != row.project_id {
+                if parent.project_id != row.project_id || parent.id == row.id {
                     return Err(Fail::bad("父任务不存在"));
                 }
-                if parent.depth >= 4 {
-                    return Err(Fail::bad("子任务深度不能超过 5 层"));
+                if parent.depth >= 1 || task_has_children(conn, &row.id)? {
+                    return Err(Fail::bad("只支持一层子任务"));
                 }
                 let depth = parent.depth + 1;
                 (Some(parent.id), depth)
@@ -752,6 +1019,10 @@ pub fn move_task(conn: &Connection, task_id: &str, body: MoveTask<'_>) -> Result
     } else {
         (row.parent_id.clone(), row.depth)
     };
+    if let Some(parent_id) = next_parent.as_deref() {
+        let parent = get_task_row(conn, parent_id)?.ok_or_else(|| Fail::bad("父任务不存在"))?;
+        next_theme_id = parent.theme_id;
+    }
     let sort_order = body.sort_order.unwrap_or_else(|| {
         if next_column_id != row.column_id {
             next_sort(conn, &row.project_id, &next_column_id).unwrap_or(row.sort_order)
@@ -761,19 +1032,34 @@ pub fn move_task(conn: &Connection, task_id: &str, body: MoveTask<'_>) -> Result
     });
     let completed_at = apply_completed_at(Some(next_key.as_str()), prev_key.as_deref(), row.completed_at.clone());
     conn.execute(
-        "UPDATE tasks SET column_id = ?1, parent_id = ?2, depth = ?3, sort_order = ?4, completed_at = ?5, updated_at = ?6
-         WHERE id = ?7",
+        "UPDATE tasks SET column_id = ?1, parent_id = ?2, depth = ?3, sort_order = ?4, completed_at = ?5, theme_id = ?6, updated_at = ?7
+         WHERE id = ?8",
         params![
             next_column_id,
             next_parent,
             next_depth,
             sort_order,
             completed_at,
+            next_theme_id,
             now_iso(),
             task_id
         ],
     )
     .map_err(sql_err)?;
+    if next_theme_id != row.theme_id {
+        let from_name = theme_display(conn, &row.theme_id);
+        let to_name = theme_display(conn, &next_theme_id);
+        record_activity(
+            conn,
+            task_id,
+            "moved",
+            Some("theme"),
+            Some(&from_name),
+            Some(&to_name),
+            None,
+        )?;
+        retheme_descendants(conn, task_id, &next_theme_id)?;
+    }
     if next_column_id != row.column_id {
         record_activity(
             conn,
@@ -837,6 +1123,7 @@ pub fn patch_task(conn: &Connection, task_id: &str, body: PatchTask<'_>) -> Resu
                 task_id,
                 MoveTask {
                     column_id: Some(column_id),
+                    theme_id: None,
                     parent_id: None,
                     sort_order: None,
                 },
@@ -929,6 +1216,7 @@ pub fn patch_task(conn: &Connection, task_id: &str, body: PatchTask<'_>) -> Resu
                 column_id: None,
                 parent_id: body.parent_id,
                 sort_order: None,
+                theme_id: None,
             },
         )?;
     }
@@ -969,14 +1257,85 @@ pub fn soft_delete_task(conn: &Connection, task_id: &str) -> Result<bool, Fail> 
     if get_task_row(conn, task_id)?.is_none() {
         return Ok(false);
     }
+    let mut ids = descendant_ids(conn, task_id)?;
+    ids.push(task_id.to_string());
     let deleted_at = now_iso();
-    conn.execute(
-        "UPDATE tasks SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
-        params![deleted_at, task_id],
-    )
-    .map_err(sql_err)?;
-    record_activity(conn, task_id, "deleted", None, None, None, None)?;
+    for id in &ids {
+        conn.execute(
+            "UPDATE tasks SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+            params![deleted_at, id],
+        )
+        .map_err(sql_err)?;
+        record_activity(conn, id, "deleted", None, None, None, None)?;
+    }
     Ok(true)
+}
+
+fn task_has_children(conn: &Connection, task_id: &str) -> Result<bool, Fail> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE parent_id = ?1 AND deleted_at IS NULL",
+            params![task_id],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    Ok(count > 0)
+}
+
+fn child_ids(conn: &Connection, parent_id: &str) -> Result<Vec<String>, Fail> {
+    let mut stmt = conn
+        .prepare("SELECT id FROM tasks WHERE parent_id = ?1 AND deleted_at IS NULL")
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params![parent_id], |row| row.get::<_, String>(0))
+        .map_err(sql_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql_err)?;
+    Ok(rows)
+}
+
+fn descendant_ids(conn: &Connection, root_id: &str) -> Result<Vec<String>, Fail> {
+    let mut out = Vec::new();
+    let mut pending = vec![root_id.to_string()];
+    let mut seen = HashSet::from([root_id.to_string()]);
+    while let Some(id) = pending.pop() {
+        for child in child_ids(conn, &id)? {
+            if !seen.insert(child.clone()) {
+                continue;
+            }
+            out.push(child.clone());
+            pending.push(child);
+        }
+    }
+    Ok(out)
+}
+
+fn retheme_descendants(conn: &Connection, root_id: &str, theme_id: &str) -> Result<(), Fail> {
+    for id in descendant_ids(conn, root_id)? {
+        let Some(row) = get_task_row(conn, &id)? else {
+            continue;
+        };
+        if row.theme_id == theme_id {
+            continue;
+        }
+        let from_name = theme_display(conn, &row.theme_id);
+        let to_name = theme_display(conn, theme_id);
+        conn.execute(
+            "UPDATE tasks SET theme_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![theme_id, now_iso(), id],
+        )
+        .map_err(sql_err)?;
+        record_activity(
+            conn,
+            &id,
+            "moved",
+            Some("theme"),
+            Some(&from_name),
+            Some(&to_name),
+            None,
+        )?;
+    }
+    Ok(())
 }
 
 pub fn list_activities(conn: &Connection, task_id: &str, order_desc: bool) -> Result<Vec<ActivityDto>, Fail> {

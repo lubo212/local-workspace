@@ -15,9 +15,11 @@ import type {
   TaskCommentDto,
   TaskDto,
   TaskPriority,
+  ThemeDto,
   WorkspaceDto,
   LabelDto,
   AgentDto,
+  ChatView,
   RuntimeDto,
   DaemonTokenIssued,
   DaemonTokenRow,
@@ -114,6 +116,20 @@ export const api = {
     request<void>(`/api/v1/projects/${projectId}`, { method: "DELETE" }),
   board: (projectId: string) =>
     request<BoardResponse>(`/api/v1/projects/${projectId}/board`),
+  createTheme: (projectId: string, name: string) =>
+    request<ThemeDto>(`/api/v1/projects/${projectId}/themes`, {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }),
+  renameTheme: (themeId: string, name: string) =>
+    request<ThemeDto>(`/api/v1/themes/${themeId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name }),
+    }),
+  deleteTheme: (themeId: string, mode: "move" | "purge") =>
+    request<void>(`/api/v1/themes/${themeId}?mode=${mode}`, {
+      method: "DELETE",
+    }),
   calendar: (projectId: string, from: string, to: string) =>
     request<{ tasks: TaskDto[] }>(
       `/api/v1/projects/${projectId}/calendar?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
@@ -217,6 +233,17 @@ export const api = {
       `/api/v1/tasks/${taskId}/comments/${commentId}/reactions/${encodeURIComponent(emoji)}`,
       { method: "DELETE" },
     ),
+  chat: () => request<ChatView>("/api/v1/chat"),
+  ensureChatAgent: (runtimeId: string) =>
+    request<ChatView>("/api/v1/chat/agent", {
+      method: "POST",
+      body: JSON.stringify({ runtimeId }),
+    }),
+  sendChat: (body: string) =>
+    request<ChatView>("/api/v1/chat/messages", {
+      method: "POST",
+      body: JSON.stringify({ body }),
+    }),
   runtimes: () =>
     request<{ runtimes: RuntimeDto[] }>("/api/v1/runtimes").then(
       (r) => r.runtimes,

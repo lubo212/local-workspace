@@ -17,7 +17,12 @@ export function ViewSwitch({ projectId }: Props) {
       size="sm"
       aria-label="视图切换"
       value={value}
-      onValueChange={(next) => navigate(`/projects/${projectId}/${next}`)}
+      onValueChange={(next) =>
+        navigate({
+          pathname: `/projects/${projectId}/${next}`,
+          search: location.search,
+        })
+      }
       items={[
         {
           value: "board",
