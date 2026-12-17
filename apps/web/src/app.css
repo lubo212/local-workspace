@@ -1079,9 +1079,32 @@ select {
     overflow: hidden;
   }
 
+  .app-shell:has(.chat-page) > nav {
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .app-shell:has(.chat-page) > nav > :not(:first-child) {
+    display: none;
+  }
+
+  .app-shell:has(.chat-page) > nav > :first-child > :last-child {
+    display: none;
+  }
+
+  .app-shell:has(.chat-page) > nav > :first-child > :first-child {
+    padding-block: 0.7rem;
+  }
+
   .app-shell:has(.chat-page) .main-column {
+    flex: 1;
     height: auto;
     min-height: 0;
+    overflow: hidden;
+  }
+
+  .app-shell:has(.chat-page) .qa-thread-footer {
+    padding-bottom: calc(0.85rem + env(safe-area-inset-bottom));
   }
 
   .sidebar,
