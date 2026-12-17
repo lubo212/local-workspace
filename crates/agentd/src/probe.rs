@@ -14,6 +14,7 @@ const ALLOWLIST: &[(&str, &str)] = &[
     ("claude", "claude"),
     ("cursor-agent", "cursor-agent"),
     ("grok", "grok"),
+    ("tcodex", "tcodex"),
 ];
 
 pub fn probe() -> Vec<FoundCli> {
@@ -103,6 +104,9 @@ mod tests {
         let broken = dir.join("claude");
         fs::write(&broken, "#!/bin/sh\nexit 1\n").unwrap();
         fs::set_permissions(&broken, fs::Permissions::from_mode(0o755)).unwrap();
+        let tcodex = dir.join("tcodex");
+        fs::write(&tcodex, "#!/bin/sh\necho @tencent/tcodex 0.1.8\n").unwrap();
+        fs::set_permissions(&tcodex, fs::Permissions::from_mode(0o755)).unwrap();
         let previous = std::env::var_os("PATH");
         std::env::set_var("PATH", &dir);
         let found = probe();
@@ -110,9 +114,11 @@ mod tests {
             Some(value) => std::env::set_var("PATH", value),
             None => std::env::remove_var("PATH"),
         }
-        assert_eq!(found.len(), 1);
+        assert_eq!(found.len(), 2);
         assert_eq!(found[0].provider, "codebuddy");
         assert!(found[0].version.contains("9.9.9"));
+        assert_eq!(found[1].provider, "tcodex");
+        assert!(found[1].version.contains("0.1.8"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
