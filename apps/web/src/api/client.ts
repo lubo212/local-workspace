@@ -24,7 +24,6 @@ import type {
   CatalogEntryBody,
   SkillFile,
   McpConfig,
-  McpConfigSummary,
   RuntimeDto,
   DaemonTokenIssued,
   DaemonTokenRow,
@@ -179,9 +178,9 @@ export const api = {
       body: JSON.stringify({ files }),
     }),
   mcpConfiguration: (id: string, signal: AbortSignal) =>
-    request<McpConfigSummary>(`/api/v1/mcp-servers/${encodeURIComponent(id)}/configuration`, { signal }),
+    request<McpConfig | null>(`/api/v1/mcp-servers/${encodeURIComponent(id)}/configuration`, { signal }),
   saveMcpConfiguration: (id: string, config: McpConfig) =>
-    request<McpConfigSummary>(`/api/v1/mcp-servers/${encodeURIComponent(id)}/configuration`, {
+    request<McpConfig>(`/api/v1/mcp-servers/${encodeURIComponent(id)}/configuration`, {
       method: "PUT",
       body: JSON.stringify(config),
     }),

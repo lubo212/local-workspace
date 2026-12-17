@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import { Alert, BezelButton, LinkButton, TextArea } from "@shadeui/ui";
 import { FolderOpen, Upload } from "lucide-react";
-import type { McpConfig, McpConfigSummary, SkillFile } from "@goosefs/types";
+import type { McpConfig, SkillFile } from "@goosefs/types";
 import { api } from "../api/client";
 
 const MIB = 1024 * 1024;
@@ -368,8 +368,12 @@ export async function readMcpSelection(file: File) {
   return { text, configuration };
 }
 
+function configJson(config: McpConfig | null): string {
+  return config ? JSON.stringify(config, null, 2) : "";
+}
+
 export function McpConfigurationPanel({ id }: { id: string }) {
-  const [summary, setSummary] = useState<McpConfigSummary>();
+  const [config, setConfig] = useState<McpConfig | null>();
   const [draft, setDraft] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
@@ -381,10 +385,10 @@ export function McpConfigurationPanel({ id }: { id: string }) {
     const controller = new AbortController();
     api.mcpConfiguration(id, controller.signal)
       .then((next) => {
-        if (!controller.signal.aborted) setSummary(next);
+        if (!controller.signal.aborted) setConfig(next);
       })
       .catch((err: unknown) => {
-        if (!controller.signal.aborted) setError(err instanceof Error ? err.message : "读取配置状态失败");
+        if (!controller.signal.aborted) setError(err instanceof Error ? err.message : "读取配置失败");
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
@@ -413,7 +417,7 @@ export function McpConfigurationPanel({ id }: { id: string }) {
     setError("");
     setBusy(true);
     try {
-      setSummary(await api.saveMcpConfiguration(id, parseConfig(draft)));
+      setConfig(await api.saveMcpConfiguration(id, parseConfig(draft)));
       setDraft(null);
       setSaved(true);
     } catch (err) {
@@ -427,26 +431,33 @@ export function McpConfigurationPanel({ id }: { id: string }) {
     <section className="catalog-panel" aria-label="MCP 连接配置">
       <header className="catalog-detail-header">
         <h2>MCP 连接配置</h2>
-        {summary && draft === null ? (
-          <LinkButton type="button" size="sm" label={summary.transport ? "替换配置" : "添加配置"} onClick={() => {
+        {config !== undefined && draft === null ? (
+          <LinkButton type="button" size="sm" label={config ? "替换配置" : "添加配置"} onClick={() => {
             setSaved(false);
             setError("");
-            setDraft("");
+            setDraft(configJson(config));
           }} />
         ) : null}
       </header>
-      {loading ? <p className="catalog-description" role="status">正在读取配置状态…</p> : null}
-      {!loading && !summary ? <LinkButton type="button" label="重试" onClick={() => {
+      {loading ? <p className="catalog-description" role="status">正在读取配置…</p> : null}
+      {!loading && config === undefined ? <LinkButton type="button" label="重试" onClick={() => {
         setError("");
         setLoading(true);
         setLoadingAttempt((value) => value + 1);
       }} /> : null}
-      {summary ? (
-        <p className="catalog-description">{summary.transport
-          ? `已配置 · ${summary.transport === "stdio" ? "STDIO" : "HTTP"}`
-          : "尚未配置"}</p>
+      {config === null && draft === null ? <p className="catalog-description">尚未配置</p> : null}
+      {config && draft === null ? (
+        <TextArea
+          headerLabel="连接配置 JSON"
+          showHeaderLabel
+          aria-label="连接配置 JSON"
+          rows={12}
+          value={configJson(config)}
+          readOnly
+          spellCheck={false}
+        />
       ) : null}
-      {summary ? (
+      {config !== undefined ? (
         <div className="catalog-upload">
           <FilePicker label="导入 JSON 配置" accept=".json,application/json" disabled={busy}
             onSelect={(selection) => void importConfig(selection)} />
@@ -469,7 +480,7 @@ export function McpConfigurationPanel({ id }: { id: string }) {
               setError("");
             }}
           />
-          <p className="catalog-description">配置加密保存。替换时请提交完整的新配置。</p>
+          <p className="catalog-description">保存完整的 JSON。</p>
           <div className="catalog-actions">
             <LinkButton type="button" label="取消" disabled={busy} onClick={() => {
               setDraft(null);

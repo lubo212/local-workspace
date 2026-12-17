@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use crate::agents::{self, DaemonAuth};
 use crate::auth::{self, AuthUser};
 use crate::catalog::{self, Catalog, EntryBody};
-use crate::catalog_assets::{self, McpConfig, McpConfigSummary, McpImport, SkillFiles, SkillImport};
+use crate::catalog_assets::{self, McpConfig, McpImport, SkillFiles, SkillImport};
 use crate::db::Db;
 use crate::error::json_error;
 use crate::store::{self, MoveTask, PatchTask};
@@ -1361,16 +1361,16 @@ async fn put_skill_files(
 async fn get_mcp_configuration(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-) -> Result<Json<McpConfigSummary>, crate::Fail> {
+) -> Result<Json<Option<McpConfig>>, crate::Fail> {
     let db = state.db.lock().expect("db");
-    catalog_assets::mcp_summary(&db, &id).map(Json)
+    catalog_assets::mcp_config(&db, &id).map(Json)
 }
 
 async fn put_mcp_configuration(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
     body: Result<Json<McpConfig>, axum::extract::rejection::JsonRejection>,
-) -> Result<Json<McpConfigSummary>, crate::Fail> {
+) -> Result<Json<McpConfig>, crate::Fail> {
     let Json(body) = body.map_err(|_| crate::Fail::bad("请输入有效的 STDIO 或 HTTP 配置"))?;
     let db = state.db.lock().expect("db");
     catalog_assets::replace_mcp_config(&db, &id, &body).map(Json)

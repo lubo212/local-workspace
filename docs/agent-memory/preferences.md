@@ -80,7 +80,7 @@ goosefs-agent stop
 
 「聊天」下方有同级的「Skill 管理」和「MCP 管理」。列表顶部可直接上传 Skill、导入文件夹或导入 MCP 配置，确认后同时保存条目及内容。列表可按名称或描述搜索，每行默认只显示名称，展开后查看描述、复制 ID，或进入详情。详情页按稳定 ID 打开，可编辑和删除。条目保存在默认工作区的 SQLite 中，改名时保留 ID。
 
-Skill 详情可上传文件、导入文件夹或导入 ZIP 格式的 `.zip` / `.skill` 包。Skill 内容保存在 SQLite，包含根目录的 `SKILL.md` 和配套 UTF-8 文本文件，保留相对路径。最多 128 个文件，单文件 1 MiB，合计 8 MiB。导入内容先进入草稿，用户确认保存后生效。MCP 详情可导入或粘贴一个 STDIO 或 Streamable HTTP 连接的 JSON。配置加密写入 SQLite，管理 API 只返回传输类型，替换配置时提交完整的新配置，改名单独保存。备份或迁移 SQLite 时，需同时保管同目录下的 `workbench.sqlite.mcp-key`（写入首份配置时生成）。
+Skill 详情可上传文件、导入文件夹或导入 ZIP 格式的 `.zip` / `.skill` 包。Skill 内容保存在 SQLite，包含根目录的 `SKILL.md` 和配套 UTF-8 文本文件，保留相对路径。最多 128 个文件，单文件 1 MiB，合计 8 MiB。导入内容先进入草稿，用户确认保存后生效。MCP 详情可导入或粘贴一个 STDIO 或 Streamable HTTP 连接的 JSON。配置按完整 JSON 明文写入 SQLite，管理 API 原样返回，替换时提交完整的新配置，改名单独保存。
 
 后续装载由智能体或工作项显式选择。文件在本期保存于工作台，未来可在运行机按 ID 落盘，例如 `~/.goosefs-agent/skills/<skill-id>/SKILL.md` 和 `~/.goosefs-agent/mcp/<mcp-id>/config.json`。
 
