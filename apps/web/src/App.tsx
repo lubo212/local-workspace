@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { lazy, Suspense, type ReactNode } from "react";
 import { Navigate, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { AppShell } from "./layout/AppShell";
 import { useAuth } from "./hooks/useAuth";
@@ -11,6 +11,8 @@ import { SettingsPage } from "./pages/SettingsPage";
 import { AgentsPage } from "./pages/AgentsPage";
 import { LoginPage } from "./pages/LoginPage";
 import { TaskDeepLinkPage } from "./pages/TaskDeepLinkPage";
+
+const ChatPage = lazy(() => import("./pages/ChatPage"));
 
 function ProjectIdRedirect() {
   const { projectId } = useParams();
@@ -61,6 +63,11 @@ export function App() {
                 />
                 <Route path="/tasks/:taskId" element={<TaskDeepLinkPage />} />
                 <Route path="/agents" element={<AgentsPage />} />
+                <Route path="/chat" element={
+                  <Suspense fallback={<p className="chat-notice" role="status">加载聊天…</p>}>
+                    <ChatPage />
+                  </Suspense>
+                } />
                 <Route path="/journal" element={<JournalPage />} />
                 <Route path="/journal/:day" element={<JournalPage />} />
                 <Route path="/settings" element={<SettingsPage />} />

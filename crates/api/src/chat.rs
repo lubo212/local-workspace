@@ -37,6 +37,8 @@ pub struct ChatMessageDto {
     pub role: String,
     pub content: String,
     pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub timeline: Vec<ChatEventDto>,
 }
@@ -49,7 +51,16 @@ pub struct ChatView {
     pub agent: Option<ChatAgentDto>,
     pub messages: Vec<ChatMessageDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<ChatRunDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub timeline: Option<Vec<ChatEventDto>>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatRunDto {
+    pub id: String,
+    pub started_at: String,
 }
 
 fn sql_err(err: rusqlite::Error) -> Fail {
@@ -128,7 +139,8 @@ fn bind_named_agent(conn: &Connection) -> Result<Option<NamedAgent>, Fail> {
     }
     let now = now_iso();
     conn.execute(
-        "UPDATE chat_sessions SET agent_id = ?1, updated_at = ?2 WHERE id = ?3",
+        "UPDATE chat_sessions SET agent_id = ?1, updated_at = ?2
+         WHERE id = ?3 AND agent_id IS NOT ?1",
         params![agent.id, now, SESSION_ID],
     )
     .map_err(sql_err)?;
@@ -144,12 +156,14 @@ pub fn view(conn: &Connection) -> Result<ChatView, Fail> {
             |row| row.get(0),
         )
         .map_err(sql_err)?;
-    let events = load_events(conn)?;
+    let run = if phase == "running" { running_run(conn)? } else { None };
+    let events = load_events(conn, run.as_ref().map(|run| run.id.as_str()))?;
     let mut stmt = conn
         .prepare(
-            "SELECT id, role, content, created_at, run_id FROM chat_messages
-             WHERE session_id = ?1
-             ORDER BY created_at ASC, rowid ASC",
+            "SELECT m.id, m.role, m.content, m.created_at, m.run_id
+             FROM chat_messages m LEFT JOIN chat_runs r ON r.id = m.run_id
+             WHERE m.session_id = ?1
+             ORDER BY COALESCE(r.started_at, m.created_at), m.rowid",
         )
         .map_err(sql_err)?;
     let messages = stmt
@@ -165,20 +179,14 @@ pub fn view(conn: &Connection) -> Result<ChatView, Fail> {
                 role: row.get(1)?,
                 content: row.get(2)?,
                 created_at: row.get(3)?,
+                run_id,
                 timeline,
             })
         })
         .map_err(sql_err)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(sql_err)?;
-    let timeline = if phase == "running" {
-        running_run_id(conn)?
-            .as_ref()
-            .and_then(|id| events.get(id))
-            .cloned()
-    } else {
-        None
-    };
+    let timeline = run.as_ref().and_then(|run| events.get(&run.id)).cloned();
     Ok(ChatView {
         id: SESSION_ID.to_string(),
         phase,
@@ -189,6 +197,7 @@ pub fn view(conn: &Connection) -> Result<ChatView, Fail> {
             runtime_status: agent.runtime_status,
         }),
         messages,
+        run,
         timeline,
     })
 }
@@ -201,29 +210,35 @@ fn process_events(items: &[ChatEventDto]) -> Vec<ChatEventDto> {
         .collect()
 }
 
-fn running_run_id(conn: &Connection) -> Result<Option<String>, Fail> {
+fn running_run(conn: &Connection) -> Result<Option<ChatRunDto>, Fail> {
     conn.query_row(
-        "SELECT id FROM chat_runs
+        "SELECT id, started_at FROM chat_runs
          WHERE session_id = ?1 AND status = 'running'
          ORDER BY started_at DESC
          LIMIT 1",
         params![SESSION_ID],
-        |row| row.get(0),
+        |row| Ok(ChatRunDto { id: row.get(0)?, started_at: row.get(1)? }),
     )
     .optional()
     .map_err(sql_err)
 }
 
-fn load_events(conn: &Connection) -> Result<std::collections::HashMap<String, Vec<ChatEventDto>>, Fail> {
+fn load_events(
+    conn: &Connection,
+    active_run: Option<&str>,
+) -> Result<std::collections::HashMap<String, Vec<ChatEventDto>>, Fail> {
     let mut stmt = conn
         .prepare(
-            "SELECT run_id, seq, kind, tool, content FROM chat_events
+            "SELECT run_id, seq, kind,
+                    CASE WHEN kind = 'text' AND run_id IS NOT ?2 THEN NULL ELSE tool END,
+                    CASE WHEN kind = 'text' AND run_id IS NOT ?2 THEN '' ELSE content END
+             FROM chat_events
              WHERE session_id = ?1
-             ORDER BY seq ASC",
+             ORDER BY run_id, seq",
         )
         .map_err(sql_err)?;
     let rows = stmt
-        .query_map(params![SESSION_ID], |row| {
+        .query_map(params![SESSION_ID, active_run], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 ChatEventDto {
@@ -234,12 +249,20 @@ fn load_events(conn: &Connection) -> Result<std::collections::HashMap<String, Ve
                 },
             ))
         })
-        .map_err(sql_err)?
-        .collect::<Result<Vec<_>, _>>()
         .map_err(sql_err)?;
     let mut grouped = std::collections::HashMap::new();
-    for (run_id, event) in rows {
-        grouped.entry(run_id).or_insert_with(Vec::new).push(event);
+    for row in rows {
+        let (run_id, event) = row.map_err(sql_err)?;
+        let items = grouped.entry(run_id).or_insert_with(Vec::<ChatEventDto>::new);
+        if let Some(last) = items.last_mut().filter(|last|
+            last.kind == event.kind
+                && matches!(event.kind.as_str(), "text" | "thinking")
+                && last.content.len() + event.content.len() <= 8000
+        ) {
+            last.content.push_str(&event.content);
+        } else {
+            items.push(event);
+        }
     }
     Ok(grouped)
 }
@@ -258,38 +281,37 @@ pub fn send(conn: &Connection, body: &str) -> Result<ChatView, Fail> {
     if body.is_empty() || body.chars().count() > 8000 {
         return Err(Fail::bad("内容无效"));
     }
-    let agent = bind_named_agent(conn)?.ok_or_else(|| Fail::bad("还没有名为「聊天框」的智能体"))?;
+    let tx = conn.unchecked_transaction().map_err(sql_err)?;
+    ensure_session(&tx)?;
+    let phase: String = tx.query_row(
+        "SELECT phase FROM chat_sessions WHERE id = ?1",
+        params![SESSION_ID],
+        |row| row.get(0),
+    ).map_err(sql_err)?;
+    if phase != "idle" {
+        return Err(Fail::conflict("请等上一轮回复结束后再发送"));
+    }
+    let agent = bind_named_agent(&tx)?.ok_or_else(|| Fail::bad("还没有名为「聊天框」的智能体"))?;
     if agent.runtime_status != "online" {
         return Err(Fail::bad("运行时不在线"));
     }
     let now = now_iso();
-    conn.execute(
+    tx.execute(
         "INSERT INTO chat_messages (id, session_id, role, content, created_at)
          VALUES (?1, ?2, 'user', ?3, ?4)",
         params![auth::new_id(), SESSION_ID, body, now],
     )
     .map_err(sql_err)?;
-    let existing: Option<String> = conn
-        .query_row(
-            "SELECT follow_up FROM chat_sessions WHERE id = ?1",
-            params![SESSION_ID],
-            |row| row.get(0),
-        )
-        .map_err(sql_err)?;
-    let next = match existing.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
-        Some(prev) => format!("{prev}\n\n{body}"),
-        None => body.to_string(),
-    };
-    conn.execute(
+    tx.execute(
         "UPDATE chat_sessions
-         SET follow_up = ?1,
-             phase = CASE WHEN phase = 'running' THEN phase ELSE 'waiting' END,
-             updated_at = ?2
+         SET follow_up = ?1, phase = 'waiting', updated_at = ?2
          WHERE id = ?3",
-        params![next, now, SESSION_ID],
+        params![body, now, SESSION_ID],
     )
     .map_err(sql_err)?;
-    view(conn)
+    let next = view(&tx)?;
+    tx.commit().map_err(sql_err)?;
+    Ok(next)
 }
 
 pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result<Option<ClaimedTask>, Fail> {
@@ -324,36 +346,13 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
     }
     let stored: Option<String> = conn
         .query_row(
-            "SELECT cli_session_id FROM chat_sessions WHERE id = ?1",
-            params![SESSION_ID],
+            "SELECT acp_session_id FROM agents WHERE id = ?1",
+            params![agent_id],
             |row| row.get(0),
         )
         .map_err(sql_err)?;
-    let had_session = stored.as_deref().map(str::trim).is_some_and(|value| !value.is_empty());
-    let session_id = if had_session {
-        stored.unwrap_or_default().trim().to_string()
-    } else {
-        let id = auth::new_id();
-        conn.execute(
-            "UPDATE chat_sessions SET cli_session_id = ?1 WHERE id = ?2",
-            params![id, SESSION_ID],
-        )
-        .map_err(sql_err)?;
-        id
-    };
-    let resume: bool = if had_session {
-        conn.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM chat_runs
-                WHERE session_id = ?1 AND finished_at IS NOT NULL
-             )",
-            params![SESSION_ID],
-            |row| row.get(0),
-        )
-        .map_err(sql_err)?
-    } else {
-        false
-    };
+    let session_id = stored.unwrap_or_default().trim().to_string();
+    let resume = !session_id.is_empty();
     let now = now_iso();
     let run_id = auth::new_id();
     conn.execute(
@@ -395,6 +394,8 @@ pub fn finish_if_chat(
     if task_id != SESSION_ID {
         return Ok(false);
     }
+    let tx = conn.unchecked_transaction().map_err(sql_err)?;
+    let conn = &tx;
     let row: Option<(String, String, Option<String>)> = conn
         .query_row(
             "SELECT status, daemon_token_id, finished_at FROM chat_runs WHERE id = ?1 AND session_id = ?2",
@@ -454,6 +455,7 @@ pub fn finish_if_chat(
         params![phase, now, SESSION_ID],
     )
     .map_err(sql_err)?;
+    tx.commit().map_err(sql_err)?;
     Ok(true)
 }
 
@@ -494,6 +496,7 @@ pub fn append_events(
     if status != "running" {
         return Err(Fail::bad("这次运行已经结束"));
     }
+    let tx = conn.unchecked_transaction().map_err(sql_err)?;
     let now = now_iso();
     for event in events {
         if event.seq < 0 {
@@ -509,14 +512,17 @@ pub fn append_events(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(|value| clip_chars(value, 80));
-        let content = clip_chars(event.content.trim(), 8000);
+        let content = match kind {
+            "text" | "thinking" => clip_chars(&event.content, 8000),
+            _ => clip_chars(event.content.trim(), 8000),
+        };
         let input_json = event
             .input_json
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(|value| clip_chars(value, 4000));
-        conn.execute(
+        tx.execute(
             "INSERT OR IGNORE INTO chat_events (
                 id, session_id, run_id, seq, kind, tool, content, input_json, created_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -534,6 +540,7 @@ pub fn append_events(
         )
         .map_err(sql_err)?;
     }
+    tx.commit().map_err(sql_err)?;
     Ok(())
 }
 
@@ -638,24 +645,29 @@ mod tests {
         .unwrap();
 
         send(conn, "第一句").unwrap();
+        assert_eq!(send(conn, "等待时发送").unwrap_err().code, "conflict");
         let claimed = agents::claim(conn, &auth, "machine-1").unwrap().unwrap();
         assert_eq!(claimed.kind, "chat");
         assert_eq!(claimed.task_id, SESSION_ID);
         assert_ne!(claimed.task_id, board.id);
         assert!(!claimed.resume);
-        assert!(!claimed.session_id.is_empty());
         assert_eq!(claimed.prompt, "第一句");
+        assert!(claimed.session_id.is_empty());
+        let agent_id = created.agent.as_ref().unwrap().id.clone();
+        agents::record_acp(conn, &db.workspace_id, &agent_id, Some("sess-chat"), 0).unwrap();
 
-        send(conn, "第二句").unwrap();
+        assert_eq!(send(conn, "运行时发送").unwrap_err().code, "conflict");
+        assert_eq!(view(conn).unwrap().messages.len(), 1);
         let board_claim = agents::claim(conn, &auth, "machine-1").unwrap().unwrap();
         assert_eq!(board_claim.kind, "board");
         assert_eq!(board_claim.task_id, board.id);
 
         agents::finish(conn, &auth, &claimed.task_id, &claimed.run_id, true, "回答第一句").unwrap();
+        send(conn, "第二句").unwrap();
         let next = agents::claim(conn, &auth, "machine-1").unwrap().unwrap();
         assert_eq!(next.kind, "chat");
         assert!(next.resume);
-        assert_eq!(next.session_id, claimed.session_id);
+        assert_eq!(next.session_id, "sess-chat");
         assert_eq!(next.prompt, "第二句");
         agents::finish(conn, &auth, &next.task_id, &next.run_id, true, "").unwrap();
 
@@ -713,28 +725,37 @@ mod tests {
                     seq: 3,
                     kind: "text".into(),
                     tool: None,
-                    content: "过程中的句子".into(),
+                    content: "过程中的句子\n".into(),
+                    input_json: None,
+                },
+                ChatEventInput {
+                    seq: 4,
+                    kind: "text".into(),
+                    tool: None,
+                    content: "    第二行".into(),
                     input_json: None,
                 },
             ],
         )
         .unwrap();
         let live = view(conn).unwrap();
+        assert_eq!(live.run.unwrap().id, claimed.run_id);
         let timeline = live.timeline.expect("进行中要带过程");
         assert_eq!(timeline.len(), 3);
         assert_eq!(timeline[0].kind, "thinking");
-        assert_eq!(timeline[2].content, "过程中的句子");
+        assert_eq!(timeline[2].content, "过程中的句子\n    第二行");
         agents::finish(conn, &auth, &claimed.task_id, &claimed.run_id, true, "最终回答").unwrap();
         let done = view(conn).unwrap();
         assert!(done.timeline.is_none());
         let reply = done.messages.iter().find(|message| message.role == "assistant").unwrap();
         assert_eq!(reply.content, "最终回答");
+        assert_eq!(reply.run_id.as_deref(), Some(claimed.run_id.as_str()));
         assert_eq!(reply.timeline.len(), 2);
         assert!(reply.timeline.iter().all(|event| event.kind != "text"));
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM chat_events WHERE run_id = ?1", params![claimed.run_id], |row| row.get(0))
             .unwrap();
-        assert_eq!(count, 3);
+        assert_eq!(count, 4);
     }
 
     #[test]

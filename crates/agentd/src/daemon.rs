@@ -83,11 +83,7 @@ pub fn run(config: Config) -> Result<(), String> {
                         .map(|item| item.path.clone());
                     let work = config::work_root()?;
                     let (ok, summary) = if task.kind == "chat" {
-                        runner::execute_chat(&task, cli.as_deref(), &work, |events| {
-                            if let Err(err) = client.post_chat_events(&task.run_id, events) {
-                                log(&format!("过程上报失败: {err}"));
-                            }
-                        })
+                        run_chat(&config, &client, &task, &work)
                     } else {
                         runner::execute(&task, cli.as_deref(), &work)
                     };
@@ -103,6 +99,77 @@ pub fn run(config: Config) -> Result<(), String> {
             next_claim = Instant::now() + Duration::from_secs(5);
         }
         thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn run_chat(config: &Config, client: &Client, task: &crate::api::ClaimedTask, work: &std::path::Path) -> (bool, String) {
+    if task.provider != "codebuddy" {
+        return (false, "这个运行时还不能执行".into());
+    }
+    let dir = work.join(format!("chat-{}", task.task_id));
+    if let Err(err) = fs::create_dir_all(&dir) {
+        return (false, format!("准备工作目录失败: {err}"));
+    }
+    let prompt = if task.instructions.trim().is_empty() {
+        task.prompt.clone()
+    } else {
+        format!("{}\n\n{}", task.instructions.trim(), task.prompt.trim())
+    };
+    let server = config.server.clone();
+    let token = config.token.clone();
+    let run_id = task.run_id.clone();
+    let mut seq = 0_i64;
+    let session = if task.resume {
+        Some(task.session_id.as_str())
+    } else {
+        None
+    };
+    match crate::acp::run_chat_turn(
+        &task.agent_id,
+        &dir,
+        session,
+        &prompt,
+        Box::new({
+            let server = server.clone();
+            let token = token.clone();
+            move |id, session_id, count| {
+                Client::new(server.clone(), token.clone()).record_acp(id, session_id, count)
+            }
+        }),
+        Box::new(crate::acp::launch_codebuddy),
+        |update| {
+            seq += 1;
+            let event = chat_event(seq, update);
+            if let Err(err) = client.post_chat_events(&run_id, &[event]) {
+                log(&format!("过程上报失败: {err}"));
+            }
+        },
+    ) {
+        Ok(text) => (true, text),
+        Err(err) => (false, err),
+    }
+}
+
+fn chat_event(seq: i64, update: crate::acp::Update) -> crate::api::ChatEventReport {
+    use crate::acp::Update;
+    let (kind, tool, content) = match update {
+        Update::Thought(text) => ("thinking", None, text),
+        Update::Text(text) => ("text", None, text),
+        Update::Tool { title, status } => {
+            let content = if status.is_empty() { title.clone() } else { status };
+            ("tool_use", Some(title), content)
+        }
+        Update::ToolResult { status, output } => {
+            let content = if output.is_empty() { status } else { output };
+            ("tool_result", None, content)
+        }
+    };
+    crate::api::ChatEventReport {
+        seq,
+        kind: kind.to_string(),
+        tool,
+        content,
+        input_json: None,
     }
 }
 

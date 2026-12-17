@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use attach::SessionAttach;
-use link::{Host, Link, Opened, PermissionAnswer, PermissionRequest, Update};
-
+pub use link::Update;
+use link::{Host, Link, Opened, PermissionAnswer, PermissionRequest};
 pub use process::launch_codebuddy;
 
 /// 一个进程里同时最多这么多路 ACP。每个智能体同时只占一路。
@@ -274,6 +274,60 @@ fn join_names(names: &[&str]) -> String {
         "无".into()
     } else {
         names.join("、")
+    }
+}
+
+/// 答疑的一轮。拉起 codebuddy --acp，有旧编号就装回，打完这一句就关掉。编号留在智能体上。
+pub fn run_chat_turn(
+    agent_id: &str,
+    cwd: &Path,
+    session_id: Option<&str>,
+    prompt: &str,
+    record: Recorder,
+    launch: Launcher,
+    report: impl FnMut(Update),
+) -> Result<String, String> {
+    let pool = Pool::new(MAX_CONNECTIONS, record, launch);
+    let mut host = ChatHost {
+        reply: String::new(),
+        report,
+        prompting: false,
+    };
+    let existing = session_id.map(str::trim).filter(|value| !value.is_empty());
+    if let Err(err) = pool.connect(agent_id, cwd, existing, &SessionAttach::default(), &mut host) {
+        if existing.is_none() {
+            return Err(err);
+        }
+        pool.connect(agent_id, cwd, None, &SessionAttach::default(), &mut host)?;
+    }
+    host.prompting = true;
+    let prompted = pool.prompt(agent_id, prompt, &mut host);
+    let reply = std::mem::take(&mut host.reply);
+    pool.close(agent_id)?;
+    prompted?;
+    Ok(reply)
+}
+
+struct ChatHost<F> {
+    reply: String,
+    report: F,
+    prompting: bool,
+}
+
+impl<F: FnMut(Update)> Host for ChatHost<F> {
+    fn on_update(&mut self, update: Update) {
+        // session/load replays conversation history before the live prompt.
+        if !self.prompting {
+            return;
+        }
+        if let Update::Text(text) = &update {
+            self.reply.push_str(text);
+        }
+        (self.report)(update);
+    }
+
+    fn on_permission(&mut self, _request: &PermissionRequest) -> PermissionAnswer {
+        PermissionAnswer::AllowOnce
     }
 }
 
@@ -652,6 +706,77 @@ mod tests {
             .unwrap();
         pool.close("agent-a").unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn chat_turn_loads_the_old_session_and_keeps_the_reply() {
+        let (tx, rx) = mpsc::channel();
+        let (records, record) = recorder();
+        let handle = std::thread::spawn(move || {
+            let mut peer = Peer::new(rx.recv().unwrap());
+            match peer.next() {
+                Incoming::Request { id, method, .. } => {
+                    assert_eq!(method, "initialize");
+                    peer.send(&protocol::response(&id, json!({"protocolVersion": 1})));
+                }
+                other => panic!("expected initialize, got {other:?}"),
+            }
+            match peer.next() {
+                Incoming::Request { id, method, params } => {
+                    assert_eq!(method, "session/load");
+                    assert_eq!(params["sessionId"], "sess-keep");
+                    assert!(params.get("_meta").is_none());
+                    peer.send(&protocol::note(
+                        "session/update",
+                        json!({"sessionId": "sess-keep", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "旧回复"}}}),
+                    ));
+                    peer.send(&protocol::response(&id, json!({})));
+                }
+                other => panic!("expected load, got {other:?}"),
+            }
+            match peer.next() {
+                Incoming::Request { id, method, params } => {
+                    assert_eq!(method, "session/prompt");
+                    assert_eq!(params["prompt"][0]["text"], "你好");
+                    peer.send(&protocol::note(
+                        "session/update",
+                        json!({"sessionId": "sess-keep", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "好的"}}}),
+                    ));
+                    peer.send(&protocol::response(&id, json!({"stopReason": "end_turn"})));
+                }
+                other => panic!("expected prompt, got {other:?}"),
+            }
+            match peer.next() {
+                Incoming::Note { method, params } => {
+                    assert_eq!(method, "session/cancel");
+                    assert_eq!(params["sessionId"], "sess-keep");
+                }
+                other => panic!("expected cancel, got {other:?}"),
+            }
+        });
+        let mut seen = Vec::new();
+        let reply = run_chat_turn(
+            "agent-a",
+            Path::new("/tmp"),
+            Some("sess-keep"),
+            "你好",
+            record,
+            Box::new(move |_cwd| {
+                let (peer, opened) = pair();
+                tx.send(peer).map_err(|err| err.to_string())?;
+                Ok(opened)
+            }),
+            |update| seen.push(update),
+        )
+        .unwrap();
+        assert_eq!(reply, "好的");
+        assert!(matches!(seen.as_slice(), [Update::Text(text)] if text == "好的"));
+        handle.join().unwrap();
+        let saved = records.lock().unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].1.as_deref(), Some("sess-keep"));
+        assert_eq!(saved[0].2, 1);
+        assert_eq!(saved[1].2, 0);
     }
 
 }

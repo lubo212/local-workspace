@@ -233,6 +233,7 @@ export const ChatMessageDtoSchema = z.object({
   role: z.enum(["user", "assistant"]),
   content: z.string(),
   createdAt: z.string(),
+  runId: z.string().optional(),
   timeline: z.array(ChatEventDtoSchema).optional(),
 });
 export type ChatMessageDto = z.infer<typeof ChatMessageDtoSchema>;
@@ -250,6 +251,7 @@ export const ChatViewSchema = z.object({
   phase: z.enum(["idle", "waiting", "running"]),
   agent: ChatAgentDtoSchema.nullable(),
   messages: z.array(ChatMessageDtoSchema),
+  run: z.object({ id: z.string(), startedAt: z.string() }).optional(),
   timeline: z.array(ChatEventDtoSchema).optional(),
 });
 export type ChatView = z.infer<typeof ChatViewSchema>;

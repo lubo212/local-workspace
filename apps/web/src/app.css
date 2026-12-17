@@ -718,142 +718,165 @@ select {
   line-height: 1.5;
 }
 
-/* —— 答疑浮标 —— */
-.qa-fab {
-  position: fixed;
-  z-index: 50;
-  width: 3.25rem;
-  height: 3.25rem;
-  border: none;
-  border-radius: 999px;
-  background: var(--accent-primary);
-  color: var(--shadeui-color-white-100);
-  display: grid;
-  place-items: center;
-  cursor: grab;
-  box-shadow: 0 8px 24px rgb(17 24 39 / 18%);
-  touch-action: none;
-}
-
-.qa-fab:active {
-  cursor: grabbing;
-}
-
-.qa-window {
-  position: fixed;
-  z-index: 49;
-  width: min(36rem, calc(100vw - 1rem));
-  height: min(32rem, calc(100vh - 1rem));
+/* —— 聊天 —— */
+.chat-page {
   display: flex;
   flex-direction: column;
-  gap: 0.75rem;
-  padding: 0.85rem;
+  flex: 1;
+  min-height: 0;
   background: var(--bg-surface);
-  color: var(--text-primary);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-  box-shadow: 0 16px 40px rgb(17 24 39 / 16%);
 }
 
-.qa-window-bar {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 0.75rem;
+.chat-notice,
+.qa-setup {
+  width: min(100%, 44rem);
+  align-self: center;
+  padding-inline: clamp(0.85rem, 3vw, 1.5rem);
 }
 
-.qa-window-bar h2 {
-  margin: 0;
-  font-size: 1rem;
-  font-weight: 650;
-}
-
-.qa-window-bar p {
-  margin: 0.1rem 0 0;
-  color: var(--text-tertiary);
-  font-size: 0.8125rem;
-}
-
-.qa-close {
-  border: none;
-  background: transparent;
-  color: var(--text-secondary);
-  width: 2rem;
-  height: 2rem;
-  border-radius: var(--radius-sm);
+.chat-notice:not(:empty) {
   display: grid;
-  place-items: center;
-  cursor: pointer;
+  gap: 0.5rem;
+  padding-top: 0.75rem;
 }
 
-.qa-close:hover {
-  background: var(--accent-soft);
-}
-
-.qa-setup,
-.qa-composer {
-  display: flex;
-  flex-direction: column;
-  gap: 0.75rem;
+.chat-loading {
+  margin: auto;
+  color: var(--text-secondary);
 }
 
 .qa-setup {
-  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  margin-block: 1.5rem;
 }
 
 .qa-setup p,
-.qa-empty,
+.qa-send-status,
 .qa-thinking {
   margin: 0;
   color: var(--text-secondary);
   font-size: 0.875rem;
   line-height: 1.5;
+}
+
+.qa-thread {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 .qa-log {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 0.6rem;
-  padding-right: 0.15rem;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
 }
 
-.qa-bubble {
-  max-width: 85%;
+.qa-thread-content {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  width: min(100%, 44rem);
+  margin-inline: auto;
+  padding-inline: clamp(0.85rem, 3vw, 1.5rem);
+}
+
+.qa-thread-content.is-empty {
+  justify-content: center;
+}
+
+.qa-messages {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5rem;
+  padding-block: 1.5rem 3rem;
+}
+
+.qa-thread-empty {
+  margin: 0 0 1.5rem;
+  font-size: clamp(1.3rem, 4vw, 1.65rem);
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.qa-user-message {
+  align-self: flex-end;
+  max-width: 86%;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   padding: 0.55rem 0.7rem;
-  border-radius: var(--radius-md);
-  font-size: 0.875rem;
-  line-height: 1.5;
-}
-
-.qa-bubble.is-user {
-  align-self: flex-end;
-  background: var(--accent-primary);
-  color: var(--shadeui-color-white-100);
-}
-
-.qa-bubble.is-assistant {
-  align-self: flex-start;
-  background: var(--bg-surface-2);
-  border: 1px solid var(--border-subtle);
-}
-
-.qa-thinking {
-  align-self: flex-start;
+  border-radius: 0.85rem;
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  font-size: 1rem;
+  line-height: 1.55;
 }
 
 .qa-turn {
-  align-self: flex-start;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 0.35rem;
-  max-width: 100%;
+  gap: 0.4rem;
   min-width: 0;
+}
+
+.qa-markdown {
+  width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 1rem;
+  line-height: 1.6;
+}
+
+.qa-markdown > :first-child {
+  margin-top: 0;
+}
+
+.qa-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.qa-markdown :is(ol, ul) {
+  padding-inline-start: 1.5rem;
+}
+
+.qa-markdown :is(pre, table) {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.qa-markdown :is(pre, :not(pre) > code) {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.qa-markdown pre {
+  padding: 0.65rem;
+}
+
+.qa-markdown :not(pre) > code {
+  padding-inline: 0.2em;
+}
+
+.qa-markdown :is(th, td) {
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--border-subtle);
+}
+
+.qa-markdown img {
+  max-width: 100%;
+  height: auto;
+}
+
+.qa-markdown a {
+  color: var(--accent-primary);
+  text-decoration: underline;
 }
 
 .qa-process {
@@ -953,7 +976,80 @@ select {
   color: var(--accent-primary);
 }
 
+.qa-thread-footer {
+  position: sticky;
+  bottom: 0;
+  margin-top: auto;
+  padding-bottom: 1.25rem;
+  background: var(--bg-surface);
+}
+
+.qa-thread-content.is-empty .qa-thread-footer {
+  position: relative;
+  margin-top: 0;
+}
+
+.qa-send-status {
+  padding-top: 0.35rem;
+  text-align: center;
+  font-size: 0.75rem;
+}
+
+.qa-scroll-latest {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 0.5rem);
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  white-space: nowrap;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  font-size: 0.75rem;
+  padding: 0.35rem 0.6rem;
+  cursor: pointer;
+}
+
+.qa-scroll-latest:disabled {
+  visibility: hidden;
+}
+
 .qa-composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.5rem;
+  padding: 0.6rem 0.65rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.85rem;
+  background: var(--bg-surface-2);
+}
+
+.qa-composer:focus-within {
+  border-color: var(--accent-primary);
+}
+
+.qa-input {
+  flex: 1;
+  min-width: 0;
+  resize: none;
+  padding: 0.35rem;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.qa-input::placeholder {
+  color: var(--text-tertiary);
+}
+
+.qa-composer button {
   flex: none;
 }
 
@@ -975,6 +1071,17 @@ select {
   .main-column {
     height: auto;
     min-height: 100vh;
+  }
+
+  .app-shell:has(.chat-page) {
+    height: 100dvh;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .app-shell:has(.chat-page) .main-column {
+    height: auto;
+    min-height: 0;
   }
 
   .sidebar,

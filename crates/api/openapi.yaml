@@ -474,11 +474,26 @@
         "responses": { "200": { "description": "会话主键不变" } }
       }
     },
+    "/api/v1/chat/stream": {
+      "get": {
+        "tags": ["答疑"],
+        "summary": "持续推送聊天快照，含正在回复的正文与过程",
+        "responses": {
+          "200": {
+            "description": "连接后立即发送快照，之后随状态变化推送",
+            "content": { "text/event-stream": { "schema": { "type": "string" } } }
+          }
+        }
+      }
+    },
     "/api/v1/chat/messages": {
       "post": {
         "tags": ["答疑"],
-        "summary": "发送一句。运行时离线或还没有「聊天框」时拒绝",
-        "responses": { "200": { "description": "带回最新消息" } }
+        "summary": "发送一句。上一轮尚未结束、运行时离线或还没有「聊天框」时拒绝",
+        "responses": {
+          "200": { "description": "带回最新消息" },
+          "400": { "description": "上一轮尚未结束时返回 conflict，消息不入库" }
+        }
       }
     },
     "/api/v1/runtimes": {

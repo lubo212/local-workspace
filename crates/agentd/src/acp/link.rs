@@ -105,7 +105,11 @@ impl Link {
         }
         let (method, params) = super::attach::session_params(cwd, existing_session, attach);
         let result = link.exchange(method, params, host)?;
-        link.session_id = session_id_of(&result).map_err(rejected)?;
+        link.session_id = if method == "session/load" && result.get("sessionId").is_none() {
+            existing_session.unwrap_or_default().trim().to_string()
+        } else {
+            session_id_of(&result).map_err(rejected)?
+        };
         Ok(link)
     }
 

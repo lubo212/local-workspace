@@ -1,14 +1,18 @@
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::sync::watch;
 use crate::agents::{self, DaemonAuth};
 use crate::auth::{self, AuthUser};
 use crate::db::Db;
@@ -20,6 +24,7 @@ use crate::time::today_in_shanghai;
 pub struct AppState {
     db: Arc<Mutex<Db>>,
     web_dist: Option<PathBuf>,
+    chat_changed: watch::Sender<()>,
 }
 
 #[derive(Clone)]
@@ -29,6 +34,7 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
     let state = AppState {
         db: Arc::new(Mutex::new(db)),
         web_dist,
+        chat_changed: watch::channel(()).0,
     };
     let public = Router::new()
         .route("/api/v1/health", get(health))
@@ -87,6 +93,7 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
         .route("/api/v1/agents/{agent_id}", patch(patch_agent))
         .route("/api/v1/runtimes", get(list_runtimes))
         .route("/api/v1/chat", get(get_chat))
+        .route("/api/v1/chat/stream", get(stream_chat))
         .route("/api/v1/chat/agent", post(ensure_chat_agent))
         .route("/api/v1/chat/messages", post(send_chat_message))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
@@ -415,6 +422,44 @@ async fn get_chat(State(state): State<AppState>) -> Response {
     }
 }
 
+async fn stream_chat(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let token = auth::bearer_from_header(
+        headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()),
+    );
+    let changes = state.chat_changed.subscribe();
+    let stream = futures_util::stream::unfold(
+        (state, token, changes, None::<String>),
+        |(state, token, mut changes, previous)| async move {
+            loop {
+                if previous.is_some() {
+                    // Coalesce bursts of small ACP chunks. Refresh status and auth
+                    // periodically even when there is no chat activity.
+                    if tokio::time::timeout(Duration::from_secs(15), changes.changed()).await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        changes.borrow_and_update();
+                    }
+                }
+                let snapshot = {
+                    let db = state.db.lock().expect("db");
+                    auth::resolve_session(&db.conn, token.as_deref()).ok().flatten()?;
+                    let view = crate::chat::view(&db.conn).ok()?;
+                    serde_json::to_string(&view).ok()?
+                };
+                if previous.as_ref() != Some(&snapshot) {
+                    return Some((
+                        Ok::<_, Infallible>(Event::default().data(&snapshot)),
+                        (state, token, changes, Some(snapshot)),
+                    ));
+                }
+            }
+        },
+    );
+    let mut response = Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
+    response.headers_mut().insert(header::CACHE_CONTROL, "no-cache".parse().unwrap());
+    response.headers_mut().insert("x-accel-buffering", "no".parse().unwrap());
+    response
+}
+
 async fn ensure_chat_agent(
     State(state): State<AppState>,
     body: Result<Json<ChatAgentBody>, axum::extract::rejection::JsonRejection>,
@@ -424,7 +469,10 @@ async fn ensure_chat_agent(
     };
     let db = state.db.lock().expect("db");
     match crate::chat::ensure_agent(&db.conn, &body.runtime_id) {
-        Ok(view) => Json(view).into_response(),
+        Ok(view) => {
+            state.chat_changed.send_replace(());
+            Json(view).into_response()
+        }
         Err(err) => err.into_response(),
     }
 }
@@ -438,7 +486,10 @@ async fn send_chat_message(
     };
     let db = state.db.lock().expect("db");
     match crate::chat::send(&db.conn, &body.body) {
-        Ok(view) => Json(view).into_response(),
+        Ok(view) => {
+            state.chat_changed.send_replace(());
+            Json(view).into_response()
+        }
         Err(err) => err.into_response(),
     }
 }
@@ -526,7 +577,12 @@ async fn daemon_claim(
     };
     let mut db = state.db.lock().expect("db");
     match agents::claim(&mut db.conn, &auth, &body.daemon_id) {
-        Ok(Some(task)) => Json(task).into_response(),
+        Ok(Some(task)) => {
+            if task.kind == "chat" {
+                state.chat_changed.send_replace(());
+            }
+            Json(task).into_response()
+        }
         Ok(None) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => err.into_response(),
     }
@@ -582,7 +638,10 @@ async fn daemon_chat_events(
         .collect();
     let db = state.db.lock().expect("db");
     match crate::chat::append_events(&db.conn, &auth, &body.run_id, &events) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            state.chat_changed.send_replace(());
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(err) => err.into_response(),
     }
 }
@@ -640,7 +699,12 @@ async fn daemon_finish(
     };
     let db = state.db.lock().expect("db");
     match agents::finish(&db.conn, &auth, &task_id, &body.run_id, body.ok, &body.summary) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            if task_id == crate::chat::SESSION_ID {
+                state.chat_changed.send_replace(());
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(err) => err.into_response(),
     }
 }

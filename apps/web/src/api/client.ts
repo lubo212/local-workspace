@@ -60,7 +60,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function requestResponse(path: string, init?: RequestInit): Promise<Response> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     ...(init?.headers as Record<string, string> | undefined),
@@ -87,10 +87,50 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new ApiError(res.status, message);
   }
+  return res;
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await requestResponse(path, init);
   if (res.status === 204) {
     return undefined as T;
   }
   return (await res.json()) as T;
+}
+
+async function streamChat(signal: AbortSignal, onSnapshot: (chat: ChatView) => void): Promise<void> {
+  const response = await requestResponse("/api/v1/chat/stream", {
+    headers: { Accept: "text/event-stream" },
+    cache: "no-store",
+    signal,
+  });
+  if (!response.body || !response.headers.get("content-type")?.startsWith("text/event-stream")) {
+    throw new Error("无法连接聊天更新");
+  }
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  let data: string[] = [];
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done || signal.aborted) break;
+      buffer += value;
+      let end = buffer.indexOf("\n");
+      while (end !== -1) {
+        const line = buffer.slice(0, end).replace(/\r$/, "");
+        buffer = buffer.slice(end + 1);
+        if (line.startsWith("data:")) {
+          data.push(line.slice(5).replace(/^ /, ""));
+        } else if (line === "" && data.length) {
+          onSnapshot(JSON.parse(data.join("\n")) as ChatView);
+          data = [];
+        }
+        end = buffer.indexOf("\n");
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 export const api = {
@@ -233,7 +273,7 @@ export const api = {
       `/api/v1/tasks/${taskId}/comments/${commentId}/reactions/${encodeURIComponent(emoji)}`,
       { method: "DELETE" },
     ),
-  chat: () => request<ChatView>("/api/v1/chat"),
+  streamChat,
   ensureChatAgent: (runtimeId: string) =>
     request<ChatView>("/api/v1/chat/agent", {
       method: "POST",
