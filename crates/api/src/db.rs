@@ -54,6 +54,7 @@ pub fn open(raw_path: &str) -> Result<Db, Fail> {
     ensure_schema(&conn)?;
     ensure_agent_schema(&conn)?;
     ensure_theme_schema(&conn)?;
+    crate::catalog::ensure_schema(&conn)?;
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(|err| Fail::internal(err.to_string()))?;
     let workspace_id = seed_if_empty(&conn)?;

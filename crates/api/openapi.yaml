@@ -7,7 +7,98 @@
     "description": "个人工作台 REST（鉴权 / 项目 / 看板 / 任务筛选 / 活动 / 评论 / 标签 / 日记）。不含 /sync（Phase 8）。"
   },
   "components": {
+    "securitySchemes": {
+      "bearerAuth": { "type": "http", "scheme": "bearer" }
+    },
+    "requestBodies": {
+      "CatalogEntry": {
+        "required": true,
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CatalogEntryBody" } } }
+      }
+    },
+    "responses": {
+      "CatalogEntry": {
+        "description": "Skill 或 MCP 条目",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CatalogEntry" } } }
+      }
+    },
+    "pathItems": {
+      "CatalogCollection": {
+        "get": {
+          "tags": ["Skill 和 MCP"],
+          "summary": "列出默认工作区的目录条目",
+          "security": [{ "bearerAuth": [] }],
+          "responses": {
+            "200": {
+              "description": "目录条目",
+              "content": { "application/json": { "schema": {
+                "type": "object",
+                "required": ["entries"],
+                "properties": { "entries": { "type": "array", "items": { "$ref": "#/components/schemas/CatalogEntry" } } }
+              } } }
+            },
+            "401": { "description": "请先登录" }
+          }
+        },
+        "post": {
+          "tags": ["Skill 和 MCP"],
+          "summary": "新增目录条目",
+          "security": [{ "bearerAuth": [] }],
+          "requestBody": { "$ref": "#/components/requestBodies/CatalogEntry" },
+          "responses": {
+            "201": { "$ref": "#/components/responses/CatalogEntry" },
+            "400": { "description": "名称或描述无效，或名称已存在" },
+            "401": { "description": "请先登录" }
+          }
+        }
+      },
+      "CatalogItem": {
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "put": {
+          "tags": ["Skill 和 MCP"],
+          "summary": "更新名称和描述，保留条目 ID",
+          "security": [{ "bearerAuth": [] }],
+          "requestBody": { "$ref": "#/components/requestBodies/CatalogEntry" },
+          "responses": {
+            "200": { "$ref": "#/components/responses/CatalogEntry" },
+            "400": { "description": "名称或描述无效，或名称已存在" },
+            "401": { "description": "请先登录" },
+            "404": { "description": "条目不存在" }
+          }
+        },
+        "delete": {
+          "tags": ["Skill 和 MCP"],
+          "summary": "删除目录条目",
+          "security": [{ "bearerAuth": [] }],
+          "responses": {
+            "204": { "description": "条目已删除" },
+            "401": { "description": "请先登录" },
+            "404": { "description": "条目不存在" }
+          }
+        }
+      }
+    },
     "schemas": {
+      "CatalogEntryBody": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+          "description": { "type": "string", "maxLength": 2000, "default": "" }
+        }
+      },
+      "CatalogEntry": {
+        "type": "object",
+        "required": ["id", "name", "description", "createdAt", "updatedAt"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "name": { "type": "string" },
+          "description": { "type": "string" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        }
+      },
       "AuthUser": {
         "type": "object",
         "properties": {
@@ -515,6 +606,10 @@
         "responses": { "201": { "description": "已创建" } }
       }
     },
+    "/api/v1/skills": { "$ref": "#/components/pathItems/CatalogCollection" },
+    "/api/v1/skills/{id}": { "$ref": "#/components/pathItems/CatalogItem" },
+    "/api/v1/mcp-servers": { "$ref": "#/components/pathItems/CatalogCollection" },
+    "/api/v1/mcp-servers/{id}": { "$ref": "#/components/pathItems/CatalogItem" },
     "/api/v1/agents/{agentId}": {
       "patch": {
         "tags": ["智能体"],

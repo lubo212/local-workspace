@@ -26,6 +26,8 @@ export const UI_COPY = {
   projects: "项目",
   settings: "设置",
   agents: "智能体",
+  skills: "Skill 管理",
+  mcp: "MCP 管理",
   runtimes: "运行时",
   assignTo: "交给",
   assignSelf: "自己",

@@ -9,12 +9,13 @@ use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 use crate::agents::{self, DaemonAuth};
 use crate::auth::{self, AuthUser};
+use crate::catalog::{self, Catalog, EntryBody};
 use crate::db::Db;
 use crate::error::json_error;
 use crate::store::{self, MoveTask, PatchTask};
@@ -91,6 +92,8 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
         )
         .route("/api/v1/agents", get(list_agents).post(create_agent))
         .route("/api/v1/agents/{agent_id}", patch(patch_agent))
+        .merge(catalog_routes("/api/v1/skills", Catalog::Skills))
+        .merge(catalog_routes("/api/v1/mcp-servers", Catalog::McpServers))
         .route("/api/v1/runtimes", get(list_runtimes))
         .route("/api/v1/chat", get(get_chat))
         .route("/api/v1/chat/stream", get(stream_chat))
@@ -1221,6 +1224,63 @@ async fn delete_label(State(state): State<AppState>, AxumPath(label_id): AxumPat
     }
 }
 
+fn catalog_routes(path: &str, catalog: Catalog) -> Router<AppState> {
+    Router::new()
+        .route(path, get(list_catalog).post(create_catalog_entry))
+        .route(&format!("{path}/{{id}}"), get(get_catalog_entry).put(update_catalog_entry).delete(delete_catalog_entry))
+        .layer(Extension(catalog))
+}
+
+async fn get_catalog_entry(
+    State(state): State<AppState>,
+    Extension(catalog): Extension<Catalog>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<catalog::Entry>, crate::Fail> {
+    let db = state.db.lock().expect("db");
+    catalog::get(&db.conn, catalog, &db.workspace_id, &id).map(Json)
+}
+
+async fn list_catalog(
+    State(state): State<AppState>,
+    Extension(catalog): Extension<Catalog>,
+) -> Result<Json<Value>, crate::Fail> {
+    let db = state.db.lock().expect("db");
+    let entries = catalog::list(&db.conn, catalog, &db.workspace_id)?;
+    Ok(Json(json!({ "entries": entries })))
+}
+
+async fn create_catalog_entry(
+    State(state): State<AppState>,
+    Extension(catalog): Extension<Catalog>,
+    body: Result<Json<EntryBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<(StatusCode, Json<catalog::Entry>), crate::Fail> {
+    let Json(body) = body.map_err(|_| crate::Fail::bad("请填写名称与描述"))?;
+    let db = state.db.lock().expect("db");
+    let entry = catalog::create(&db.conn, catalog, &db.workspace_id, &body)?;
+    Ok((StatusCode::CREATED, Json(entry)))
+}
+
+async fn update_catalog_entry(
+    State(state): State<AppState>,
+    Extension(catalog): Extension<Catalog>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Json<EntryBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<catalog::Entry>, crate::Fail> {
+    let Json(body) = body.map_err(|_| crate::Fail::bad("请填写名称与描述"))?;
+    let db = state.db.lock().expect("db");
+    catalog::update(&db.conn, catalog, &db.workspace_id, &id, &body).map(Json)
+}
+
+async fn delete_catalog_entry(
+    State(state): State<AppState>,
+    Extension(catalog): Extension<Catalog>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<StatusCode, crate::Fail> {
+    let db = state.db.lock().expect("db");
+    catalog::delete(&db.conn, catalog, &db.workspace_id, &id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Deserialize)]
 struct CalendarQuery {
     from: String,
@@ -1477,6 +1537,75 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string()
+    }
+
+    #[tokio::test]
+    async fn catalogs_keep_separate_names_and_stable_ids() {
+        let app = test_app();
+        let skills = "/api/v1/skills";
+        let mcp = "/api/v1/mcp-servers";
+        for path in [skills, mcp] {
+            let response = app.clone().oneshot(
+                Request::builder().uri(path).body(Body::empty()).unwrap()
+            ).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        let token = login_token(&app).await;
+        let request = |method: &str, path: &str, body: Value| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+        };
+        let blank = request("POST", skills, json!({ "name": "　 " })).await.unwrap();
+        assert_eq!(blank.status(), StatusCode::BAD_REQUEST);
+        let unsupported = request("POST", mcp, json!({ "name": "样例", "command": "sample" })).await.unwrap();
+        assert_eq!(unsupported.status(), StatusCode::BAD_REQUEST);
+
+        let mut ids = Vec::new();
+        for path in [skills, mcp] {
+            let created = request("POST", path, json!({ "name": " 同名 ", "description": "第一行\n第二行" }))
+                .await.unwrap();
+            assert_eq!(created.status(), StatusCode::CREATED);
+            let entry = body_json(created).await;
+            assert_eq!(entry["name"], "同名");
+            assert_eq!(entry["description"], "第一行\n第二行");
+            let id = entry["id"].as_str().unwrap();
+            assert!(uuid::Uuid::parse_str(id).is_ok());
+            ids.push(id.to_owned());
+
+            let duplicate = request("POST", path, json!({ "name": "同名" })).await.unwrap();
+            assert_eq!(body_json(duplicate).await["error"]["code"], "conflict");
+
+            let item = format!("{path}/{id}");
+            let updated = request("PUT", &item, json!({ "name": "已改名" })).await.unwrap();
+            assert_eq!(updated.status(), StatusCode::OK);
+            let updated = body_json(updated).await;
+            assert_eq!(updated["id"], id);
+            assert_eq!(updated["createdAt"], entry["createdAt"]);
+            assert_eq!(updated["description"], "");
+            assert_eq!(body_json(request("GET", path, Value::Null).await.unwrap()).await,
+                json!({ "entries": [updated] }));
+        }
+        assert_ne!(ids[0], ids[1]);
+        let wrong_kind = format!("{skills}/{}", ids[1]);
+        let response = request("DELETE", &wrong_kind, Value::Null).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        for (path, id) in [skills, mcp].into_iter().zip(ids) {
+            let item = format!("{path}/{id}");
+            let deleted = request("DELETE", &item, Value::Null).await.unwrap();
+            assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+            let response = request("PUT", &item, json!({ "name": "无条目" })).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(body_json(request("GET", path, Value::Null).await.unwrap()).await,
+                json!({ "entries": [] }));
+        }
     }
 
     #[tokio::test]

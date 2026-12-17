@@ -4,6 +4,7 @@
 
 mod agents;
 mod auth;
+mod catalog;
 mod chat;
 pub mod db;
 mod error;

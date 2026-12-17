@@ -26,6 +26,20 @@ export const PatchLabelBodySchema = z.object({
 });
 export type PatchLabelBody = z.infer<typeof PatchLabelBodySchema>;
 
+export const CatalogEntrySchema = z.object({
+  id: z.string().uuid(),
+  name: z.string(),
+  description: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type CatalogEntry = z.infer<typeof CatalogEntrySchema>;
+
+export type CatalogEntryBody = {
+  name: string;
+  description?: string;
+};
+
 export const ProjectDtoSchema = z.object({
   id: z.string(),
   name: z.string(),

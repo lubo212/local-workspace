@@ -2455,6 +2455,113 @@ select {
   font-weight: 400;
 }
 
+/* —— Skill 和 MCP —— */
+.catalog-content {
+  max-width: 44rem;
+  display: grid;
+  gap: 0.75rem;
+}
+
+.catalog-list {
+  display: grid;
+  gap: 0.5rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.catalog-row,
+.catalog-content > .catalog-form {
+  min-width: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.catalog-toggle {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 0.65rem 0.85rem;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: var(--text-primary);
+  cursor: pointer;
+  font: inherit;
+  font-weight: 550;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.catalog-toggle:not(:disabled):hover {
+  background: var(--bg-surface-2);
+}
+
+.catalog-toggle svg {
+  flex: none;
+}
+
+.catalog-toggle[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.catalog-details {
+  display: grid;
+  gap: 0.6rem;
+  padding: 0.75rem 0.85rem;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.catalog-description {
+  margin: 0;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.catalog-id {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.catalog-id input {
+  flex: 0 1 25em;
+  min-width: 0;
+  padding: 0.25rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-2);
+  color: inherit;
+  font: 0.75rem monospace;
+}
+
+.catalog-id label,
+.catalog-copy-status {
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+}
+
+.catalog-form {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.catalog-content > .catalog-form {
+  padding: 0.85rem;
+}
+
+.catalog-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
 .agents-page {
   position: relative;
   display: flex;

@@ -76,6 +76,12 @@ goosefs-agent stop
 
 聊天页走 ACP。守护进程领到答疑后拉起 `codebuddy --acp`（不带 `-p`），有 `agents.acp_session_id` 就装回那场，打完这一句再关掉，编号留着。每个账号在 `users.api_credential` 上有一把固定的 UUID 凭证。MCP `goosefs` 注册时把这把凭证放进环境变量 `GOOSEFS_API_CREDENTIAL`，工具 `call` 用它请求 `/api/v1/`。登录令牌和这把凭证都能通过需要登录的接口。登录令牌不进对话，聊天界面也不返回凭证明文。会话恢复时重放的历史更新不进入本轮回复。聊天页没有授权输入，需要授权时这一路自动允许一次。看板认领仍走 `-p`。`goosefs-agent acp --agent <智能体 id>` 仍可单独拉起同一条协议，一个智能体同时一路，整个进程默认最多 8 路。会话编号记在 `agents.acp_session_id`，活着的路数记在 `agents.acp_connection_count`。关闭后编号留着，路数归零；下次接入用 `session/load`。这一路可以单独带 `--mcp <json 文件>` 和 `--skill <目录>`，只在这次 `session/new` 或 `session/load` 里传递，不写进智能体。MCP 进 `mcpServers`，skill 进 `_meta.goosefs.skills`。需要授权时在这次命令里输入 `allow` 或 `reject`，不传 `-y`。进程已经没了但数字还是 1 时，用 `goosefs-agent acp close --agent <id>` 把路数记回 0。
 
+## Skill 和 MCP 管理
+
+「聊天」下方有同级的「Skill 管理」和「MCP 管理」。每行默认只显示名称，展开后查看描述、复制 ID、编辑或删除。条目保存在默认工作区的 SQLite 中，改名时保留 ID。
+
+后续装载时，文件放在运行 `goosefs-agent` 的机器上。默认位置约定为 `~/.goosefs-agent/skills/<skill-id>/SKILL.md` 和 `~/.goosefs-agent/mcp/<mcp-id>/config.json`。本期管理的是目录条目，创建、编辑、删除只影响数据库记录。装载由后续的智能体或工作项显式选择。
+
 ## 数据、客户端与部署
 
 - 体验是本地优先，但信息在远程 API（前后端分离），以便桌面和手机同步。以后再从本机环境调本地服务。

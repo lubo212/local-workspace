@@ -20,6 +20,8 @@ import type {
   LabelDto,
   AgentDto,
   ChatView,
+  CatalogEntry,
+  CatalogEntryBody,
   RuntimeDto,
   DaemonTokenIssued,
   DaemonTokenRow,
@@ -133,7 +135,27 @@ async function streamChat(signal: AbortSignal, onSnapshot: (chat: ChatView) => v
   }
 }
 
+function catalogApi(path: string) {
+  return {
+    list: (signal: AbortSignal) =>
+      request<{ entries: CatalogEntry[] }>(path, { signal }).then(({ entries }) => entries),
+    get: (id: string, signal: AbortSignal) =>
+      request<CatalogEntry>(`${path}/${encodeURIComponent(id)}`, { signal }),
+    create: (body: CatalogEntryBody) =>
+      request<CatalogEntry>(path, { method: "POST", body: JSON.stringify(body) }),
+    update: (id: string, body: CatalogEntryBody) =>
+      request<CatalogEntry>(`${path}/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: JSON.stringify(body),
+      }),
+    remove: (id: string) =>
+      request<void>(`${path}/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  };
+}
+
 export const api = {
+  skills: catalogApi("/api/v1/skills"),
+  mcp: catalogApi("/api/v1/mcp-servers"),
   login: (account: string, password: string) =>
     request<AuthSessionDto>("/api/v1/auth/login", {
       method: "POST",

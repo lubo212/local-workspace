@@ -9,6 +9,7 @@ import { ProjectCalendarPage } from "./pages/ProjectCalendarPage";
 import { JournalPage } from "./pages/JournalPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { AgentsPage } from "./pages/AgentsPage";
+import { CatalogPage } from "./pages/CatalogPage";
 import { LoginPage } from "./pages/LoginPage";
 import { TaskDeepLinkPage } from "./pages/TaskDeepLinkPage";
 
@@ -68,6 +69,8 @@ export function App() {
                     <ChatPage />
                   </Suspense>
                 } />
+                <Route path="/skills" element={<CatalogPage key="skills" kind="skills" />} />
+                <Route path="/mcp" element={<CatalogPage key="mcp" kind="mcp" />} />
                 <Route path="/journal" element={<JournalPage />} />
                 <Route path="/journal/:day" element={<JournalPage />} />
                 <Route path="/settings" element={<SettingsPage />} />
