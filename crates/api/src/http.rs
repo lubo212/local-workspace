@@ -123,7 +123,7 @@ async fn require_auth(State(state): State<AppState>, mut req: Request, next: Nex
         .map(str::to_string);
     let user = {
         let db = state.db.lock().expect("db");
-        match auth::resolve_session(
+        match auth::resolve_access(
             &db.conn,
             auth::bearer_from_header(header.as_deref()).as_deref(),
         ) {
@@ -441,7 +441,7 @@ async fn stream_chat(State(state): State<AppState>, headers: HeaderMap) -> Respo
                 }
                 let snapshot = {
                     let db = state.db.lock().expect("db");
-                    auth::resolve_session(&db.conn, token.as_deref()).ok().flatten()?;
+                    auth::resolve_access(&db.conn, token.as_deref()).ok().flatten()?;
                     let view = crate::chat::view(&db.conn).ok()?;
                     serde_json::to_string(&view).ok()?
                 };

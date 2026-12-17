@@ -9,7 +9,8 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use attach::SessionAttach;
+use attach::{EnvPair, McpServer};
+pub use attach::SessionAttach;
 pub use link::Update;
 use link::{Host, Link, Opened, PermissionAnswer, PermissionRequest};
 pub use process::launch_codebuddy;
@@ -278,11 +279,32 @@ fn join_names(names: &[&str]) -> String {
 }
 
 /// 答疑的一轮。拉起 codebuddy --acp，有旧编号就装回，打完这一句就关掉。编号留在智能体上。
+pub fn chat_mcp_attach(command: &str, base: &str, token: &str) -> SessionAttach {
+    let mut attach = SessionAttach::default();
+    attach.mcp_servers.push(McpServer::Stdio {
+        name: "goosefs".into(),
+        command: command.to_string(),
+        args: vec!["api-mcp".into()],
+        env: vec![
+            EnvPair {
+                name: "GOOSEFS_API_BASE".into(),
+                value: base.to_string(),
+            },
+            EnvPair {
+                name: "GOOSEFS_API_CREDENTIAL".into(),
+                value: token.to_string(),
+            },
+        ],
+    });
+    attach
+}
+
 pub fn run_chat_turn(
     agent_id: &str,
     cwd: &Path,
     session_id: Option<&str>,
     prompt: &str,
+    attach: &SessionAttach,
     record: Recorder,
     launch: Launcher,
     report: impl FnMut(Update),
@@ -294,11 +316,11 @@ pub fn run_chat_turn(
         prompting: false,
     };
     let existing = session_id.map(str::trim).filter(|value| !value.is_empty());
-    if let Err(err) = pool.connect(agent_id, cwd, existing, &SessionAttach::default(), &mut host) {
+    if let Err(err) = pool.connect(agent_id, cwd, existing, attach, &mut host) {
         if existing.is_none() {
             return Err(err);
         }
-        pool.connect(agent_id, cwd, None, &SessionAttach::default(), &mut host)?;
+        pool.connect(agent_id, cwd, None, attach, &mut host)?;
     }
     host.prompting = true;
     let prompted = pool.prompt(agent_id, prompt, &mut host);
@@ -760,6 +782,7 @@ mod tests {
             Path::new("/tmp"),
             Some("sess-keep"),
             "你好",
+            &SessionAttach::default(),
             record,
             Box::new(move |_cwd| {
                 let (peer, opened) = pair();
@@ -777,6 +800,20 @@ mod tests {
         assert_eq!(saved[0].1.as_deref(), Some("sess-keep"));
         assert_eq!(saved[0].2, 1);
         assert_eq!(saved[1].2, 0);
+    }
+
+    #[test]
+    fn chat_attach_puts_the_token_only_in_the_mcp_env() {
+        let token = "gfs_secret";
+        let attach = chat_mcp_attach("/usr/bin/goosefs-agent", "http://127.0.0.1:8787", token);
+        let (_method, params) = attach::session_params("/tmp/chat", None, &attach);
+        let server = &params["mcpServers"][0];
+        assert_eq!(server["name"], "goosefs");
+        assert_eq!(server["args"][0], "api-mcp");
+        assert_eq!(server["env"][1]["name"], "GOOSEFS_API_CREDENTIAL");
+        assert_eq!(server["env"][1]["value"], token);
+        assert!(!params["cwd"].as_str().unwrap_or("").contains(token));
+        assert!(params.get("prompt").is_none());
     }
 
 }

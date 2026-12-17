@@ -59,6 +59,7 @@ pub fn open(raw_path: &str) -> Result<Db, Fail> {
     let workspace_id = seed_if_empty(&conn)?;
     crate::store::backfill_themes(&conn)?;
     auth::upgrade_stub_passwords(&conn)?;
+    auth::ensure_api_credentials(&conn)?;
     auth::purge_expired_sessions(&conn)?;
     Ok(Db { conn, workspace_id })
 }
@@ -231,6 +232,17 @@ fn ensure_agent_schema(conn: &Connection) -> Result<(), Fail> {
     if table_exists(conn, "tasks")? && !column_exists(conn, "tasks", "cli_session_id")? {
         conn.execute("ALTER TABLE tasks ADD COLUMN cli_session_id TEXT", [])
             .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
+    }
+    if table_exists(conn, "users")? && !column_exists(conn, "users", "api_credential")? {
+        conn.execute("ALTER TABLE users ADD COLUMN api_credential TEXT", [])
+            .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
+    }
+    if table_exists(conn, "users")? {
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS users_api_credential_uidx
+             ON users(api_credential) WHERE api_credential IS NOT NULL;",
+        )
+        .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
     }
     if table_exists(conn, "tasks")? && !column_exists(conn, "tasks", "agent_follow_up")? {
         conn.execute("ALTER TABLE tasks ADD COLUMN agent_follow_up TEXT", [])

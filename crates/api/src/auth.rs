@@ -157,6 +157,38 @@ pub fn login(conn: &Connection, account: &str, password: &str) -> Result<Option<
     Ok(Some(insert_session(conn, &id, &account)?))
 }
 
+/// 给还没有凭证的账号补上一把 UUID。已有的不换。
+pub fn ensure_api_credentials(conn: &Connection) -> Result<(), Fail> {
+    let mut stmt = conn
+        .prepare("SELECT id FROM users WHERE api_credential IS NULL OR trim(api_credential) = ''")
+        .map_err(|err| Fail::internal(err.to_string()))?;
+    let ids: Vec<String> = stmt
+        .query_map([], |row| row.get(0))
+        .map_err(|err| Fail::internal(err.to_string()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| Fail::internal(err.to_string()))?;
+    for id in ids {
+        conn.execute(
+            "UPDATE users SET api_credential = ?1 WHERE id = ?2 AND (api_credential IS NULL OR trim(api_credential) = '')",
+            params![new_id(), id],
+        )
+        .map_err(|err| Fail::internal(err.to_string()))?;
+    }
+    Ok(())
+}
+
+pub fn account_credential(conn: &Connection, user_id: &str) -> Result<String, Fail> {
+    ensure_api_credentials(conn)?;
+    conn.query_row(
+        "SELECT api_credential FROM users WHERE id = ?1",
+        params![user_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|err| Fail::internal(err.to_string()))?
+    .ok_or_else(|| Fail::not_found("用户不存在"))
+}
+
 fn insert_session(conn: &Connection, user_id: &str, account: &str) -> Result<SessionIssued, Fail> {
     let token = new_token();
     let expires_at = plus_days_iso(SESSION_DAYS);
@@ -185,6 +217,29 @@ pub fn logout(conn: &Connection, raw_token: Option<&str>) -> Result<(), Fail> {
     )
     .map_err(|err| Fail::internal(err.to_string()))?;
     Ok(())
+}
+
+/// 登录令牌和账号凭证都能进需要登录的接口。
+pub fn resolve_access(conn: &Connection, raw: Option<&str>) -> Result<Option<AuthUser>, Fail> {
+    if let Some(user) = resolve_session(conn, raw)? {
+        return Ok(Some(user));
+    }
+    resolve_credential(conn, raw)
+}
+
+fn resolve_credential(conn: &Connection, raw: Option<&str>) -> Result<Option<AuthUser>, Fail> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT id, account FROM users WHERE api_credential = ?1",
+            params![raw],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|err| Fail::internal(err.to_string()))?;
+    Ok(row.map(|(id, account)| AuthUser { id, account }))
 }
 
 pub fn resolve_session(conn: &Connection, raw_token: Option<&str>) -> Result<Option<AuthUser>, Fail> {

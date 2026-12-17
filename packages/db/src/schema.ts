@@ -14,6 +14,7 @@ export const users = sqliteTable("users", {
   id: text("id").primaryKey(),
   account: text("account").notNull().unique(),
   passwordHash: text("password_hash").notNull(),
+  apiCredential: text("api_credential").unique(),
   createdAt: text("created_at").notNull(),
 });
 

@@ -74,7 +74,7 @@ goosefs-agent stop
 
 `login` 只提交服务器地址，换一枚机器令牌，写进 `~/.goosefs-agent/config.json`。不需要账号。设置页也可以签发令牌，明文只显示一次，复制 `goosefs-agent login --server <地址> --token <令牌>`。`daemon_id` 第一次生成后固定，重复登记仍是同一台机器。`start` 默认后台；`--foreground` 打在当前终端。探测名单是 `codebuddy`、`claude`、`cursor-agent`、`grok`。执行 `codebuddy` 时用它自己的登录，不用 `--dangerously-skip-permissions`。追加行为说明用 `--append-system-prompt`（当前安装的 codebuddy 没有 `--append-system-prompt-file`）。
 
-聊天页走 ACP。守护进程领到答疑后拉起 `codebuddy --acp`（不带 `-p`），有 `agents.acp_session_id` 就装回那场，打完这一句再关掉，编号留着。会话恢复时重放的历史更新不进入本轮回复。聊天页没有授权输入，需要授权时这一路自动允许一次。看板认领仍走 `-p`。`goosefs-agent acp --agent <智能体 id>` 仍可单独拉起同一条协议，一个智能体同时一路，整个进程默认最多 8 路。会话编号记在 `agents.acp_session_id`，活着的路数记在 `agents.acp_connection_count`。关闭后编号留着，路数归零；下次接入用 `session/load`。这一路可以单独带 `--mcp <json 文件>` 和 `--skill <目录>`，只在这次 `session/new` 或 `session/load` 里传递，不写进智能体。MCP 进 `mcpServers`，skill 进 `_meta.goosefs.skills`。需要授权时在这次命令里输入 `allow` 或 `reject`，不传 `-y`。进程已经没了但数字还是 1 时，用 `goosefs-agent acp close --agent <id>` 把路数记回 0。
+聊天页走 ACP。守护进程领到答疑后拉起 `codebuddy --acp`（不带 `-p`），有 `agents.acp_session_id` 就装回那场，打完这一句再关掉，编号留着。每个账号在 `users.api_credential` 上有一把固定的 UUID 凭证。MCP `goosefs` 注册时把这把凭证放进环境变量 `GOOSEFS_API_CREDENTIAL`，工具 `call` 用它请求 `/api/v1/`。登录令牌和这把凭证都能通过需要登录的接口。登录令牌不进对话，聊天界面也不返回凭证明文。会话恢复时重放的历史更新不进入本轮回复。聊天页没有授权输入，需要授权时这一路自动允许一次。看板认领仍走 `-p`。`goosefs-agent acp --agent <智能体 id>` 仍可单独拉起同一条协议，一个智能体同时一路，整个进程默认最多 8 路。会话编号记在 `agents.acp_session_id`，活着的路数记在 `agents.acp_connection_count`。关闭后编号留着，路数归零；下次接入用 `session/load`。这一路可以单独带 `--mcp <json 文件>` 和 `--skill <目录>`，只在这次 `session/new` 或 `session/load` 里传递，不写进智能体。MCP 进 `mcpServers`，skill 进 `_meta.goosefs.skills`。需要授权时在这次命令里输入 `allow` 或 `reject`，不传 `-y`。进程已经没了但数字还是 1 时，用 `goosefs-agent acp close --agent <id>` 把路数记回 0。
 
 ## 数据、客户端与部署
 

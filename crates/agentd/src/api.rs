@@ -23,6 +23,8 @@ pub struct ClaimedTask {
     pub prompt: String,
     #[serde(default)]
     pub kind: String,
+    #[serde(default)]
+    pub api_credential: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

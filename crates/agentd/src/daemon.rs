@@ -110,10 +110,19 @@ fn run_chat(config: &Config, client: &Client, task: &crate::api::ClaimedTask, wo
     if let Err(err) = fs::create_dir_all(&dir) {
         return (false, format!("准备工作目录失败: {err}"));
     }
-    let prompt = if task.instructions.trim().is_empty() {
-        task.prompt.clone()
+    let api_credential = task
+        .api_credential
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let prompt = chat_prompt(&task.instructions, &task.prompt, api_credential.is_some());
+    let attach = if let Some(credential) = api_credential {
+        let Ok(command) = std::env::current_exe() else {
+            return (false, "找不到本机进程".into());
+        };
+        crate::acp::chat_mcp_attach(&command.display().to_string(), &config.server, credential)
     } else {
-        format!("{}\n\n{}", task.instructions.trim(), task.prompt.trim())
+        crate::acp::SessionAttach::default()
     };
     let server = config.server.clone();
     let token = config.token.clone();
@@ -129,6 +138,7 @@ fn run_chat(config: &Config, client: &Client, task: &crate::api::ClaimedTask, wo
         &dir,
         session,
         &prompt,
+        &attach,
         Box::new({
             let server = server.clone();
             let token = token.clone();
@@ -148,6 +158,21 @@ fn run_chat(config: &Config, client: &Client, task: &crate::api::ClaimedTask, wo
         Ok(text) => (true, text),
         Err(err) => (false, err),
     }
+}
+
+const CHAT_TOOL_HINT: &str = "需要查改工作台时调用 MCP goosefs 的工具 call。不要打印令牌。";
+
+fn chat_prompt(instructions: &str, user_text: &str, with_tools: bool) -> String {
+    let mut prompt = if instructions.trim().is_empty() {
+        user_text.trim().to_string()
+    } else {
+        format!("{}\n\n{}", instructions.trim(), user_text.trim())
+    };
+    if with_tools {
+        prompt.push_str("\n\n");
+        prompt.push_str(CHAT_TOOL_HINT);
+    }
+    prompt
 }
 
 fn chat_event(seq: i64, update: crate::acp::Update) -> crate::api::ChatEventReport {
@@ -246,6 +271,22 @@ fn civil_from_days(days: i64) -> (i32, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     (y as i32, m as u32, d as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chat_prompt;
+
+    #[test]
+    fn chat_prompt_mentions_the_tool_and_not_a_token() {
+        let token = "gfs_secret_token";
+        let prompt = chat_prompt("回答用户的问题。", "把这件事改到待办", true);
+        assert!(prompt.contains("call"));
+        assert!(prompt.contains("把这件事改到待办"));
+        assert!(!prompt.contains(token));
+        let plain = chat_prompt("", "只是问一句", false);
+        assert_eq!(plain, "只是问一句");
+    }
 }
 
 fn log(message: &str) {

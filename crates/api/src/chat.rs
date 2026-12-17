@@ -344,6 +344,7 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         .map_err(sql_err)?;
         return Ok(None);
     }
+    let api_credential = Some(auth::account_credential(conn, &auth.user_id)?);
     let stored: Option<String> = conn
         .query_row(
             "SELECT acp_session_id FROM agents WHERE id = ?1",
@@ -380,6 +381,7 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         session_id,
         resume,
         prompt,
+        api_credential,
     }))
 }
 
@@ -644,7 +646,7 @@ mod tests {
         )
         .unwrap();
 
-        send(conn, "第一句").unwrap();
+        let sent = send(conn, "第一句").unwrap();
         assert_eq!(send(conn, "等待时发送").unwrap_err().code, "conflict");
         let claimed = agents::claim(conn, &auth, "machine-1").unwrap().unwrap();
         assert_eq!(claimed.kind, "chat");
@@ -653,6 +655,16 @@ mod tests {
         assert!(!claimed.resume);
         assert_eq!(claimed.prompt, "第一句");
         assert!(claimed.session_id.is_empty());
+        let credential = claimed.api_credential.clone().unwrap();
+        assert_eq!(credential, auth::account_credential(conn, &auth.user_id).unwrap());
+        assert!(!claimed.prompt.contains(&credential));
+        assert!(!serde_json::to_string(&sent).unwrap().contains(&credential));
+        assert!(auth::resolve_access(conn, Some(&credential)).unwrap().is_some());
+        let session = auth::login(conn, "demo", &auth::bootstrap_password()).unwrap().unwrap();
+        assert_eq!(
+            auth::resolve_access(conn, Some(&session.token)).unwrap().unwrap().id,
+            auth.user_id
+        );
         let agent_id = created.agent.as_ref().unwrap().id.clone();
         agents::record_acp(conn, &db.workspace_id, &agent_id, Some("sess-chat"), 0).unwrap();
 
@@ -663,12 +675,14 @@ mod tests {
         assert_eq!(board_claim.task_id, board.id);
 
         agents::finish(conn, &auth, &claimed.task_id, &claimed.run_id, true, "回答第一句").unwrap();
+        assert!(auth::resolve_access(conn, Some(&credential)).unwrap().is_some());
         send(conn, "第二句").unwrap();
         let next = agents::claim(conn, &auth, "machine-1").unwrap().unwrap();
         assert_eq!(next.kind, "chat");
         assert!(next.resume);
         assert_eq!(next.session_id, "sess-chat");
         assert_eq!(next.prompt, "第二句");
+        assert_eq!(next.api_credential.as_deref(), Some(credential.as_str()));
         agents::finish(conn, &auth, &next.task_id, &next.run_id, true, "").unwrap();
 
         let done = view(conn).unwrap();

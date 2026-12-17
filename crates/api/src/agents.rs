@@ -65,6 +65,8 @@ pub struct ClaimedTask {
     pub resume: bool,
     pub prompt: String,
     pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_credential: Option<String>,
 }
 
 pub struct RuntimeInput<'a> {
@@ -742,6 +744,7 @@ pub fn claim(conn: &mut Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         resume,
         prompt,
         kind: "board".to_string(),
+        api_credential: None,
     };
     tx.commit().map_err(sql_err)?;
     Ok(Some(claimed))

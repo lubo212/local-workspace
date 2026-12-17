@@ -1,5 +1,6 @@
 mod acp;
 mod api;
+mod api_mcp;
 mod config;
 mod daemon;
 mod probe;
@@ -18,6 +19,7 @@ fn main() {
         "status" => cmd_status(),
         "stop" => cmd_stop(),
         "acp" => acp::run(args),
+        "api-mcp" => api_mcp::run(),
         "help" | "--help" | "-h" => {
             print_usage();
             Ok(())
@@ -39,7 +41,8 @@ fn print_usage() {
          goosefs-agent status\n  \
          goosefs-agent stop\n  \
          goosefs-agent acp --agent <智能体 id> [--cwd 目录] [--text 第一句] [--mcp 配置.json] [--skill 目录]\n  \
-         goosefs-agent acp close --agent <智能体 id>"
+         goosefs-agent acp close --agent <智能体 id>\n  \
+         goosefs-agent api-mcp"
     );
 }
 
