@@ -6,7 +6,7 @@ description = "个人工作台 API。此后 API、鉴权、迁移和任务规则
 publish = false
 
 [dependencies]
-axum = "0.8"
+axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["clock"] }
 chrono-tz = "0.10"

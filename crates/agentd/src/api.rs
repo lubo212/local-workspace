@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -25,6 +26,17 @@ pub struct ClaimedTask {
     pub kind: String,
     #[serde(default)]
     pub api_credential: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<ClaimedAttachment>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimedAttachment {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub mime: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -154,6 +166,24 @@ impl Client {
         Ok(Some(task))
     }
 
+    pub fn download_chat_attachment(&self, id: &str) -> Result<Vec<u8>, String> {
+        if !attachment_id_ok(id) {
+            return Err("附件编号无效".into());
+        }
+        let response = self
+            .agent
+            .get(&format!("{}/api/v1/daemon/chat-attachments/{id}", self.server))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .call()
+            .map_err(explain)?;
+        let mut bytes = Vec::new();
+        response
+            .into_reader()
+            .read_to_end(&mut bytes)
+            .map_err(|err| format!("读取附件失败: {err}"))?;
+        Ok(bytes)
+    }
+
     pub fn post_chat_events(&self, run_id: &str, events: &[ChatEventReport]) -> Result<(), String> {
         if events.is_empty() {
             return Ok(());
@@ -230,6 +260,12 @@ impl Client {
             .map_err(explain)?;
         Ok(())
     }
+}
+
+fn attachment_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && id.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-')
 }
 
 fn explain(err: ureq::Error) -> String {

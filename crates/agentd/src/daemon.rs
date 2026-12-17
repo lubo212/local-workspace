@@ -1,8 +1,11 @@
 use std::fs;
 use std::io::Write;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use base64::Engine;
 
 use serde::{Deserialize, Serialize};
 
@@ -115,7 +118,13 @@ fn run_chat(config: &Config, client: &Client, task: &crate::api::ClaimedTask, wo
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let prompt = chat_prompt(&task.instructions, &task.prompt, api_credential.is_some());
+    let staged = match stage_attachments(client, task, &dir) {
+        Ok(staged) => staged,
+        Err(err) => return (false, err),
+    };
+    let paths: Vec<String> = staged.iter().map(|item| item.relative.clone()).collect();
+    let images: Vec<crate::acp::PromptImage> = staged.into_iter().filter_map(|item| item.image).collect();
+    let prompt = chat_prompt(&task.instructions, &task.prompt, api_credential.is_some(), &paths);
     let attach = if let Some(credential) = api_credential {
         let Ok(command) = std::env::current_exe() else {
             return (false, "找不到本机进程".into());
@@ -138,6 +147,7 @@ fn run_chat(config: &Config, client: &Client, task: &crate::api::ClaimedTask, wo
         &dir,
         session,
         &prompt,
+        &images,
         &attach,
         Box::new({
             let server = server.clone();
@@ -162,12 +172,80 @@ fn run_chat(config: &Config, client: &Client, task: &crate::api::ClaimedTask, wo
 
 const CHAT_TOOL_HINT: &str = "需要查改工作台时调用 MCP goosefs 的工具 call。不要打印令牌。";
 
-fn chat_prompt(instructions: &str, user_text: &str, with_tools: bool) -> String {
+struct StagedAttachment {
+    relative: String,
+    image: Option<crate::acp::PromptImage>,
+}
+
+fn stage_attachments(client: &Client, task: &crate::api::ClaimedTask, dir: &Path) -> Result<Vec<StagedAttachment>, String> {
+    if task.attachments.is_empty() {
+        return Ok(Vec::new());
+    }
+    let folder = dir.join("attachments");
+    fs::create_dir_all(&folder).map_err(|err| format!("准备附件目录失败: {err}"))?;
+    let mut staged = Vec::new();
+    for item in &task.attachments {
+        let bytes = client.download_chat_attachment(&item.id)?;
+        let file_name = format!("{}-{}", item.id, safe_file_name(&item.name));
+        let path = folder.join(&file_name);
+        fs::write(&path, &bytes).map_err(|err| format!("写入附件失败: {err}"))?;
+        staged.push(describe_attachment(&item.id, &item.name, &item.mime, &bytes));
+    }
+    Ok(staged)
+}
+
+fn describe_attachment(id: &str, name: &str, mime: &str, bytes: &[u8]) -> StagedAttachment {
+    let relative = format!("attachments/{id}-{}", safe_file_name(name));
+    let image = if mime.starts_with("image/") {
+        Some(crate::acp::PromptImage {
+            mime: mime.to_string(),
+            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+        })
+    } else {
+        None
+    };
+    StagedAttachment { relative, image }
+}
+
+fn safe_file_name(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+        if out.len() >= 80 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('.');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "file".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn chat_prompt(instructions: &str, user_text: &str, with_tools: bool, paths: &[String]) -> String {
     let mut prompt = if instructions.trim().is_empty() {
         user_text.trim().to_string()
+    } else if user_text.trim().is_empty() {
+        instructions.trim().to_string()
     } else {
         format!("{}\n\n{}", instructions.trim(), user_text.trim())
     };
+    if !paths.is_empty() {
+        if !prompt.is_empty() {
+            prompt.push_str("\n\n");
+        }
+        prompt.push_str("附件：\n");
+        for path in paths {
+            prompt.push_str("- ");
+            prompt.push_str(path);
+            prompt.push('\n');
+        }
+    }
     if with_tools {
         prompt.push_str("\n\n");
         prompt.push_str(CHAT_TOOL_HINT);
@@ -280,12 +358,40 @@ mod tests {
     #[test]
     fn chat_prompt_mentions_the_tool_and_not_a_token() {
         let token = "gfs_secret_token";
-        let prompt = chat_prompt("回答用户的问题。", "把这件事改到待办", true);
+        let prompt = chat_prompt("回答用户的问题。", "把这件事改到待办", true, &[]);
         assert!(prompt.contains("call"));
         assert!(prompt.contains("把这件事改到待办"));
         assert!(!prompt.contains(token));
-        let plain = chat_prompt("", "只是问一句", false);
+        let plain = chat_prompt("", "只是问一句", false, &[]);
         assert_eq!(plain, "只是问一句");
+    }
+
+    #[test]
+    fn image_is_in_the_image_block_and_other_files_are_only_paths() {
+        let image = super::describe_attachment("img1", "pic.png", "image/png", b"PNGDATA");
+        let document = super::describe_attachment("doc1", "note.pdf", "application/pdf", b"PDFSECRET");
+        let prompt = super::chat_prompt(
+            "回答用户的问题。",
+            "看一下",
+            false,
+            &[image.relative.clone(), document.relative.clone()],
+        );
+        assert!(prompt.contains("attachments/img1-pic.png"));
+        assert!(prompt.contains("attachments/doc1-note.pdf"));
+        assert!(!prompt.contains("PNGDATA"));
+        assert!(!prompt.contains("PDFSECRET"));
+        let images: Vec<_> = [image, document].into_iter().filter_map(|item| item.image).collect();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].mime, "image/png");
+        let blocks = crate::acp::prompt_content(&prompt, &images);
+        let blocks = blocks.as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "text");
+        assert!(blocks[0]["text"].as_str().unwrap().contains("attachments/img1-pic.png"));
+        assert!(!blocks[0]["text"].as_str().unwrap().contains(&images[0].data));
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["mimeType"], "image/png");
+        assert_eq!(blocks[1]["data"], images[0].data);
     }
 }
 

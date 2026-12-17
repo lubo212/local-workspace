@@ -67,9 +67,11 @@ export class ApiError extends Error {
 
 async function requestResponse(path: string, init?: RequestInit): Promise<Response> {
   const headers: Record<string, string> = {
-    "Content-Type": "application/json",
     ...(init?.headers as Record<string, string> | undefined),
   };
+  if (!(init?.body instanceof FormData) && !headers["Content-Type"] && !headers["content-type"]) {
+    headers["Content-Type"] = "application/json";
+  }
   const token = getToken();
   if (token) {
     headers.Authorization = `Bearer ${token}`;
@@ -328,11 +330,23 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ runtimeId }),
     }),
-  sendChat: (body: string) =>
-    request<ChatView>("/api/v1/chat/messages", {
+  sendChat: (body: string, files: File[] = []) => {
+    if (files.length === 0) {
+      return request<ChatView>("/api/v1/chat/messages", {
+        method: "POST",
+        body: JSON.stringify({ body }),
+      });
+    }
+    const form = new FormData();
+    form.append("body", body);
+    for (const file of files) form.append("file", file, file.name);
+    return request<ChatView>("/api/v1/chat/messages", {
       method: "POST",
-      body: JSON.stringify({ body }),
-    }),
+      body: form,
+    });
+  },
+  chatAttachment: (id: string) =>
+    requestResponse(`/api/v1/chat/attachments/${id}`).then((res) => res.blob()),
   runtimes: () =>
     request<{ runtimes: RuntimeDto[] }>("/api/v1/runtimes").then(
       (r) => r.runtimes,

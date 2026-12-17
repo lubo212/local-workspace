@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -112,7 +112,11 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
         .route("/api/v1/chat", get(get_chat))
         .route("/api/v1/chat/stream", get(stream_chat))
         .route("/api/v1/chat/agent", post(ensure_chat_agent))
-        .route("/api/v1/chat/messages", post(send_chat_message))
+        .route(
+            "/api/v1/chat/messages",
+            post(send_chat_message).layer(DefaultBodyLimit::max(42 * 1024 * 1024)),
+        )
+        .route("/api/v1/chat/attachments/{id}", get(get_chat_attachment))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
     let daemon = Router::new()
         .route("/api/v1/daemon/register", post(daemon_register))
@@ -120,6 +124,7 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
         .route("/api/v1/daemon/tasks/claim", post(daemon_claim))
         .route("/api/v1/daemon/tasks/{task_id}/finish", post(daemon_finish))
         .route("/api/v1/daemon/chat/events", post(daemon_chat_events))
+        .route("/api/v1/daemon/chat-attachments/{id}", get(get_chat_attachment))
         .route(
             "/api/v1/daemon/agents/{agent_id}/acp",
             get(daemon_acp_state).post(daemon_record_acp),
@@ -494,21 +499,90 @@ async fn ensure_chat_agent(
     }
 }
 
-async fn send_chat_message(
-    State(state): State<AppState>,
-    body: Result<Json<ChatMessageBody>, axum::extract::rejection::JsonRejection>,
-) -> Response {
-    let Ok(Json(body)) = body else {
-        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+async fn send_chat_message(State(state): State<AppState>, request: Request) -> Response {
+    let multipart = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .starts_with("multipart/");
+    let parsed = if multipart {
+        parse_chat_multipart(request).await
+    } else {
+        match Json::<ChatMessageBody>::from_request(request, &state).await {
+            Ok(Json(body)) => Ok((body.body, Vec::new())),
+            Err(_) => Err(json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误")),
+        }
+    };
+    let (text, files) = match parsed {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let db = state.db.lock().expect("db");
-    match crate::chat::send(&db.conn, &body.body) {
+    let dir = crate::chat::attachment_dir(&db.path);
+    let saved = if files.is_empty() {
+        crate::chat::send(&db.conn, &text)
+    } else {
+        crate::chat::send_with(&db.conn, &dir, &text, &files)
+    };
+    match saved {
         Ok(view) => {
             state.chat_changed.send_replace(());
             Json(view).into_response()
         }
         Err(err) => err.into_response(),
     }
+}
+
+async fn parse_chat_multipart(request: Request) -> Result<(String, Vec<crate::chat::IncomingFile>), Response> {
+    let mut multipart = Multipart::from_request(request, &())
+        .await
+        .map_err(|_| json_error(StatusCode::BAD_REQUEST, "bad_request", "附件无法读取"))?;
+    let mut body = String::new();
+    let mut files = Vec::new();
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(_) => return Err(json_error(StatusCode::BAD_REQUEST, "bad_request", "附件无法读取")),
+        };
+        match field.name().unwrap_or("") {
+            "body" => body = field.text().await.unwrap_or_default(),
+            "file" | "files" => {
+                let name = field.file_name().unwrap_or("file").to_string();
+                let mime = field.content_type().unwrap_or("application/octet-stream").to_string();
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|_| json_error(StatusCode::BAD_REQUEST, "bad_request", "附件无法读取"))?
+                    .to_vec();
+                files.push(crate::chat::IncomingFile { name, mime, bytes });
+            }
+            _ => {}
+        }
+    }
+    Ok((body, files))
+}
+
+async fn get_chat_attachment(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+    let db = state.db.lock().expect("db");
+    let dir = crate::chat::attachment_dir(&db.path);
+    match crate::chat::read_attachment(&db.conn, &dir, &id) {
+        Ok((mime, name, bytes)) => attachment_response(mime, name, bytes),
+        Err(err) => err.into_response(),
+    }
+}
+
+fn attachment_response(mime: String, name: String, bytes: Vec<u8>) -> Response {
+    let safe = name.replace(['"', '\\', '\r', '\n'], "_");
+    let mut response = bytes.into_response();
+    if let Ok(value) = axum::http::HeaderValue::from_str(&mime) {
+        response.headers_mut().insert(header::CONTENT_TYPE, value);
+    }
+    if let Ok(value) = axum::http::HeaderValue::from_str(&format!("inline; filename=\"{safe}\"")) {
+        response.headers_mut().insert(header::CONTENT_DISPOSITION, value);
+    }
+    response
 }
 
 async fn list_runtimes(State(state): State<AppState>) -> Response {

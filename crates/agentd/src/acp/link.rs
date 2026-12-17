@@ -72,6 +72,23 @@ pub struct Link {
     next_id: i64,
 }
 
+#[derive(Clone)]
+pub struct PromptImage {
+    pub mime: String,
+    pub data: String,
+}
+
+pub fn prompt_content(text: &str, images: &[PromptImage]) -> Value {
+    let mut blocks = Vec::new();
+    if !text.is_empty() {
+        blocks.push(json!({ "type": "text", "text": text }));
+    }
+    for image in images {
+        blocks.push(json!({ "type": "image", "mimeType": image.mime, "data": image.data }));
+    }
+    Value::Array(blocks)
+}
+
 impl Link {
     pub fn handshake(
         opened: Opened,
@@ -117,9 +134,9 @@ impl Link {
         &self.session_id
     }
 
-    pub fn prompt(&mut self, text: &str, host: &mut dyn Host) -> Result<String, CallError> {
+    pub fn prompt(&mut self, text: &str, images: &[PromptImage], host: &mut dyn Host) -> Result<String, CallError> {
         let text = text.trim();
-        if text.is_empty() {
+        if text.is_empty() && images.is_empty() {
             return Err(rejected("请输入内容"));
         }
         let session_id = self.session_id.clone();
@@ -127,7 +144,7 @@ impl Link {
             "session/prompt",
             json!({
                 "sessionId": session_id,
-                "prompt": [{ "type": "text", "text": text }]
+                "prompt": prompt_content(text, images)
             }),
             host,
         )?;

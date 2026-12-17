@@ -9,6 +9,7 @@ export default function ChatPage() {
   const [runtimes, setRuntimes] = useState<RuntimeDto[] | null>(null);
   const [runtimeId, setRuntimeId] = useState("");
   const [draft, setDraft] = useState("");
+  const [files, setFiles] = useState<File[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -94,8 +95,21 @@ export default function ChatPage() {
     if (needsAgent && runtimeId) void submit(() => api.ensureChatAgent(runtimeId));
   };
   const onSend = async (text: string) => {
-    if (chat?.phase !== "idle" || chat.agent?.runtimeStatus !== "online" || !text) return;
-    await submit(() => api.sendChat(text), () => setDraft(""));
+    if (chat?.phase !== "idle" || chat.agent?.runtimeStatus !== "online") return;
+    if (!text && files.length === 0) return;
+    if (files.length > 5) {
+      setError("一轮最多 5 个附件");
+      return;
+    }
+    if (files.some((file) => file.size === 0 || file.size > 8 * 1024 * 1024)) {
+      setError("附件大小不合法");
+      return;
+    }
+    const sending = files;
+    await submit(() => api.sendChat(text, sending), () => {
+      setDraft("");
+      setFiles([]);
+    });
   };
 
   const offline = chat?.agent?.runtimeStatus === "offline";
@@ -129,7 +143,9 @@ export default function ChatPage() {
         <QaThread
           chat={chat}
           draft={draft}
+          files={files}
           onDraftChange={setDraft}
+          onFilesChange={setFiles}
           onSend={onSend}
           busy={busy}
           unavailable={!chat.agent || offline || !!connectionError}

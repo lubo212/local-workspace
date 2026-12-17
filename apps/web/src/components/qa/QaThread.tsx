@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   AssistantRuntimeProvider,
   MessagePrimitive,
@@ -9,12 +9,14 @@ import {
 } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import { BezelButton } from "@shadeui/ui";
-import { ArrowDown, ArrowUp, ChevronDown } from "lucide-react";
-import { UI_COPY, type ChatEventDto, type ChatView } from "@goosefs/types";
+import { ArrowDown, ArrowUp, ChevronDown, Paperclip } from "lucide-react";
+import { UI_COPY, type ChatAttachmentDto, type ChatEventDto, type ChatView } from "@goosefs/types";
+import { api } from "../../api/client";
 import TextareaAutosize from "react-textarea-autosize";
 import remarkGfm from "remark-gfm";
 
 const markdownPlugins = [remarkGfm];
+const ATTACHMENT_ACCEPT = ".png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.md,.csv,.json,.zip,.rs,.py,.js,.ts,.tsx,.jsx,.go,.java,.c,.h,.cpp,.cc,.css,.html,.xml,.yml,.yaml,.toml,.sql,.sh,.vue,.kt,.swift,.rb,.php,.cs";
 const convertMessage = (message: ThreadMessageLike) => message;
 
 function firstLine(text: string, max: number): string {
@@ -95,7 +97,7 @@ function chatMessages(chat: ChatView): ThreadMessageLike[] {
     role: message.role,
     content: message.content,
     createdAt: new Date(message.createdAt),
-    metadata: { custom: { timeline: message.timeline } },
+    metadata: { custom: { timeline: message.timeline, attachments: message.attachments ?? [] } },
     ...(message.role === "assistant" && { status: { type: "complete", reason: "stop" } }),
   }));
 
@@ -119,9 +121,30 @@ function chatMessages(chat: ChatView): ThreadMessageLike[] {
   return messages;
 }
 
+function MessageFile({ item }: { item: ChatAttachmentDto }) {
+  const [url, setUrl] = useState("");
+  useEffect(() => {
+    if (!item.mime.startsWith("image/")) return;
+    let alive = true;
+    let objectUrl = "";
+    api.chatAttachment(item.id).then((blob) => {
+      if (!alive) return;
+      objectUrl = URL.createObjectURL(blob);
+      setUrl(objectUrl);
+    }).catch(() => {});
+    return () => {
+      alive = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [item.id, item.mime]);
+  if (url) return <img className="qa-attachment-thumb" src={url} alt={item.name} />;
+  return <span className="qa-attachment-name">{item.name}</span>;
+}
+
 function QaMessage() {
   const role = useAuiState((state) => state.message.role);
   const timeline = useAuiState((state) => state.message.metadata.custom.timeline) as ChatEventDto[] | undefined;
+  const attachments = useAuiState((state) => state.message.metadata.custom.attachments) as ChatAttachmentDto[] | undefined;
   const phase = useAuiState((state) => state.message.metadata.custom.phase);
   const running = useAuiState((state) => state.message.status?.type === "running");
   const hasParts = useAuiState((state) => state.message.parts.length > 0);
@@ -129,6 +152,11 @@ function QaMessage() {
   if (role === "user") {
     return (
       <MessagePrimitive.Root className="qa-user-message">
+        {attachments?.length ? (
+          <div className="qa-message-files">
+            {attachments.map((item) => <MessageFile key={item.id} item={item} />)}
+          </div>
+        ) : null}
         <MessagePrimitive.Parts />
       </MessagePrimitive.Root>
     );
@@ -154,13 +182,15 @@ const renderMessage = () => <QaMessage />;
 type QaThreadProps = {
   chat: ChatView;
   draft: string;
+  files: File[];
   onDraftChange: (value: string) => void;
+  onFilesChange: (files: File[]) => void;
   onSend: (text: string) => Promise<void>;
   busy: boolean;
   unavailable: boolean;
 };
 
-export default function QaThread({ chat, draft, onDraftChange, onSend, busy, unavailable }: QaThreadProps) {
+export default function QaThread({ chat, draft, files, onDraftChange, onFilesChange, onSend, busy, unavailable }: QaThreadProps) {
   const messages = useMemo(() => chatMessages(chat), [chat]);
   const running = chat.phase !== "idle";
   const runtime = useExternalStoreRuntime<ThreadMessageLike>({
@@ -175,10 +205,22 @@ export default function QaThread({ chat, draft, onDraftChange, onSend, busy, una
   const blocked = busy || unavailable || running;
   const text = draft.trim();
   const empty = messages.length === 0;
+  const fileRef = useRef<HTMLInputElement>(null);
+  const canSend = !blocked && (Boolean(text) || files.length > 0);
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!blocked && text) void onSend(text);
+    if (canSend) void onSend(text);
+  };
+
+  const addFiles = (list: FileList | null) => {
+    const next = [...files];
+    for (const file of Array.from(list ?? [])) {
+      if (next.length >= 5) break;
+      next.push(file);
+    }
+    if (fileRef.current) fileRef.current.value = "";
+    onFilesChange(next);
   };
 
   return (
@@ -196,7 +238,41 @@ export default function QaThread({ chat, draft, onDraftChange, onSend, busy, una
                 <ArrowDown size={14} aria-hidden />
                 回到最新
               </ThreadPrimitive.ScrollToBottom>
+              <div className="qa-composer-box">
+                {files.length ? (
+                  <ul className="qa-pending-files">
+                    {files.map((file, index) => (
+                      <li key={`${file.name}-${file.size}-${index}`} className="qa-pending-file">
+                        <span>{file.name}</span>
+                        <button
+                          type="button"
+                          aria-label={`移除${file.name}`}
+                          onClick={() => onFilesChange(files.filter((_, item) => item !== index))}
+                        >
+                          ×
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
               <form className="qa-composer" onSubmit={submit}>
+                <input
+                  ref={fileRef}
+                  type="file"
+                  hidden
+                  multiple
+                  accept={ATTACHMENT_ACCEPT}
+                  onChange={(event) => addFiles(event.target.files)}
+                />
+                <button
+                  type="button"
+                  className="qa-attach"
+                  aria-label="添加附件"
+                  disabled={blocked || files.length >= 5}
+                  onClick={() => fileRef.current?.click()}
+                >
+                  <Paperclip size={16} />
+                </button>
                 <TextareaAutosize
                   className="qa-input"
                   value={draft}
@@ -222,9 +298,10 @@ export default function QaThread({ chat, draft, onDraftChange, onSend, busy, una
                   iconOnly
                   leftIcon={<ArrowUp size={16} />}
                   aria-label={UI_COPY.qaSend}
-                  disabled={blocked || !text}
+                  disabled={!canSend}
                 />
               </form>
+              </div>
               {running ? <p id="qa-send-status" className="qa-send-status" role="status">{UI_COPY.qaBusy}</p> : null}
             </ThreadPrimitive.ViewportFooter>
           </div>

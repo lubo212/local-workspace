@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use attach::{EnvPair, McpServer};
 pub use attach::SessionAttach;
-pub use link::Update;
+pub use link::{prompt_content, PromptImage, Update};
 use link::{Host, Link, Opened, PermissionAnswer, PermissionRequest};
 pub use process::launch_codebuddy;
 
@@ -104,6 +104,16 @@ impl Pool {
     }
 
     pub fn prompt(&self, agent_id: &str, text: &str, host: &mut dyn Host) -> Result<String, String> {
+        self.prompt_with_images(agent_id, text, &[], host)
+    }
+
+    pub fn prompt_with_images(
+        &self,
+        agent_id: &str,
+        text: &str,
+        images: &[PromptImage],
+        host: &mut dyn Host,
+    ) -> Result<String, String> {
         let slot = {
             let slots = self.slots.lock().map_err(|_| "ACP 连接已关闭".to_string())?;
             slots
@@ -112,7 +122,7 @@ impl Pool {
                 .ok_or_else(|| "这个智能体还没有 ACP 连接".to_string())?
         };
         let mut link = slot.link.lock().map_err(|_| "ACP 连接已关闭".to_string())?;
-        match link.prompt(text, host) {
+        match link.prompt(text, images, host) {
             Ok(reason) => Ok(reason),
             Err(err) => {
                 let broken = err.broken;
@@ -304,6 +314,7 @@ pub fn run_chat_turn(
     cwd: &Path,
     session_id: Option<&str>,
     prompt: &str,
+    images: &[PromptImage],
     attach: &SessionAttach,
     record: Recorder,
     launch: Launcher,
@@ -323,7 +334,7 @@ pub fn run_chat_turn(
         pool.connect(agent_id, cwd, None, attach, &mut host)?;
     }
     host.prompting = true;
-    let prompted = pool.prompt(agent_id, prompt, &mut host);
+    let prompted = pool.prompt_with_images(agent_id, prompt, images, &mut host);
     let reply = std::mem::take(&mut host.reply);
     pool.close(agent_id)?;
     prompted?;
@@ -782,6 +793,7 @@ mod tests {
             Path::new("/tmp"),
             Some("sess-keep"),
             "你好",
+            &[],
             &SessionAttach::default(),
             record,
             Box::new(move |_cwd| {

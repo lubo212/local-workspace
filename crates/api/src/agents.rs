@@ -67,6 +67,16 @@ pub struct ClaimedTask {
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_credential: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<ClaimedAttachment>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimedAttachment {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
 }
 
 pub struct RuntimeInput<'a> {
@@ -745,6 +755,7 @@ pub fn claim(conn: &mut Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         prompt,
         kind: "board".to_string(),
         api_credential: None,
+        attachments: Vec::new(),
     };
     tx.commit().map_err(sql_err)?;
     Ok(Some(claimed))

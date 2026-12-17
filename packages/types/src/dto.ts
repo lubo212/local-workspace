@@ -249,11 +249,20 @@ export const ChatEventDtoSchema = z.object({
 });
 export type ChatEventDto = z.infer<typeof ChatEventDtoSchema>;
 
+export const ChatAttachmentDtoSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  mime: z.string(),
+  size: z.number(),
+});
+export type ChatAttachmentDto = z.infer<typeof ChatAttachmentDtoSchema>;
+
 export const ChatMessageDtoSchema = z.object({
   id: z.string(),
   role: z.enum(["user", "assistant"]),
   content: z.string(),
   createdAt: z.string(),
+  attachments: z.array(ChatAttachmentDtoSchema).optional(),
   runId: z.string().optional(),
   timeline: z.array(ChatEventDtoSchema).optional(),
 });

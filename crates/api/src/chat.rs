@@ -1,3 +1,6 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
@@ -22,6 +25,15 @@ pub struct ChatAgentDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ChatAttachmentDto {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    pub size: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChatEventDto {
     pub seq: i64,
     pub kind: String,
@@ -37,6 +49,8 @@ pub struct ChatMessageDto {
     pub role: String,
     pub content: String,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<ChatAttachmentDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -158,34 +172,42 @@ pub fn view(conn: &Connection) -> Result<ChatView, Fail> {
         .map_err(sql_err)?;
     let run = if phase == "running" { running_run(conn)? } else { None };
     let events = load_events(conn, run.as_ref().map(|run| run.id.as_str()))?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT m.id, m.role, m.content, m.created_at, m.run_id
-             FROM chat_messages m LEFT JOIN chat_runs r ON r.id = m.run_id
-             WHERE m.session_id = ?1
-             ORDER BY COALESCE(r.started_at, m.created_at), m.rowid",
-        )
-        .map_err(sql_err)?;
-    let messages = stmt
-        .query_map(params![SESSION_ID], |row| {
-            let run_id: Option<String> = row.get(4)?;
-            let timeline = run_id
-                .as_ref()
-                .and_then(|id| events.get(id))
-                .map(|items| process_events(items))
-                .unwrap_or_default();
-            Ok(ChatMessageDto {
-                id: row.get(0)?,
-                role: row.get(1)?,
-                content: row.get(2)?,
-                created_at: row.get(3)?,
-                run_id,
-                timeline,
+    let mut messages = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.id, m.role, m.content, m.created_at, m.run_id
+                 FROM chat_messages m LEFT JOIN chat_runs r ON r.id = m.run_id
+                 WHERE m.session_id = ?1
+                 ORDER BY COALESCE(r.started_at, m.created_at), m.rowid",
+            )
+            .map_err(sql_err)?;
+        let mapped = stmt
+            .query_map(params![SESSION_ID], |row| {
+                let run_id: Option<String> = row.get(4)?;
+                let timeline = run_id
+                    .as_ref()
+                    .and_then(|id| events.get(id))
+                    .map(|items| process_events(items))
+                    .unwrap_or_default();
+                Ok(ChatMessageDto {
+                    id: row.get(0)?,
+                    role: row.get(1)?,
+                    content: row.get(2)?,
+                    created_at: row.get(3)?,
+                    attachments: Vec::new(),
+                    run_id,
+                    timeline,
+                })
             })
-        })
-        .map_err(sql_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(sql_err)?;
+            .map_err(sql_err)?;
+        mapped.collect::<Result<Vec<_>, _>>().map_err(sql_err)?
+    };
+    let grouped = load_attachments(conn)?;
+    for message in &mut messages {
+        if let Some(items) = grouped.get(&message.id) {
+            message.attachments = items.clone();
+        }
+    }
     let timeline = run.as_ref().and_then(|run| events.get(&run.id)).cloned();
     Ok(ChatView {
         id: SESSION_ID.to_string(),
@@ -276,18 +298,44 @@ pub fn ensure_agent(conn: &Connection, runtime_id: &str) -> Result<ChatView, Fai
     view(conn)
 }
 
+pub struct IncomingFile {
+    pub name: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+impl IncomingFile {
+    fn mime_is_recorded(&self) -> bool {
+        !self.mime.contains('\0')
+    }
+}
+
+pub fn attachment_dir(database: &Path) -> PathBuf {
+    database
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("chat-attachments")
+}
+
 pub fn send(conn: &Connection, body: &str) -> Result<ChatView, Fail> {
+    send_with(conn, Path::new("."), body, &[])
+}
+
+pub fn send_with(conn: &Connection, dir: &Path, body: &str, files: &[IncomingFile]) -> Result<ChatView, Fail> {
     let body = body.trim();
-    if body.is_empty() || body.chars().count() > 8000 {
+    if (body.is_empty() && files.is_empty()) || body.chars().count() > 8000 {
         return Err(Fail::bad("内容无效"));
     }
+    let prepared = prepare_files(files)?;
     let tx = conn.unchecked_transaction().map_err(sql_err)?;
     ensure_session(&tx)?;
-    let phase: String = tx.query_row(
-        "SELECT phase FROM chat_sessions WHERE id = ?1",
-        params![SESSION_ID],
-        |row| row.get(0),
-    ).map_err(sql_err)?;
+    let phase: String = tx
+        .query_row(
+            "SELECT phase FROM chat_sessions WHERE id = ?1",
+            params![SESSION_ID],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
     if phase != "idle" {
         return Err(Fail::conflict("请等上一轮回复结束后再发送"));
     }
@@ -295,13 +343,26 @@ pub fn send(conn: &Connection, body: &str) -> Result<ChatView, Fail> {
     if agent.runtime_status != "online" {
         return Err(Fail::bad("运行时不在线"));
     }
+    let stored = write_files(dir, &prepared)?;
+    let mut pending = PendingFiles {
+        paths: stored.iter().map(|file| file.path.clone()).collect(),
+        keep: false,
+    };
     let now = now_iso();
+    let message_id = auth::new_id();
     tx.execute(
         "INSERT INTO chat_messages (id, session_id, role, content, created_at)
          VALUES (?1, ?2, 'user', ?3, ?4)",
-        params![auth::new_id(), SESSION_ID, body, now],
+        params![message_id, SESSION_ID, body, now],
     )
     .map_err(sql_err)?;
+    for file in &stored {
+        tx.execute(
+            "INSERT INTO chat_attachments (id, message_id, name, mime, size) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![file.id, message_id, file.name, file.mime, file.size],
+        )
+        .map_err(sql_err)?;
+    }
     tx.execute(
         "UPDATE chat_sessions
          SET follow_up = ?1, phase = 'waiting', updated_at = ?2
@@ -311,7 +372,33 @@ pub fn send(conn: &Connection, body: &str) -> Result<ChatView, Fail> {
     .map_err(sql_err)?;
     let next = view(&tx)?;
     tx.commit().map_err(sql_err)?;
+    pending.keep = true;
     Ok(next)
+}
+
+pub fn read_attachment(conn: &Connection, dir: &Path, id: &str) -> Result<(String, String, Vec<u8>), Fail> {
+    if uuid::Uuid::parse_str(id).is_err() {
+        return Err(Fail::not_found("附件不存在"));
+    }
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT a.name, a.mime, m.session_id
+             FROM chat_attachments a
+             JOIN chat_messages m ON m.id = a.message_id
+             WHERE a.id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let Some((name, mime, session_id)) = row else {
+        return Err(Fail::not_found("附件不存在"));
+    };
+    if session_id != SESSION_ID {
+        return Err(Fail::not_found("附件不存在"));
+    }
+    let bytes = fs::read(dir.join(id)).map_err(|_| Fail::not_found("附件不存在"))?;
+    Ok((mime, name, bytes))
 }
 
 pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result<Option<ClaimedTask>, Fail> {
@@ -336,7 +423,8 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         return Ok(None);
     };
     let prompt = follow_up.unwrap_or_default().trim().to_string();
-    if prompt.is_empty() {
+    let attachments = latest_user_attachments(conn)?;
+    if prompt.is_empty() && attachments.is_empty() {
         conn.execute(
             "UPDATE chat_sessions SET phase = 'idle', follow_up = NULL, updated_at = ?1 WHERE id = ?2",
             params![now_iso(), SESSION_ID],
@@ -382,6 +470,14 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         resume,
         prompt,
         api_credential,
+        attachments: attachments
+            .into_iter()
+            .map(|item| agents::ClaimedAttachment {
+                id: item.id,
+                name: item.name,
+                mime: item.mime,
+            })
+            .collect(),
     }))
 }
 
@@ -548,6 +644,180 @@ pub fn append_events(
 
 fn clip_chars(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
+}
+
+const MAX_ATTACHMENTS: usize = 5;
+const MAX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
+const ALLOWED_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "pdf", "txt", "md", "csv", "json", "zip", "rs", "py", "js", "ts", "tsx",
+    "jsx", "go", "java", "c", "h", "cpp", "cc", "hpp", "css", "html", "xml", "yml", "yaml", "toml", "sql", "sh",
+    "vue", "svelte", "kt", "swift", "rb", "php", "cs",
+];
+
+struct PreparedFile<'a> {
+    name: String,
+    mime: String,
+    bytes: &'a [u8],
+}
+
+struct StoredFile {
+    id: String,
+    name: String,
+    mime: String,
+    size: i64,
+    path: PathBuf,
+}
+
+struct PendingFiles {
+    paths: Vec<PathBuf>,
+    keep: bool,
+}
+
+impl Drop for PendingFiles {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        for path in &self.paths {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn prepare_files(files: &[IncomingFile]) -> Result<Vec<PreparedFile<'_>>, Fail> {
+    if files.len() > MAX_ATTACHMENTS {
+        return Err(Fail::bad("一轮最多 5 个附件"));
+    }
+    files.iter().map(prepare_file).collect()
+}
+
+fn prepare_file(file: &IncomingFile) -> Result<PreparedFile<'_>, Fail> {
+    if file.bytes.is_empty() || file.bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err(Fail::bad("附件大小不合法"));
+    }
+    if !file.mime_is_recorded() {
+        return Err(Fail::bad("不支持的附件类型"));
+    }
+    let name = file_name(&file.name)?;
+    let mime = stored_mime(&name)?;
+    Ok(PreparedFile {
+        name,
+        mime,
+        bytes: &file.bytes,
+    })
+}
+
+fn file_name(raw: &str) -> Result<String, Fail> {
+    let base = raw.trim().rsplit(['/', '\\']).next().unwrap_or("").trim();
+    if base.is_empty()
+        || base == "."
+        || base == ".."
+        || base.len() > 200
+        || base.chars().any(|ch| ch.is_control())
+    {
+        return Err(Fail::bad("文件名无效"));
+    }
+    Ok(base.to_string())
+}
+
+fn stored_mime(name: &str) -> Result<String, Fail> {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !ALLOWED_EXTENSIONS.contains(&ext.as_str()) {
+        return Err(Fail::bad("不支持的附件类型"));
+    }
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "txt" | "md" | "csv" | "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "go" | "java" | "c" | "h" | "cpp"
+        | "cc" | "hpp" | "css" | "html" | "xml" | "yml" | "yaml" | "toml" | "sql" | "sh" | "vue" | "svelte"
+        | "kt" | "swift" | "rb" | "php" | "cs" => "text/plain",
+        "json" => "application/json",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    };
+    Ok(mime.to_string())
+}
+
+fn write_files(dir: &Path, files: &[PreparedFile<'_>]) -> Result<Vec<StoredFile>, Fail> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    fs::create_dir_all(dir).map_err(|err| Fail::internal(format!("附件目录失败: {err}")))?;
+    let mut stored: Vec<StoredFile> = Vec::new();
+    for file in files {
+        let id = auth::new_id();
+        let path = dir.join(&id);
+        if let Err(err) = fs::write(&path, file.bytes) {
+            for item in &stored {
+                let _ = fs::remove_file(&item.path);
+            }
+            return Err(Fail::internal(format!("写入附件失败: {err}")));
+        }
+        stored.push(StoredFile {
+            id,
+            name: file.name.clone(),
+            mime: file.mime.clone(),
+            size: file.bytes.len() as i64,
+            path,
+        });
+    }
+    Ok(stored)
+}
+
+fn load_attachments(conn: &Connection) -> Result<std::collections::HashMap<String, Vec<ChatAttachmentDto>>, Fail> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.message_id, a.id, a.name, a.mime, a.size
+             FROM chat_attachments a
+             JOIN chat_messages m ON m.id = a.message_id
+             WHERE m.session_id = ?1
+             ORDER BY a.rowid",
+        )
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params![SESSION_ID], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                ChatAttachmentDto {
+                    id: row.get(1)?,
+                    name: row.get(2)?,
+                    mime: row.get(3)?,
+                    size: row.get(4)?,
+                },
+            ))
+        })
+        .map_err(sql_err)?;
+    let mut grouped = std::collections::HashMap::new();
+    for row in rows {
+        let (message_id, item) = row.map_err(sql_err)?;
+        grouped.entry(message_id).or_insert_with(Vec::new).push(item);
+    }
+    Ok(grouped)
+}
+
+fn latest_user_attachments(conn: &Connection) -> Result<Vec<ChatAttachmentDto>, Fail> {
+    let message_id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM chat_messages
+             WHERE session_id = ?1 AND role = 'user'
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1",
+            params![SESSION_ID],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let Some(message_id) = message_id else {
+        return Ok(Vec::new());
+    };
+    let grouped = load_attachments(conn)?;
+    Ok(grouped.get(&message_id).cloned().unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -785,5 +1055,88 @@ mod tests {
         let err = send(conn, "还在吗").unwrap_err();
         assert_eq!(err.status, 400);
         assert_eq!(err.message, "运行时不在线");
+    }
+
+    #[test]
+    fn attachment_metadata_is_claimable_without_text_or_bytes() {
+        let (mut db, auth, runtime_id) = ready();
+        let conn = &mut db.conn;
+        ensure_agent(conn, &runtime_id).unwrap();
+        let dir = std::env::temp_dir().join(format!("goosefs-attach-{}", auth::new_id()));
+        let secret = b"SECRETFILEBYTES";
+        let view = send_with(
+            conn,
+            &dir,
+            "",
+            &[IncomingFile {
+                name: "notes/secret.txt".into(),
+                mime: "text/plain".into(),
+                bytes: secret.to_vec(),
+            }],
+        )
+        .unwrap();
+        let message = view.messages.last().unwrap();
+        assert_eq!(message.content, "");
+        assert_eq!(message.attachments.len(), 1);
+        assert_eq!(message.attachments[0].name, "secret.txt");
+        assert_eq!(message.attachments[0].mime, "text/plain");
+        let json = serde_json::to_string(&view).unwrap();
+        assert!(!json.contains("SECRETFILEBYTES"));
+        let claimed = agents::claim(conn, &auth, "machine-1").unwrap().unwrap();
+        assert_eq!(claimed.kind, "chat");
+        assert!(claimed.prompt.is_empty());
+        assert_eq!(claimed.attachments[0].name, "secret.txt");
+        let (mime, name, bytes) = read_attachment(conn, &dir, &claimed.attachments[0].id).unwrap();
+        assert_eq!((mime.as_str(), name.as_str(), bytes.as_slice()), ("text/plain", "secret.txt", secret.as_slice()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_and_illegal_attachments_are_rejected() {
+        let (db, _auth, runtime_id) = ready();
+        let conn = &db.conn;
+        ensure_agent(conn, &runtime_id).unwrap();
+        let dir = std::env::temp_dir().join(format!("goosefs-attach-{}", auth::new_id()));
+        assert_eq!(send(conn, "  ").unwrap_err().message, "内容无效");
+        assert_eq!(send_with(conn, &dir, "", &[]).unwrap_err().message, "内容无效");
+        assert_eq!(
+            send_with(
+                conn,
+                &dir,
+                "看",
+                &[IncomingFile {
+                    name: "run.exe".into(),
+                    mime: "application/octet-stream".into(),
+                    bytes: b"MZ".to_vec(),
+                }],
+            )
+            .unwrap_err()
+            .message,
+            "不支持的附件类型"
+        );
+        assert_eq!(
+            send_with(
+                conn,
+                &dir,
+                "看",
+                &[IncomingFile {
+                    name: "big.txt".into(),
+                    mime: "text/plain".into(),
+                    bytes: vec![b'a'; MAX_ATTACHMENT_BYTES + 1],
+                }],
+            )
+            .unwrap_err()
+            .message,
+            "附件大小不合法"
+        );
+        let many: Vec<_> = (0..6)
+            .map(|index| IncomingFile {
+                name: format!("n{index}.txt"),
+                mime: "text/plain".into(),
+                bytes: b"x".to_vec(),
+            })
+            .collect();
+        assert_eq!(send_with(conn, &dir, "看", &many).unwrap_err().message, "一轮最多 5 个附件");
+        assert!(view(conn).unwrap().messages.is_empty());
     }
 }

@@ -1017,6 +1017,60 @@ select {
   visibility: hidden;
 }
 
+.qa-composer-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.qa-pending-files,
+.qa-message-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.qa-pending-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  max-width: 100%;
+  padding: 0.15rem 0.45rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--bg-surface);
+  font-size: 0.75rem;
+}
+
+.qa-pending-file button,
+.qa-attach {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  padding: 0.2rem;
+}
+
+.qa-attach:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.qa-attachment-name {
+  font-size: 0.75rem;
+}
+
+.qa-attachment-thumb {
+  display: block;
+  max-width: 8rem;
+  max-height: 6rem;
+  border-radius: 0.4rem;
+  object-fit: cover;
+}
+
 .qa-composer {
   display: flex;
   align-items: flex-end;

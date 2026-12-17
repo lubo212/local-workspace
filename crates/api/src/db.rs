@@ -210,7 +210,15 @@ fn ensure_agent_schema(conn: &Connection) -> Result<(), Fail> {
             created_at TEXT NOT NULL,
             UNIQUE (run_id, seq)
         );
-        CREATE INDEX IF NOT EXISTS chat_events_run_idx ON chat_events(run_id, seq);",
+        CREATE INDEX IF NOT EXISTS chat_events_run_idx ON chat_events(run_id, seq);
+        CREATE TABLE IF NOT EXISTS chat_attachments (
+            id TEXT PRIMARY KEY,
+            message_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            mime TEXT NOT NULL,
+            size INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS chat_attachments_message_idx ON chat_attachments(message_id);",
     )
     .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
     if table_exists(conn, "chat_messages")? && !column_exists(conn, "chat_messages", "run_id")? {
