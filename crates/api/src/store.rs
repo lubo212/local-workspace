@@ -14,6 +14,8 @@ pub struct ProjectDto {
     pub id: String,
     pub name: String,
     pub slug: String,
+    pub description: String,
+    pub work_path: String,
     pub sort_order: i64,
     pub archived: bool,
 }
@@ -33,6 +35,7 @@ pub struct LabelDto {
     pub id: String,
     pub name: String,
     pub color: String,
+    pub description: String,
     pub sort_order: i64,
 }
 
@@ -260,7 +263,7 @@ pub fn workspace(conn: &Connection, workspace_id: &str) -> Result<Value, Fail> {
 pub fn list_projects(conn: &Connection, workspace_id: &str) -> Result<Vec<ProjectDto>, Fail> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, name, slug, sort_order, archived FROM projects
+            "SELECT id, name, slug, sort_order, archived, description, work_path FROM projects
              WHERE workspace_id = ?1 AND archived = 0
              ORDER BY sort_order ASC, name ASC",
         )
@@ -273,6 +276,8 @@ pub fn list_projects(conn: &Connection, workspace_id: &str) -> Result<Vec<Projec
                 slug: row.get(2)?,
                 sort_order: row.get(3)?,
                 archived: row.get::<_, i64>(4)? == 1,
+                description: row.get(5)?,
+                work_path: row.get(6)?,
             })
         })
         .map_err(sql_err)?;
@@ -281,7 +286,7 @@ pub fn list_projects(conn: &Connection, workspace_id: &str) -> Result<Vec<Projec
 
 pub fn get_project(conn: &Connection, workspace_id: &str, project_id: &str) -> Result<Option<ProjectDto>, Fail> {
     conn.query_row(
-        "SELECT id, name, slug, sort_order, archived FROM projects WHERE id = ?1 AND workspace_id = ?2",
+        "SELECT id, name, slug, sort_order, archived, description, work_path FROM projects WHERE id = ?1 AND workspace_id = ?2",
         params![project_id, workspace_id],
         |row| {
             Ok(ProjectDto {
@@ -290,6 +295,8 @@ pub fn get_project(conn: &Connection, workspace_id: &str, project_id: &str) -> R
                 slug: row.get(2)?,
                 sort_order: row.get(3)?,
                 archived: row.get::<_, i64>(4)? == 1,
+                description: row.get(5)?,
+                work_path: row.get(6)?,
             })
         },
     )
@@ -297,7 +304,16 @@ pub fn get_project(conn: &Connection, workspace_id: &str, project_id: &str) -> R
     .map_err(sql_err)
 }
 
-pub fn create_project(conn: &Connection, workspace_id: &str, name: &str, slug: Option<&str>) -> Result<ProjectDto, Fail> {
+pub fn create_project(
+    conn: &Connection,
+    workspace_id: &str,
+    name: &str,
+    slug: Option<&str>,
+    description: &str,
+    work_path: &str,
+) -> Result<ProjectDto, Fail> {
+    let description = required_description(description, "项目描述")?;
+    let work_path = validate_work_path(work_path)?;
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 120 {
         return Err(Fail::bad("参数错误"));
@@ -315,15 +331,58 @@ pub fn create_project(conn: &Connection, workspace_id: &str, name: &str, slug: O
     let id = auth::new_id();
     let sort_order = list_projects(conn, workspace_id)?.len() as i64;
     let inserted = conn.execute(
-        "INSERT INTO projects (id, workspace_id, name, slug, sort_order, archived, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
-        params![id, workspace_id, name, slug_owned, sort_order, created_at],
+        "INSERT INTO projects (id, workspace_id, name, slug, sort_order, archived, created_at, updated_at, description, work_path)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6, ?7, ?8)",
+        params![id, workspace_id, name, slug_owned, sort_order, created_at, description, work_path],
     );
     if inserted.is_err() {
         return Err(Fail::conflict("项目 slug 已存在"));
     }
     ensure_default_theme(conn, &id)?;
     get_project(conn, workspace_id, &id)?.ok_or_else(|| Fail::internal("创建后读取失败"))
+}
+
+pub(crate) fn routing_text<'a>(value: &'a str, field: &str) -> Result<&'a str, Fail> {
+    let value = value.trim();
+    if value.chars().count() > 2000 {
+        return Err(Fail::bad(format!("{field}不能超过 2000 字")));
+    }
+    Ok(value)
+}
+
+fn required_description<'a>(value: &'a str, field: &str) -> Result<&'a str, Fail> {
+    let value = routing_text(value, field)?;
+    if value.is_empty() {
+        return Err(Fail::bad(format!("请填写{field}")));
+    }
+    Ok(value)
+}
+
+fn validate_work_path(value: &str) -> Result<&str, Fail> {
+    let value = value.trim();
+    if value.chars().count() > 1024 || value.chars().any(char::is_control) {
+        return Err(Fail::bad("工作路径不能超过 1024 字，且不能包含控制字符"));
+    }
+    Ok(value)
+}
+
+pub fn patch_project(
+    conn: &Connection,
+    workspace_id: &str,
+    project_id: &str,
+    description: Option<&str>,
+    work_path: Option<&str>,
+) -> Result<ProjectDto, Fail> {
+    let current = get_project(conn, workspace_id, project_id)?
+        .filter(|project| !project.archived)
+        .ok_or_else(|| Fail::not_found("项目不存在"))?;
+    let description = routing_text(description.unwrap_or(&current.description), "项目描述")?;
+    let work_path = validate_work_path(work_path.unwrap_or(&current.work_path))?;
+    conn.execute(
+        "UPDATE projects SET description = ?1, work_path = ?2, updated_at = ?3 WHERE id = ?4",
+        params![description, work_path, now_iso(), project_id],
+    ).map_err(sql_err)?;
+    get_project(conn, workspace_id, project_id)?.ok_or_else(|| Fail::internal("更新后读取失败"))
 }
 
 pub fn archive_project(conn: &Connection, workspace_id: &str, project_id: &str) -> Result<bool, Fail> {
@@ -352,13 +411,15 @@ pub struct ThemeDto {
     pub id: String,
     pub name: String,
     pub is_default: bool,
+    pub description: String,
+    pub scenarios: String,
     pub sort_order: i64,
 }
 
 pub fn list_themes(conn: &Connection, project_id: &str) -> Result<Vec<ThemeDto>, Fail> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, name, is_default, sort_order FROM themes
+            "SELECT id, name, is_default, sort_order, description, scenarios FROM themes
              WHERE project_id = ?1 AND deleted_at IS NULL
              ORDER BY is_default DESC, sort_order ASC, created_at ASC",
         )
@@ -370,6 +431,8 @@ pub fn list_themes(conn: &Connection, project_id: &str) -> Result<Vec<ThemeDto>,
                 name: row.get(1)?,
                 is_default: row.get::<_, i64>(2)? == 1,
                 sort_order: row.get(3)?,
+                description: row.get(4)?,
+                scenarios: row.get(5)?,
             })
         })
         .map_err(sql_err)?;
@@ -450,11 +513,13 @@ struct ThemeRow {
     name: String,
     is_default: bool,
     sort_order: i64,
+    description: String,
+    scenarios: String,
 }
 
 fn get_theme_row(conn: &Connection, theme_id: &str) -> Result<Option<ThemeRow>, Fail> {
     conn.query_row(
-        "SELECT id, project_id, name, is_default, sort_order FROM themes
+        "SELECT id, project_id, name, is_default, sort_order, description, scenarios FROM themes
          WHERE id = ?1 AND deleted_at IS NULL",
         params![theme_id],
         |row| {
@@ -464,6 +529,8 @@ fn get_theme_row(conn: &Connection, theme_id: &str) -> Result<Option<ThemeRow>, 
                 name: row.get(2)?,
                 is_default: row.get::<_, i64>(3)? == 1,
                 sort_order: row.get(4)?,
+                description: row.get(5)?,
+                scenarios: row.get(6)?,
             })
         },
     )
@@ -491,8 +558,17 @@ fn resolve_theme(conn: &Connection, project_id: &str, theme_id: Option<&str>) ->
     Ok(theme.id)
 }
 
-pub fn create_theme(conn: &Connection, workspace_id: &str, project_id: &str, name: &str) -> Result<ThemeDto, Fail> {
-    if get_project(conn, workspace_id, project_id)?.is_none() {
+pub fn create_theme(
+    conn: &Connection,
+    workspace_id: &str,
+    project_id: &str,
+    name: &str,
+    description: &str,
+    scenarios: &str,
+) -> Result<ThemeDto, Fail> {
+    let description = required_description(description, "主题描述")?;
+    let scenarios = routing_text(scenarios, "适用场景")?;
+    if !get_project(conn, workspace_id, project_id)?.is_some_and(|project| !project.archived) {
         return Err(Fail::not_found("项目不存在"));
     }
     let name = theme_name_ok(name)?;
@@ -511,9 +587,9 @@ pub fn create_theme(conn: &Connection, workspace_id: &str, project_id: &str, nam
     let created_at = now_iso();
     let id = auth::new_id();
     conn.execute(
-        "INSERT INTO themes (id, project_id, name, is_default, sort_order, created_at, updated_at, deleted_at)
-         VALUES (?1, ?2, ?3, 0, ?4, ?5, ?5, NULL)",
-        params![id, project_id, name, sort_order, created_at],
+        "INSERT INTO themes (id, project_id, name, is_default, sort_order, created_at, updated_at, description, scenarios)
+         VALUES (?1, ?2, ?3, 0, ?4, ?5, ?5, ?6, ?7)",
+        params![id, project_id, name, sort_order, created_at, description, scenarios],
     )
     .map_err(sql_err)?;
     Ok(ThemeDto {
@@ -521,31 +597,44 @@ pub fn create_theme(conn: &Connection, workspace_id: &str, project_id: &str, nam
         name: name.to_string(),
         is_default: false,
         sort_order,
+        description: description.to_string(),
+        scenarios: scenarios.to_string(),
     })
 }
 
-pub fn rename_theme(conn: &Connection, workspace_id: &str, theme_id: &str, name: &str) -> Result<ThemeDto, Fail> {
+pub fn patch_theme(
+    conn: &Connection,
+    workspace_id: &str,
+    theme_id: &str,
+    name: Option<&str>,
+    description: Option<&str>,
+    scenarios: Option<&str>,
+) -> Result<ThemeDto, Fail> {
     let theme = get_theme_row(conn, theme_id)?.ok_or_else(|| Fail::not_found("主题不存在"))?;
-    if get_project(conn, workspace_id, &theme.project_id)?.is_none() {
+    if !get_project(conn, workspace_id, &theme.project_id)?.is_some_and(|project| !project.archived) {
         return Err(Fail::not_found("主题不存在"));
     }
-    if theme.is_default {
-        return Err(Fail::bad("不能修改默认主题"));
+    if theme.is_default && name.is_some() {
+        return Err(Fail::bad("不能修改默认主题名称"));
     }
-    let name = theme_name_ok(name)?;
+    let name = name.map(theme_name_ok).transpose()?.unwrap_or(&theme.name);
+    let description = routing_text(description.unwrap_or(&theme.description), "主题描述")?;
+    let scenarios = routing_text(scenarios.unwrap_or(&theme.scenarios), "适用场景")?;
     if theme_name_taken(conn, &theme.project_id, name, Some(&theme.id))? {
         return Err(Fail::bad("主题名称已存在"));
     }
     conn.execute(
-        "UPDATE themes SET name = ?1, updated_at = ?2 WHERE id = ?3",
-        params![name, now_iso(), theme.id],
+        "UPDATE themes SET name = ?1, description = ?2, scenarios = ?3, updated_at = ?4 WHERE id = ?5",
+        params![name, description, scenarios, now_iso(), theme.id],
     )
     .map_err(sql_err)?;
     Ok(ThemeDto {
         id: theme.id,
         name: name.to_string(),
-        is_default: false,
+        is_default: theme.is_default,
         sort_order: theme.sort_order,
+        description: description.to_string(),
+        scenarios: scenarios.to_string(),
     })
 }
 
@@ -658,7 +747,7 @@ pub fn list_columns(conn: &Connection, workspace_id: &str) -> Result<Vec<ColumnD
 pub fn list_labels(conn: &Connection, workspace_id: &str) -> Result<Vec<LabelDto>, Fail> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, name, color, sort_order FROM labels
+            "SELECT id, name, color, sort_order, description FROM labels
              WHERE workspace_id = ?1 AND deleted_at IS NULL
              ORDER BY sort_order ASC, name ASC",
         )
@@ -670,6 +759,7 @@ pub fn list_labels(conn: &Connection, workspace_id: &str) -> Result<Vec<LabelDto
                 name: row.get(1)?,
                 color: row.get(2)?,
                 sort_order: row.get(3)?,
+                description: row.get(4)?,
             })
         })
         .map_err(sql_err)?;
@@ -737,6 +827,7 @@ pub struct TaskListQuery<'a> {
     pub project_id: Option<&'a str>,
     pub label_id: Option<&'a str>,
     pub priority: Option<&'a str>,
+    pub title: Option<&'a str>,
 }
 
 pub fn list_tasks(conn: &Connection, workspace_id: &str, query: TaskListQuery<'_>) -> Result<Vec<TaskDto>, Fail> {
@@ -764,6 +855,10 @@ pub fn list_tasks(conn: &Connection, workspace_id: &str, query: TaskListQuery<'_
     rows.retain(|row| allowed.contains(&row.project_id));
     if let Some(priority) = query.priority {
         rows.retain(|row| row.priority == priority);
+    }
+    if let Some(title) = query.title.map(str::trim).filter(|title| !title.is_empty()) {
+        let title = title.to_lowercase();
+        rows.retain(|row| row.title.to_lowercase().contains(&title));
     }
     if query.overdue {
         let today = today_in_shanghai();
@@ -948,6 +1043,22 @@ fn next_sort(conn: &Connection, project_id: &str, column_id: &str) -> Result<i64
 }
 
 fn replace_labels(conn: &Connection, task_id: &str, label_ids: &[String]) -> Result<(), Fail> {
+    let mut unique = HashSet::new();
+    for label_id in label_ids {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM labels l
+                JOIN projects p ON p.workspace_id = l.workspace_id
+                JOIN tasks t ON t.project_id = p.id
+                WHERE l.id = ?1 AND t.id = ?2 AND l.deleted_at IS NULL
+            )",
+            params![label_id, task_id],
+            |row| row.get(0),
+        ).map_err(sql_err)?;
+        if !exists || !unique.insert(label_id) {
+            return Err(Fail::bad("标签不存在或重复"));
+        }
+    }
     conn.execute("DELETE FROM task_labels WHERE task_id = ?1", params![task_id])
         .map_err(sql_err)?;
     let created_at = now_iso();
@@ -1393,7 +1504,8 @@ pub fn list_calendar(conn: &Connection, project_id: &str, from: &str, to: &str) 
         .collect())
 }
 
-pub fn create_label(conn: &Connection, workspace_id: &str, name: &str, color: &str) -> Result<LabelDto, Fail> {
+pub fn create_label(conn: &Connection, workspace_id: &str, name: &str, color: &str, description: &str) -> Result<LabelDto, Fail> {
+    let description = required_description(description, "标签描述")?;
     let name = name.trim();
     if name.is_empty() {
         return Err(Fail::bad("标签名称不能为空"));
@@ -1423,9 +1535,9 @@ pub fn create_label(conn: &Connection, workspace_id: &str, name: &str, color: &s
     let id = auth::new_id();
     let sort_order = list_labels(conn, workspace_id)?.len() as i64;
     conn.execute(
-        "INSERT INTO labels (id, workspace_id, name, color, sort_order, created_at, updated_at, deleted_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, NULL)",
-        params![id, workspace_id, name, color, sort_order, created_at],
+        "INSERT INTO labels (id, workspace_id, name, color, sort_order, created_at, updated_at, description)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+        params![id, workspace_id, name, color, sort_order, created_at, description],
     )
     .map_err(sql_err)?;
     get_label(conn, workspace_id, &id)?.ok_or_else(|| Fail::internal("创建后读取失败"))
@@ -1433,7 +1545,7 @@ pub fn create_label(conn: &Connection, workspace_id: &str, name: &str, color: &s
 
 fn get_label(conn: &Connection, workspace_id: &str, label_id: &str) -> Result<Option<LabelDto>, Fail> {
     conn.query_row(
-        "SELECT id, name, color, sort_order FROM labels
+        "SELECT id, name, color, sort_order, description FROM labels
          WHERE id = ?1 AND workspace_id = ?2 AND deleted_at IS NULL",
         params![label_id, workspace_id],
         |row| {
@@ -1442,6 +1554,7 @@ fn get_label(conn: &Connection, workspace_id: &str, label_id: &str) -> Result<Op
                 name: row.get(1)?,
                 color: row.get(2)?,
                 sort_order: row.get(3)?,
+                description: row.get(4)?,
             })
         },
     )
@@ -1455,8 +1568,10 @@ pub fn patch_label(
     label_id: &str,
     name: Option<&str>,
     color: Option<&str>,
+    description: Option<&str>,
 ) -> Result<LabelDto, Fail> {
     let current = get_label(conn, workspace_id, label_id)?.ok_or_else(|| Fail::not_found("标签不存在"))?;
+    let description = routing_text(description.unwrap_or(&current.description), "标签描述")?;
     let mut next_name = current.name.clone();
     let mut next_color = current.color.clone();
     if let Some(name) = name {
@@ -1489,8 +1604,8 @@ pub fn patch_label(
         next_color = color.to_string();
     }
     conn.execute(
-        "UPDATE labels SET name = ?1, color = ?2, updated_at = ?3 WHERE id = ?4",
-        params![next_name, next_color, now_iso(), label_id],
+        "UPDATE labels SET name = ?1, color = ?2, description = ?3, updated_at = ?4 WHERE id = ?5",
+        params![next_name, next_color, description, now_iso(), label_id],
     )
     .map_err(sql_err)?;
     get_label(conn, workspace_id, label_id)?.ok_or_else(|| Fail::internal("更新后读取失败"))

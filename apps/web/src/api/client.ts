@@ -202,19 +202,24 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  patchProject: (projectId: string, body: Partial<Pick<ProjectDto, "description" | "workPath">>) =>
+    request<ProjectDto>(`/api/v1/projects/${projectId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
   deleteProject: (projectId: string) =>
     request<void>(`/api/v1/projects/${projectId}`, { method: "DELETE" }),
   board: (projectId: string) =>
     request<BoardResponse>(`/api/v1/projects/${projectId}/board`),
-  createTheme: (projectId: string, name: string) =>
+  createTheme: (projectId: string, body: Pick<ThemeDto, "name" | "description" | "scenarios">) =>
     request<ThemeDto>(`/api/v1/projects/${projectId}/themes`, {
       method: "POST",
-      body: JSON.stringify({ name }),
+      body: JSON.stringify(body),
     }),
-  renameTheme: (themeId: string, name: string) =>
+  patchTheme: (themeId: string, body: Partial<Pick<ThemeDto, "name" | "description" | "scenarios">>) =>
     request<ThemeDto>(`/api/v1/themes/${themeId}`, {
       method: "PATCH",
-      body: JSON.stringify({ name }),
+      body: JSON.stringify(body),
     }),
   deleteTheme: (themeId: string, mode: "move" | "purge") =>
     request<void>(`/api/v1/themes/${themeId}?mode=${mode}`, {
@@ -354,7 +359,7 @@ export const api = {
     request<{ agents: AgentDto[] }>("/api/v1/agents").then((r) => r.agents),
   createAgent: (body: {
     name: string;
-    instructions?: string;
+    description?: string;
     runtimeId: string;
   }) =>
     request<AgentDto>("/api/v1/agents", {
@@ -365,7 +370,7 @@ export const api = {
     agentId: string,
     body: {
       name?: string;
-      instructions?: string;
+      description?: string;
       runtimeId?: string;
       archived?: boolean;
     },

@@ -19,7 +19,7 @@ type Draft = {
   agentId: string | null;
   savedName: string;
   name: string;
-  instructions: string;
+  description: string;
   runtimeId: string;
   acpSessionId: string | null;
   acpConnectionCount: number;
@@ -96,7 +96,7 @@ export function AgentsPage() {
       agentId: null,
       savedName: "",
       name: "",
-      instructions: "",
+      description: "",
       runtimeId: preferredRuntimeId(runtimes),
       acpSessionId: null,
       acpConnectionCount: 0,
@@ -110,7 +110,7 @@ export function AgentsPage() {
       agentId: agent.id,
       savedName: agent.name,
       name: agent.name,
-      instructions: agent.instructions,
+      description: agent.description,
       runtimeId: agent.runtimeId,
       acpSessionId: agent.acpSessionId,
       acpConnectionCount: agent.acpConnectionCount,
@@ -134,13 +134,13 @@ export function AgentsPage() {
       if (draft.mode === "create") {
         await api.createAgent({
           name,
-          instructions: draft.instructions.trim(),
+          description: draft.description.trim(),
           runtimeId: draft.runtimeId,
         });
       } else if (draft.agentId) {
         await api.patchAgent(draft.agentId, {
           name,
-          instructions: draft.instructions.trim(),
+          description: draft.description.trim(),
           runtimeId: draft.runtimeId,
         });
       }
@@ -357,8 +357,8 @@ function AgentCard({
             <StatusBadge size="sm" color="zinc" label="答疑" />
           ) : null}
         </span>
-        {agent.instructions.trim() ? (
-          <span className="agent-card-instructions">{agent.instructions}</span>
+        {agent.description.trim() ? (
+          <span className="agent-card-instructions">{agent.description}</span>
         ) : null}
         <span className="agent-card-acp">{acpLine(agent.acpConnectionCount, agent.acpSessionId)}</span>
       </span>
@@ -417,7 +417,7 @@ function AgentDrawer({
   runtimes: RuntimeDto[];
   busy: boolean;
   error: string | null;
-  onChange: (patch: Partial<Pick<Draft, "name" | "instructions" | "runtimeId">>) => void;
+  onChange: (patch: Partial<Pick<Draft, "name" | "description" | "runtimeId">>) => void;
   onClose: () => void;
   onSubmit: () => void;
   onDelete: () => void;
@@ -485,14 +485,16 @@ function AgentDrawer({
           </p>
         ) : null}
         <TextArea
-          headerLabel="行为说明"
+          headerLabel="职责与能力"
           showHeaderLabel
-          value={draft.instructions}
-          placeholder="认领任务时会交给命令行"
-          rows={4}
+          value={draft.description}
+          placeholder="例如：排查 RPC 堆积和长尾，分析日志与指标，给出诊断结论"
+          rows={3}
+          maxLength={8000}
           disabled={busy}
-          onChange={(event) => onChange({ instructions: event.target.value })}
+          onChange={(event) => onChange({ description: event.target.value })}
         />
+        <p className="work-item-context-hint">AI 分派任务时会参考这段描述，智能体执行任务时也会收到它。</p>
         <div className="agent-runtime-field">
           <span className="agent-field-label" id="agent-runtime-label">
             运行时

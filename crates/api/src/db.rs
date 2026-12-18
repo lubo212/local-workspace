@@ -55,6 +55,7 @@ pub fn open(raw_path: &str) -> Result<Db, Fail> {
     ensure_schema(&conn)?;
     ensure_agent_schema(&conn)?;
     ensure_theme_schema(&conn)?;
+    ensure_routing_fields(&conn)?;
     crate::catalog::ensure_schema(&conn)?;
     crate::catalog_assets::ensure_schema(&conn)?;
     conn.pragma_update(None, "foreign_keys", "ON")
@@ -118,6 +119,84 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, F
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| Fail::internal(err.to_string()))?;
     Ok(names.iter().any(|name| name == column))
+}
+
+fn ensure_routing_fields(conn: &Connection) -> Result<(), Fail> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|err| Fail::internal(err.to_string()))?;
+    for (table, column) in [
+        ("projects", "description"),
+        ("projects", "work_path"),
+        ("themes", "description"),
+        ("themes", "scenarios"),
+        ("labels", "description"),
+        ("agents", "description"),
+    ] {
+        if !column_exists(&tx, table, column)? {
+            tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"), [])
+                .map_err(|err| Fail::internal(err.to_string()))?;
+        }
+    }
+    let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|err| Fail::internal(err.to_string()))?;
+    if version < 1 {
+        backfill_agent_descriptions(&tx)?;
+        tx.pragma_update(None, "user_version", 1)
+            .map_err(|err| Fail::internal(err.to_string()))?;
+    }
+    tx.commit().map_err(|err| Fail::internal(err.to_string()))
+}
+
+fn backfill_agent_descriptions(conn: &Connection) -> Result<(), Fail> {
+    let rows = {
+        let mut stmt = conn.prepare("SELECT id, description, instructions FROM agents")
+            .map_err(|err| Fail::internal(err.to_string()))?;
+        let rows = stmt.query_map([], |row| Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))).map_err(|err| Fail::internal(err.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|err| Fail::internal(err.to_string()))?
+    };
+    for (id, description, instructions) in rows {
+        if description.trim().is_empty() && !instructions.trim().is_empty() {
+            conn.execute(
+                "UPDATE agents SET description = ?1 WHERE id = ?2",
+                params![instructions.trim(), id],
+            ).map_err(|err| Fail::internal(err.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_agent_descriptions_are_migrated_once() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projects (id TEXT);
+             CREATE TABLE themes (id TEXT);
+             CREATE TABLE labels (id TEXT);
+             CREATE TABLE agents (id TEXT, description TEXT NOT NULL, instructions TEXT NOT NULL);
+             INSERT INTO agents VALUES ('legacy', '　', '  旧说明  '), ('configured', '已有职责', '旧说明');",
+        ).unwrap();
+        let description = |id: &str| conn.query_row(
+            "SELECT description FROM agents WHERE id = ?1",
+            params![id],
+            |row| row.get::<_, String>(0),
+        ).unwrap();
+
+        ensure_routing_fields(&conn).unwrap();
+        assert_eq!(description("legacy"), "旧说明");
+        assert_eq!(description("configured"), "已有职责");
+
+        conn.execute("UPDATE agents SET description = '' WHERE id = 'legacy'", []).unwrap();
+        ensure_routing_fields(&conn).unwrap();
+        assert_eq!(description("legacy"), "");
+    }
 }
 
 /// 已有 `users` 的库不会重跑 drizzle。智能体相关表每次启动补齐，只建表和加列。

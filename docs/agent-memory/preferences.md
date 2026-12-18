@@ -54,7 +54,7 @@
 三个概念：
 
 - **运行时**：这台机器上一个已经装好的命令行。登记后出现在「智能体」页，带在线或离线。超过 90 秒没有心跳就显示离线，不删这一行。
-- **智能体**：一个名字加一段行为说明，绑到一个运行时。看板把它当成可以「交给」的人。说明会在认领时送给命令行；没有说明也可以。
+- **智能体**：一个名字加一段职责与能力描述，绑到一个运行时。看板把它当成可以「交给」的人。职责与能力会在认领时送给命令行，描述可以留空。
 - **本机守护进程**：`goosefs-agent`。它不打开数据库，也不代表某一个账号。运行时和智能体所有账号都能看见，也能把各自工作区里的任务交给它们。进程只通过 API 登记、心跳、认领，并在 `~/.goosefs-agent/work/<任务 id>` 里执行命令行。
 
 第一版只真正执行 `codebuddy`。其它探测到的命令行可以登记为在线，但领到任务会立刻失败，评论写「这个运行时还不能执行」。失败留在「进行中」，上一次运行结束后可以再领。成功则进入「完毕」，写 `completed_at`，并把 `task_type` 改成 `agent`。
@@ -72,9 +72,17 @@ goosefs-agent status
 goosefs-agent stop
 ```
 
-`login` 只提交服务器地址，换一枚机器令牌，写进 `~/.goosefs-agent/config.json`。不需要账号。设置页也可以签发令牌，明文只显示一次，复制 `goosefs-agent login --server <地址> --token <令牌>`。`daemon_id` 第一次生成后固定，重复登记仍是同一台机器。`start` 默认后台；`--foreground` 打在当前终端。探测名单是 `codebuddy`、`claude`、`cursor-agent`、`grok`、`tcodex`。执行 `codebuddy` 时用它自己的登录，不用 `--dangerously-skip-permissions`。追加行为说明用 `--append-system-prompt`（当前安装的 codebuddy 没有 `--append-system-prompt-file`）。
+`login` 只提交服务器地址，换一枚机器令牌，写进 `~/.goosefs-agent/config.json`。不需要账号。设置页也可以签发令牌，明文只显示一次，复制 `goosefs-agent login --server <地址> --token <令牌>`。`daemon_id` 第一次生成后固定，重复登记仍是同一台机器。`start` 默认后台；`--foreground` 打在当前终端。探测名单是 `codebuddy`、`claude`、`cursor-agent`、`grok`、`tcodex`。执行 `codebuddy` 时用它自己的登录，不用 `--dangerously-skip-permissions`。CodeBuddy 追加职责与能力用 `--append-system-prompt`（当前安装的 codebuddy 没有 `--append-system-prompt-file`）。
 
 聊天页走 ACP。守护进程领到答疑后拉起 `codebuddy --acp`（不带 `-p`），有 `agents.acp_session_id` 就装回那场，打完这一句再关掉，编号留着。每个账号在 `users.api_credential` 上有一把固定的 UUID 凭证。MCP `goosefs` 注册时把这把凭证放进环境变量 `GOOSEFS_API_CREDENTIAL`，工具 `call` 用它请求 `/api/v1/`。登录令牌和这把凭证都能通过需要登录的接口。登录令牌不进对话，聊天界面也不返回凭证明文。会话恢复时重放的历史更新不进入本轮回复。聊天页没有授权输入，需要授权时这一路自动允许一次。看板认领仍走 `-p`。`goosefs-agent acp --agent <智能体 id>` 仍可单独拉起同一条协议，一个智能体同时一路，整个进程默认最多 8 路。会话编号记在 `agents.acp_session_id`，活着的路数记在 `agents.acp_connection_count`。关闭后编号留着，路数归零；下次接入用 `session/load`。这一路可以单独带 `--mcp <json 文件>` 和 `--skill <目录>`，只在这次 `session/new` 或 `session/load` 里传递，不写进智能体。MCP 进 `mcpServers`，skill 进 `_meta.goosefs.skills`。需要授权时在这次命令里输入 `allow` 或 `reject`，不传 `-y`。进程已经没了但数字还是 1 时，用 `goosefs-agent acp close --agent <id>` 把路数记回 0。
+
+## 工作项归类和分派
+
+- 工作台 SQLite 持久化项目描述和工作路径、主题描述和适用场景、标签描述、智能体职责与能力。聊天根据这些业务定义选择稳定 ID。智能体只维护一份职责与能力，聊天分派时读取它，智能体执行时也会收到它。旧记录职责与能力为空时，从原执行说明迁入。项目路径随工作项提供给执行智能体作参考。
+- 新建项目、主题和标签时，描述必填并拦截纯空白。已有项目、主题和标签可修改或补写描述，空描述也能保存其他设置。描述字段提示用户在要求 AI 分派时，它会参考描述判断归属，并根据智能体职责自动分派。
+- 聊天每次录入、纠正或分派都用内建 MCP 的 `work_item_context` 查询最新定义。显式要求优先，归类有歧义时先问。普通录入保持未分配，只有明确要求分派才选择智能体。纠正已有工作项先核对原记录，写入后以 API 返回为准。
+- 「现网问题」用于客户现网的技术排查和变更，覆盖 RPC 堆积或长尾、扩缩容、版本升级和配置调整。「客户沟通」用于会议、需求确认或进度同步等以沟通为交付物的事项。单条纠正只改工作项。用户明确要求长期沿用时，展示拟更新的业务描述，确认后保存到对应实体。
+- 撰写项目、主题、标签和智能体职责描述，或复盘 AI 归类和分派错误时，使用[工作台归类与分派描述 Skill](../skills/workbench-routing/SKILL.md)。先读取现有定义，按实际交付物验证边界，并用原案例和相邻反例回放。
 
 ## Skill 和 MCP 管理
 

@@ -10,6 +10,7 @@ export const LabelDtoSchema = z.object({
   id: z.string(),
   name: z.string(),
   color: z.string(),
+  description: z.string(),
   sortOrder: z.number().int(),
 });
 export type LabelDto = z.infer<typeof LabelDtoSchema>;
@@ -17,12 +18,14 @@ export type LabelDto = z.infer<typeof LabelDtoSchema>;
 export const CreateLabelBodySchema = z.object({
   name: z.string().min(1).max(80),
   color: z.string().min(1).max(32).optional(),
+  description: z.string().trim().min(1).max(2000),
 });
 export type CreateLabelBody = z.infer<typeof CreateLabelBodySchema>;
 
 export const PatchLabelBodySchema = z.object({
   name: z.string().min(1).max(80).optional(),
   color: z.string().min(1).max(32).optional(),
+  description: z.string().max(2000).optional(),
 });
 export type PatchLabelBody = z.infer<typeof PatchLabelBodySchema>;
 
@@ -50,6 +53,8 @@ export const ProjectDtoSchema = z.object({
   id: z.string(),
   name: z.string(),
   slug: z.string(),
+  description: z.string(),
+  workPath: z.string(),
   sortOrder: z.number().int(),
   archived: z.boolean(),
 });
@@ -96,6 +101,8 @@ export const ThemeDtoSchema = z.object({
   id: z.string(),
   name: z.string(),
   isDefault: z.boolean(),
+  description: z.string(),
+  scenarios: z.string(),
   sortOrder: z.number().int(),
 });
 export type ThemeDto = z.infer<typeof ThemeDtoSchema>;
@@ -112,6 +119,8 @@ export type BoardResponse = z.infer<typeof BoardResponseSchema>;
 export const CreateProjectBodySchema = z.object({
   name: z.string().min(1).max(120),
   slug: z.string().min(1).max(80).optional(),
+  description: z.string().trim().min(1).max(2000),
+  workPath: z.string().max(1024).optional(),
 });
 export type CreateProjectBody = z.infer<typeof CreateProjectBodySchema>;
 
@@ -230,7 +239,7 @@ export type RuntimeDto = z.infer<typeof RuntimeDtoSchema>;
 export const AgentDtoSchema = z.object({
   id: z.string(),
   name: z.string(),
-  instructions: z.string(),
+  description: z.string(),
   runtimeId: z.string(),
   archived: z.boolean(),
   acpSessionId: z.string().nullable(),

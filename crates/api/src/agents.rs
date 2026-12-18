@@ -34,7 +34,7 @@ pub struct RuntimeDto {
 pub struct AgentDto {
     pub id: String,
     pub name: String,
-    pub instructions: String,
+    pub description: String,
     pub runtime_id: String,
     pub archived: bool,
     pub acp_session_id: Option<String>,
@@ -58,7 +58,8 @@ pub struct ClaimedTask {
     pub title: String,
     pub description_md: String,
     pub agent_id: String,
-    pub instructions: String,
+    #[serde(rename = "instructions")]
+    pub agent_description: String,
     pub provider: String,
     pub runtime_id: String,
     pub session_id: String,
@@ -186,7 +187,7 @@ fn map_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentDto> {
     Ok(AgentDto {
         id: row.get(0)?,
         name: row.get(1)?,
-        instructions: row.get(2)?,
+        description: row.get(2)?,
         runtime_id: row.get(3)?,
         archived: row.get::<_, i64>(4)? != 0,
         acp_session_id: blank_to_none(session),
@@ -210,7 +211,7 @@ fn blank_to_none(value: Option<String>) -> Option<String> {
 pub fn list_agents(conn: &Connection, workspace_id: &str) -> Result<Vec<AgentDto>, Fail> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, name, instructions, runtime_id, archived, acp_session_id, acp_connection_count, created_at, updated_at
+            "SELECT id, name, description, runtime_id, archived, acp_session_id, acp_connection_count, created_at, updated_at
              FROM agents WHERE workspace_id = ?1
              ORDER BY archived ASC, created_at ASC",
         )
@@ -235,32 +236,38 @@ fn runtime_in_workspace(conn: &Connection, workspace_id: &str, runtime_id: &str)
     Ok(found.is_some())
 }
 
+fn agent_description(value: &str) -> Result<&str, Fail> {
+    let value = value.trim();
+    if value.chars().count() > 8000 {
+        return Err(Fail::bad("职责与能力不能超过 8000 字"));
+    }
+    Ok(value)
+}
+
 pub fn create_agent(
     conn: &Connection,
     workspace_id: &str,
     name: &str,
-    instructions: &str,
     runtime_id: &str,
+    description: &str,
 ) -> Result<AgentDto, Fail> {
+    let description = agent_description(description)?;
     let name = trim_required(name, "名字", 80)?;
-    if instructions.chars().count() > 8000 {
-        return Err(Fail::bad("说明过长"));
-    }
     if !runtime_in_workspace(conn, workspace_id, runtime_id)? {
         return Err(Fail::bad("运行时不存在"));
     }
     let id = auth::new_id();
     let now = now_iso();
     conn.execute(
-        "INSERT INTO agents (id, workspace_id, name, instructions, runtime_id, created_at, updated_at, archived)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 0)",
-        params![id, workspace_id, name, instructions, runtime_id, now],
+        "INSERT INTO agents (id, workspace_id, name, runtime_id, created_at, updated_at, archived, description)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0, ?6)",
+        params![id, workspace_id, name, runtime_id, now, description],
     )
     .map_err(sql_err)?;
     Ok(AgentDto {
         id,
         name,
-        instructions: instructions.to_string(),
+        description: description.to_string(),
         runtime_id: runtime_id.to_string(),
         archived: false,
         acp_session_id: None,
@@ -275,9 +282,9 @@ pub fn patch_agent(
     workspace_id: &str,
     agent_id: &str,
     name: Option<&str>,
-    instructions: Option<&str>,
     runtime_id: Option<&str>,
     archived: Option<bool>,
+    description: Option<&str>,
 ) -> Result<AgentDto, Fail> {
     let current = list_agents(conn, workspace_id)?
         .into_iter()
@@ -288,14 +295,6 @@ pub fn patch_agent(
     } else {
         current.name
     };
-    let instructions = if let Some(instructions) = instructions {
-        if instructions.chars().count() > 8000 {
-            return Err(Fail::bad("说明过长"));
-        }
-        instructions.to_string()
-    } else {
-        current.instructions
-    };
     let runtime_id = if let Some(runtime_id) = runtime_id {
         if !runtime_in_workspace(conn, workspace_id, runtime_id)? {
             return Err(Fail::bad("运行时不存在"));
@@ -304,26 +303,27 @@ pub fn patch_agent(
     } else {
         current.runtime_id
     };
+    let description = agent_description(description.unwrap_or(&current.description))?;
     let archived = archived.unwrap_or(current.archived);
     let now = now_iso();
     conn.execute(
-        "UPDATE agents SET name = ?1, instructions = ?2, runtime_id = ?3, archived = ?4, updated_at = ?5
+        "UPDATE agents SET name = ?1, runtime_id = ?2, archived = ?3, updated_at = ?4, description = ?5
          WHERE id = ?6 AND workspace_id = ?7",
         params![
             name,
-            instructions,
             runtime_id,
             if archived { 1 } else { 0 },
             now,
+            description,
             agent_id,
-            workspace_id
+            workspace_id,
         ],
     )
     .map_err(sql_err)?;
     Ok(AgentDto {
         id: agent_id.to_string(),
         name,
-        instructions,
+        description: description.to_string(),
         runtime_id,
         archived,
         acp_session_id: current.acp_session_id,
@@ -571,12 +571,13 @@ struct ClaimCandidate {
     title: String,
     description_md: String,
     agent_id: String,
-    instructions: String,
+    agent_description: String,
     provider: String,
     runtime_id: String,
     column_id: String,
     todo_key: String,
     workspace_id: String,
+    work_path: String,
 }
 
 pub fn claim(conn: &mut Connection, auth: &DaemonAuth, daemon_id: &str) -> Result<Option<ClaimedTask>, Fail> {
@@ -590,8 +591,9 @@ pub fn claim(conn: &mut Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
     }
     let candidate: Option<ClaimCandidate> = tx
         .query_row(
-            "SELECT t.id, t.title, t.description_md, a.id, a.instructions, r.provider, r.id, t.column_id, c.key, c.workspace_id
+            "SELECT t.id, t.title, t.description_md, a.id, a.description, r.provider, r.id, t.column_id, c.key, c.workspace_id, p.work_path
              FROM tasks t
+             JOIN projects p ON p.id = t.project_id
              JOIN board_columns c ON c.id = t.column_id
              JOIN agents a ON a.id = t.agent_id
              JOIN runtimes r ON r.id = a.runtime_id
@@ -622,12 +624,13 @@ pub fn claim(conn: &mut Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
                     title: row.get(1)?,
                     description_md: row.get(2)?,
                     agent_id: row.get(3)?,
-                    instructions: row.get(4)?,
+                    agent_description: row.get(4)?,
                     provider: row.get(5)?,
                     runtime_id: row.get(6)?,
                     column_id: row.get(7)?,
                     todo_key: row.get(8)?,
                     workspace_id: row.get(9)?,
+                    work_path: row.get(10)?,
                 })
             },
         )
@@ -732,7 +735,11 @@ pub fn claim(conn: &mut Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         )
         .map_err(sql_err)?;
     let follow_up = follow_up.map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
-    let prompt = task_prompt(&candidate.title, &candidate.description_md, resume, follow_up.as_deref());
+    let mut prompt = task_prompt(&candidate.title, &candidate.description_md, resume, follow_up.as_deref());
+    if !candidate.work_path.is_empty() {
+        prompt.push_str("\n\n项目工作路径（供参考）：");
+        prompt.push_str(&candidate.work_path);
+    }
     if follow_up.is_some() {
         tx.execute(
             "UPDATE tasks SET agent_follow_up = NULL WHERE id = ?1",
@@ -747,7 +754,7 @@ pub fn claim(conn: &mut Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         title: candidate.title,
         description_md: candidate.description_md,
         agent_id: candidate.agent_id,
-        instructions: candidate.instructions,
+        agent_description: candidate.agent_description,
         provider: candidate.provider,
         runtime_id: candidate.runtime_id,
         session_id,
@@ -1091,7 +1098,7 @@ mod tests {
             .unwrap();
         assert_eq!(count, 2);
 
-        let agent = create_agent(conn, &db.workspace_id, "搭档", "请简短完成", &codebuddy.id).unwrap();
+        let agent = create_agent(conn, &db.workspace_id, "搭档", &codebuddy.id, "排查 RPC 堆积").unwrap();
         let (project_id, todo) = project_and_todo(conn, &db.workspace_id);
         let mut ids = Vec::new();
         for title in ["待办甲", "待办乙"] {
@@ -1117,6 +1124,8 @@ mod tests {
         }
         let first_claim = claim(conn, &auth_a, "machine-1").unwrap().unwrap();
         let second_claim = claim(conn, &auth_a, "machine-1").unwrap().unwrap();
+        assert_eq!(first_claim.agent_description, "排查 RPC 堆积");
+        assert_eq!(serde_json::to_value(&first_claim).unwrap()["instructions"], "排查 RPC 堆积");
         assert_ne!(first_claim.task_id, second_claim.task_id);
         assert!(claim(conn, &auth_a, "machine-1").unwrap().is_none());
         let err = finish(conn, &auth_b, &first_claim.task_id, &first_claim.run_id, true, "不行").unwrap_err();
@@ -1172,7 +1181,7 @@ mod tests {
             }],
         )
         .unwrap();
-        let agent = create_agent(conn, &db.workspace_id, "搭档", "", &runtimes[0].id).unwrap();
+        let agent = create_agent(conn, &db.workspace_id, "搭档", &runtimes[0].id, "").unwrap();
         let (project_id, todo) = project_and_todo(conn, &db.workspace_id);
         let task = store::create_task(
             conn,
@@ -1255,7 +1264,7 @@ mod tests {
             }],
         )
         .unwrap();
-        let agent = create_agent(conn, &db.workspace_id, "搭档", "", &runtimes[0].id).unwrap();
+        let agent = create_agent(conn, &db.workspace_id, "搭档", &runtimes[0].id, "").unwrap();
         let other_user = auth::new_id();
         let other_workspace = auth::new_id();
         let now = now_iso();
@@ -1364,7 +1373,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        let agent = create_agent(conn, &db.workspace_id, "搭档", "", &runtime_id).unwrap();
+        let agent = create_agent(conn, &db.workspace_id, "搭档", &runtime_id, "").unwrap();
         assert_eq!(agent.acp_connection_count, 0);
         assert!(agent.acp_session_id.is_none());
 
@@ -1383,7 +1392,7 @@ mod tests {
         assert_eq!(state.session_id.as_deref(), Some("sess-1"));
         assert_eq!(state.connection_count, 0);
 
-        patch_agent(conn, &db.workspace_id, &agent.id, None, None, None, Some(true)).unwrap();
+        patch_agent(conn, &db.workspace_id, &agent.id, None, None, Some(true), None).unwrap();
         let err = record_acp(conn, &db.workspace_id, &agent.id, Some("sess-1"), 1).unwrap_err();
         assert_eq!(err.message, "智能体已删除");
     }

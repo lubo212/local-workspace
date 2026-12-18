@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { ChevronDown, Plus, Trash2 } from "lucide-react";
-import { Alert, BezelButton, DefaultInput, LinkButton } from "@shadeui/ui";
+import { Alert, BezelButton, DefaultInput, LinkButton, TextArea } from "@shadeui/ui";
 import type { TaskDto, ThemeDto } from "@goosefs/types";
 import { api } from "../../api/client";
+import { WorkItemDescriptionField } from "../WorkItemDescriptionField";
 
 export function useThemeSelection(themes: ThemeDto[]) {
   const [params, setParams] = useSearchParams();
@@ -47,50 +48,48 @@ export function ThemeBar({
   const selected =
     themes.find((theme) => theme.id === selectedThemeId) ?? fallback;
   const onDefault = !selected || selected.isDefault;
-  const [creating, setCreating] = useState(false);
-  const [renaming, setRenaming] = useState(false);
-  const [name, setName] = useState("");
+  const [draft, setDraft] = useState<{
+    theme: ThemeDto | null;
+    name: string;
+    description: string;
+    scenarios: string;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<ThemeDto | null>(null);
 
-  const submitCreate = async () => {
-    const trimmed = name.trim();
-    if (!trimmed) {
-      setError("请填写主题名称");
-      return;
-    }
-    setBusy(true);
+  const openEditor = (theme: ThemeDto | null) => {
     setError(null);
-    try {
-      const created = await api.createTheme(projectId, trimmed);
-      setCreating(false);
-      setName("");
-      await onChanged();
-      onSelect(created.id);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "创建主题失败");
-    } finally {
-      setBusy(false);
-    }
+    setDraft({
+      theme,
+      name: theme?.name ?? "",
+      description: theme?.description ?? "",
+      scenarios: theme?.scenarios ?? "",
+    });
   };
 
-  const submitRename = async () => {
-    if (!selected || selected.isDefault) return;
-    const trimmed = name.trim();
-    if (!trimmed) {
+  const submit = async () => {
+    if (!draft || busy) return;
+    const name = draft.name.trim();
+    if (!name) {
       setError("请填写主题名称");
       return;
     }
     setBusy(true);
     setError(null);
     try {
-      await api.renameTheme(selected.id, trimmed);
-      setRenaming(false);
-      setName("");
+      const fields = { description: draft.description, scenarios: draft.scenarios };
+      const created = draft.theme
+        ? null
+        : await api.createTheme(projectId, { name, ...fields });
+      if (draft.theme) {
+        await api.patchTheme(draft.theme.id, draft.theme.isDefault ? fields : { name, ...fields });
+      }
+      setDraft(null);
       await onChanged();
+      if (created) onSelect(created.id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "改名失败");
+      setError(err instanceof Error ? err.message : "保存主题失败");
     } finally {
       setBusy(false);
     }
@@ -108,7 +107,12 @@ export function ThemeBar({
               role="tab"
               aria-selected={current}
               className={`theme-chip${current ? " is-current" : ""}`}
-              onClick={() => onSelect(theme.isDefault ? null : theme.id)}
+              disabled={busy}
+              onClick={() => {
+                setDraft(null);
+                setError(null);
+                onSelect(theme.isDefault ? null : theme.id);
+              }}
             >
               {theme.name}
             </button>
@@ -117,63 +121,79 @@ export function ThemeBar({
         <button
           type="button"
           className="theme-add"
-          onClick={() => {
-            setCreating(true);
-            setRenaming(false);
-            setName("");
-            setError(null);
-          }}
+          disabled={busy}
+          onClick={() => openEditor(null)}
         >
           <Plus size={14} aria-hidden />
           主题
         </button>
+        {selected ? (
+          <button
+            type="button"
+            className="theme-text-btn"
+            disabled={busy}
+            onClick={() => openEditor(selected)}
+          >
+            编辑主题
+          </button>
+        ) : null}
         {!onDefault && selected ? (
-          <>
-            <button
-              type="button"
-              className="theme-text-btn"
-              onClick={() => {
-                setRenaming(true);
-                setCreating(false);
-                setName(selected.name);
-                setError(null);
-              }}
-            >
-              改名
-            </button>
-            <button
-              type="button"
-              className="theme-text-btn is-danger"
-              onClick={() => setPendingDelete(selected)}
-            >
-              <Trash2 size={14} aria-hidden />
-              删除
-            </button>
-          </>
+          <button
+            type="button"
+            className="theme-text-btn is-danger"
+            disabled={busy}
+            onClick={() => {
+              setDraft(null);
+              setError(null);
+              setPendingDelete(selected);
+            }}
+          >
+            <Trash2 size={14} aria-hidden />
+            删除
+          </button>
         ) : null}
       </div>
 
-      {creating || renaming ? (
+      {draft ? (
         <form
           className="theme-editor"
           onSubmit={(event) => {
             event.preventDefault();
-            void (renaming ? submitRename() : submitCreate());
+            void submit();
           }}
         >
           <DefaultInput
             size="sm"
-            headerLabel={renaming ? "主题名称" : "新主题"}
+            headerLabel="主题名称"
             showHeaderLabel
-            value={name}
+            value={draft.name}
             placeholder="主题名称"
-            error={Boolean(error)}
-            aria-invalid={Boolean(error)}
+            maxLength={40}
+            required
+            autoFocus={!draft.theme?.isDefault}
+            error={Boolean(error && !draft.name.trim())}
+            aria-invalid={Boolean(error && !draft.name.trim())}
+            disabled={busy || draft.theme?.isDefault}
+            onChange={(event) => setDraft({ ...draft, name: event.target.value })}
+          />
+          <WorkItemDescriptionField
+            key={draft.theme?.id ?? "new"}
+            kind="theme"
+            value={draft.description}
+            onChange={(description) => setDraft({ ...draft, description })}
+            required={!draft.theme}
+            autoFocus={draft.theme?.isDefault}
             disabled={busy}
-            onChange={(event) => {
-              setName(event.target.value);
-              if (error) setError(null);
-            }}
+          />
+          <TextArea
+            headerLabel="适用场景"
+            showHeaderLabel
+            value={draft.scenarios}
+            placeholder="例如：客户环境性能排查、扩容和升级"
+            rows={2}
+            maxLength={2000}
+            disabled={busy}
+            onChange={(event) => setDraft({ ...draft, scenarios: event.target.value })}
           />
           {error ? (
             <Alert status="error" variant="outline" size="sm" title={error} showClose={false} />
@@ -192,8 +212,7 @@ export function ThemeBar({
               size="sm"
               disabled={busy}
               onClick={() => {
-                setCreating(false);
-                setRenaming(false);
+                setDraft(null);
                 setError(null);
               }}
             >

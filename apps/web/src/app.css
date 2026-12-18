@@ -1267,9 +1267,7 @@ select {
   color: var(--danger-overdue, #de5964);
 }
 .theme-editor {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
+  display: grid;
   gap: 0.5rem;
   max-width: 36rem;
 }
@@ -2196,19 +2194,6 @@ select {
   padding: 0.35rem 0.75rem;
   font-size: 0.8125rem;
 }
-.project-create {
-  display: flex;
-  gap: 0.5rem;
-  margin-bottom: 1rem;
-  max-width: 28rem;
-}
-.project-create input {
-  flex: 1;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  padding: 0.45rem 0.65rem;
-  font: inherit;
-}
 .project-card-row {
   display: flex;
   align-items: stretch;
@@ -2987,4 +2972,73 @@ button.agent-card:hover {
 }
 .token-row {
   justify-content: space-between;
+}
+
+.project-info-editor {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0.85rem 1rem;
+  margin-top: 0.35rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-surface);
+}
+
+.work-item-context-field {
+  display: grid;
+  gap: 0.35rem;
+  min-width: 0;
+  color: var(--text-primary);
+  font-size: 0.875rem;
+}
+
+.work-item-context-field :is(input, textarea) {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 0.45rem 0.6rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-surface);
+  color: inherit;
+  font: inherit;
+}
+
+.work-item-context-field textarea {
+  resize: vertical;
+}
+
+.work-item-context-summary {
+  margin: 0.25rem 0 0;
+  color: var(--text-secondary);
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.work-item-context-field.is-full-width,
+.work-item-context-summary.is-full-width {
+  flex-basis: 100%;
+}
+
+.project-create-trigger,
+.project-create-editor {
+  margin-bottom: 1rem;
+}
+
+.project-create-editor {
+  max-width: 28rem;
+}
+
+.work-item-context-hint {
+  color: var(--text-secondary);
+  font-size: 0.8125rem;
+}
+
+.work-item-context-field textarea[aria-invalid="true"] {
+  border-color: var(--danger-overdue, #de5964);
+}
+
+.work-item-context-error {
+  color: var(--danger-overdue, #de5964);
+  font-size: 0.8125rem;
 }

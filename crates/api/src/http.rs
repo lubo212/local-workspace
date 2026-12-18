@@ -50,12 +50,14 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
         .route("/api/v1/auth/me", get(me))
         .route("/api/v1/workspace", get(workspace))
         .route("/api/v1/projects", get(list_projects).post(create_project))
-        .route("/api/v1/projects/{project_id}", delete(delete_project))
+        .route("/api/v1/projects/{project_id}", patch(patch_project).delete(delete_project))
+        .route("/api/v1/work-item-context", get(work_item_projects))
+        .route("/api/v1/projects/{project_id}/work-item-context", get(work_item_context))
         .route("/api/v1/projects/{project_id}/board", get(board))
         .route("/api/v1/projects/{project_id}/themes", post(create_theme))
         .route(
             "/api/v1/themes/{theme_id}",
-            patch(rename_theme).delete(delete_theme),
+            patch(patch_theme).delete(delete_theme),
         )
         .route("/api/v1/projects/{project_id}/tasks", post(create_task))
         .route("/api/v1/projects/{project_id}/calendar", get(calendar))
@@ -360,9 +362,9 @@ async fn list_agents(State(state): State<AppState>) -> Response {
 #[serde(rename_all = "camelCase")]
 struct CreateAgentBody {
     name: String,
-    #[serde(default)]
-    instructions: String,
     runtime_id: String,
+    description: Option<String>,
+    instructions: Option<String>,
 }
 
 async fn create_agent(
@@ -381,8 +383,8 @@ async fn create_agent(
         &db.conn,
         &workspace_id,
         &body.name,
-        &body.instructions,
         &body.runtime_id,
+        body.description.as_deref().or(body.instructions.as_deref()).unwrap_or_default(),
     ) {
         Ok(agent) => (StatusCode::CREATED, Json(agent)).into_response(),
         Err(err) => err.into_response(),
@@ -396,6 +398,7 @@ struct PatchAgentBody {
     instructions: Option<String>,
     runtime_id: Option<String>,
     archived: Option<bool>,
+    description: Option<String>,
 }
 
 async fn patch_agent(
@@ -416,9 +419,9 @@ async fn patch_agent(
         &workspace_id,
         &agent_id,
         body.name.as_deref(),
-        body.instructions.as_deref(),
         body.runtime_id.as_deref(),
         body.archived,
+        body.description.as_deref().or(body.instructions.as_deref()),
     ) {
         Ok(agent) => Json(agent).into_response(),
         Err(err) => err.into_response(),
@@ -432,6 +435,7 @@ struct ChatAgentBody {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ChatMessageBody {
     body: String,
 }
@@ -534,7 +538,9 @@ async fn send_chat_message(State(state): State<AppState>, request: Request) -> R
     }
 }
 
-async fn parse_chat_multipart(request: Request) -> Result<(String, Vec<crate::chat::IncomingFile>), Response> {
+async fn parse_chat_multipart(
+    request: Request,
+) -> Result<(String, Vec<crate::chat::IncomingFile>), Response> {
     let mut multipart = Multipart::from_request(request, &())
         .await
         .map_err(|_| json_error(StatusCode::BAD_REQUEST, "bad_request", "附件无法读取"))?;
@@ -817,9 +823,21 @@ async fn list_projects(State(state): State<AppState>) -> Response {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CreateProjectBody {
     name: String,
     slug: Option<String>,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    work_path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PatchProjectBody {
+    description: Option<String>,
+    work_path: Option<String>,
 }
 
 async fn create_project(
@@ -830,10 +848,66 @@ async fn create_project(
         return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
     };
     let db = state.db.lock().expect("db");
-    match store::create_project(&db.conn, &db.workspace_id, &body.name, body.slug.as_deref()) {
+    match store::create_project(
+        &db.conn,
+        &db.workspace_id,
+        &body.name,
+        body.slug.as_deref(),
+        &body.description,
+        &body.work_path,
+    ) {
         Ok(project) => (StatusCode::CREATED, Json(project)).into_response(),
         Err(err) => err.into_response(),
     }
+}
+
+async fn patch_project(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+    body: Result<Json<PatchProjectBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    match store::patch_project(
+        &db.conn,
+        &db.workspace_id,
+        &project_id,
+        body.description.as_deref(),
+        body.work_path.as_deref(),
+    ) {
+        Ok(project) => Json(project).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn work_item_projects(State(state): State<AppState>) -> Result<Json<Value>, crate::Fail> {
+    let db = state.db.lock().expect("db");
+    let projects: Vec<_> = store::list_projects(&db.conn, &db.workspace_id)?
+        .into_iter()
+        .map(|project| json!({ "id": project.id, "name": project.name, "description": project.description }))
+        .collect();
+    Ok(Json(json!({ "projects": projects })))
+}
+
+async fn work_item_context(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<Json<Value>, crate::Fail> {
+    let db = state.db.lock().expect("db");
+    let project = store::get_project(&db.conn, &db.workspace_id, &project_id)?
+        .filter(|project| !project.archived)
+        .ok_or_else(|| crate::Fail::not_found("项目不存在"))?;
+    let themes = store::list_themes(&db.conn, &project_id)?;
+    let labels = store::list_labels(&db.conn, &db.workspace_id)?;
+    let shared_workspace = agents::shared_workspace(&db.conn)?;
+    let agents: Vec<_> = agents::list_agents(&db.conn, &shared_workspace)?
+        .into_iter()
+        .filter(|agent| !agent.archived && agent.name != crate::chat::AGENT_NAME)
+        .map(|agent| json!({ "id": agent.id, "name": agent.name, "description": agent.description }))
+        .collect();
+    Ok(Json(json!({ "project": project, "themes": themes, "labels": labels, "agents": agents })))
 }
 
 async fn delete_project(State(state): State<AppState>, AxumPath(project_id): AxumPath<String>) -> Response {
@@ -855,35 +929,51 @@ async fn board(State(state): State<AppState>, AxumPath(project_id): AxumPath<Str
 }
 
 #[derive(Deserialize)]
-struct ThemeNameBody {
+struct CreateThemeBody {
     name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    scenarios: String,
+}
+
+#[derive(Deserialize)]
+struct PatchThemeBody {
+    name: Option<String>,
+    description: Option<String>,
+    scenarios: Option<String>,
 }
 
 async fn create_theme(
     State(state): State<AppState>,
     AxumPath(project_id): AxumPath<String>,
-    body: Result<Json<ThemeNameBody>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<CreateThemeBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let Ok(Json(body)) = body else {
         return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
     };
     let db = state.db.lock().expect("db");
-    match store::create_theme(&db.conn, &db.workspace_id, &project_id, &body.name) {
+    match store::create_theme(
+        &db.conn, &db.workspace_id, &project_id, &body.name, &body.description, &body.scenarios,
+    ) {
         Ok(theme) => (StatusCode::CREATED, Json(theme)).into_response(),
         Err(err) => err.into_response(),
     }
 }
 
-async fn rename_theme(
+async fn patch_theme(
     State(state): State<AppState>,
     AxumPath(theme_id): AxumPath<String>,
-    body: Result<Json<ThemeNameBody>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<PatchThemeBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let Ok(Json(body)) = body else {
         return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
     };
     let db = state.db.lock().expect("db");
-    match store::rename_theme(&db.conn, &db.workspace_id, &theme_id, &body.name) {
+    match store::patch_theme(
+        &db.conn, &db.workspace_id, &theme_id, body.name.as_deref(),
+        body.description.as_deref(), body.scenarios.as_deref(),
+    ) {
         Ok(theme) => Json(theme).into_response(),
         Err(err) => err.into_response(),
     }
@@ -931,12 +1021,10 @@ async fn create_task(
         return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
     };
     let db = state.db.lock().expect("db");
-    if store::get_project(&db.conn, &db.workspace_id, &project_id)
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        return json_error(StatusCode::NOT_FOUND, "not_found", "项目不存在");
+    match store::get_project(&db.conn, &db.workspace_id, &project_id) {
+        Ok(Some(project)) if !project.archived => {}
+        Ok(_) => return json_error(StatusCode::NOT_FOUND, "not_found", "项目不存在"),
+        Err(err) => return err.into_response(),
     }
     let columns = match store::list_columns(&db.conn, &db.workspace_id) {
         Ok(columns) => columns,
@@ -946,8 +1034,12 @@ async fn create_task(
         return json_error(StatusCode::BAD_REQUEST, "internal", "缺少待办列");
     };
     let labels = body.label_ids.clone().unwrap_or_default();
+    let tx = match db.conn.unchecked_transaction() {
+        Ok(tx) => tx,
+        Err(err) => return crate::Fail::internal(err.to_string()).into_response(),
+    };
     match store::create_task(
-        &db.conn,
+        &tx,
         &project_id,
         &todo.id,
         store::CreateTask {
@@ -963,7 +1055,10 @@ async fn create_task(
             theme_id: body.theme_id.as_deref(),
         },
     ) {
-        Ok(task) => (StatusCode::CREATED, Json(task)).into_response(),
+        Ok(task) => match tx.commit() {
+            Ok(()) => (StatusCode::CREATED, Json(task)).into_response(),
+            Err(err) => crate::Fail::internal(err.to_string()).into_response(),
+        },
         Err(err) => err.into_response(),
     }
 }
@@ -974,6 +1069,7 @@ struct TaskListQuery {
     project_id: Option<String>,
     label_id: Option<String>,
     priority: Option<String>,
+    title: Option<String>,
 }
 
 async fn list_tasks(State(state): State<AppState>, Query(query): Query<TaskListQuery>) -> Response {
@@ -992,6 +1088,7 @@ async fn list_tasks(State(state): State<AppState>, Query(query): Query<TaskListQ
             project_id: query.project_id.as_deref(),
             label_id: query.label_id.as_deref(),
             priority: query.priority.as_deref(),
+            title: query.title.as_deref(),
         },
     ) {
         Ok(tasks) => Json(json!({ "tasks": tasks })).into_response(),
@@ -1036,8 +1133,12 @@ async fn patch_task(
     };
     let db = state.db.lock().expect("db");
     let labels = body.label_ids.clone();
+    let tx = match db.conn.unchecked_transaction() {
+        Ok(tx) => tx,
+        Err(err) => return crate::Fail::internal(err.to_string()).into_response(),
+    };
     match store::patch_task(
-        &db.conn,
+        &tx,
         &task_id,
         PatchTask {
             title: body.title.as_deref(),
@@ -1051,7 +1152,10 @@ async fn patch_task(
             agent_id: body.agent_id.as_ref().map(|value| value.as_deref()),
         },
     ) {
-        Ok(task) => Json(task).into_response(),
+        Ok(task) => match tx.commit() {
+            Ok(()) => Json(task).into_response(),
+            Err(err) => crate::Fail::internal(err.to_string()).into_response(),
+        },
         Err(err) => err.into_response(),
     }
 }
@@ -1255,6 +1359,8 @@ async fn list_labels(State(state): State<AppState>) -> Response {
 struct LabelBody {
     name: String,
     color: Option<String>,
+    #[serde(default)]
+    description: String,
 }
 
 async fn create_label(
@@ -1270,6 +1376,7 @@ async fn create_label(
         &db.workspace_id,
         &body.name,
         body.color.as_deref().unwrap_or("#6b7280"),
+        &body.description,
     ) {
         Ok(label) => (StatusCode::CREATED, Json(label)).into_response(),
         Err(err) => err.into_response(),
@@ -1280,6 +1387,7 @@ async fn create_label(
 struct LabelPatch {
     name: Option<String>,
     color: Option<String>,
+    description: Option<String>,
 }
 
 async fn patch_label(
@@ -1297,6 +1405,7 @@ async fn patch_label(
         &label_id,
         body.name.as_deref(),
         body.color.as_deref(),
+        body.description.as_deref(),
     ) {
         Ok(label) => Json(label).into_response(),
         Err(err) => err.into_response(),
@@ -1753,6 +1862,66 @@ mod tests {
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
             assert_eq!(body_json(request("GET", path, Value::Null).await.unwrap()).await,
                 json!({ "entries": [] }));
+        }
+    }
+
+    #[tokio::test]
+    async fn new_classification_entries_require_descriptions_and_legacy_entries_can_be_edited() {
+        let app = test_app();
+        let token = login_token(&app).await;
+        let request = |method: &str, path: &str, body: Value| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+        };
+
+        let projects = body_json(request("GET", "/api/v1/projects", Value::Null).await.unwrap()).await;
+        let legacy = &projects["projects"][0];
+        assert_eq!(legacy["description"], "");
+        let project = format!("/api/v1/projects/{}", legacy["id"].as_str().unwrap());
+        let board = body_json(request("GET", &format!("{project}/board"), Value::Null).await.unwrap()).await;
+        let theme = &board["themes"][0];
+        let label = &board["labels"][0];
+
+        for (path, field) in [
+            ("/api/v1/projects".to_string(), "项目描述"),
+            (format!("{project}/themes"), "主题描述"),
+            ("/api/v1/labels".to_string(), "标签描述"),
+        ] {
+            for body in [
+                json!({ "name": "客户运维" }),
+                json!({ "name": "客户运维", "description": "　 \n " }),
+            ] {
+                let rejected = request("POST", &path, body).await.unwrap();
+                assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+                assert_eq!(body_json(rejected).await["error"]["message"], format!("请填写{field}"));
+            }
+            let created = request(
+                "POST",
+                &path,
+                json!({ "name": "客户运维", "description": "  客户现网的技术运维  " }),
+            ).await.unwrap();
+            assert_eq!(created.status(), StatusCode::CREATED);
+            assert_eq!(body_json(created).await["description"], "客户现网的技术运维");
+        }
+
+        for (path, patch) in [
+            (project, json!({ "workPath": "/work/goosefs" })),
+            (format!("/api/v1/themes/{}", theme["id"].as_str().unwrap()), json!({ "scenarios": "待归类" })),
+            (format!("/api/v1/labels/{}", label["id"].as_str().unwrap()), json!({ "color": "#0ea5e9" })),
+        ] {
+            let updated = request("PATCH", &path, patch).await.unwrap();
+            assert_eq!(updated.status(), StatusCode::OK);
+            assert_eq!(body_json(updated).await["description"], "");
+            let described = request("PATCH", &path, json!({ "description": "存量分类说明" })).await.unwrap();
+            assert_eq!(described.status(), StatusCode::OK);
+            assert_eq!(body_json(described).await["description"], "存量分类说明");
         }
     }
 

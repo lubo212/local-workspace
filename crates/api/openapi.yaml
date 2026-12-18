@@ -209,6 +209,8 @@
       "Project": {
         "type": "object",
         "properties": {
+          "description": { "type": "string" },
+          "workPath": { "type": "string" },
           "id": {
             "type": "string"
           },
@@ -226,6 +228,8 @@
           }
         },
         "required": [
+          "description",
+          "workPath",
           "id",
           "name",
           "slug",
@@ -236,6 +240,8 @@
       "Theme": {
         "type": "object",
         "properties": {
+          "description": { "type": "string" },
+          "scenarios": { "type": "string" },
           "id": {
             "type": "string"
           },
@@ -250,6 +256,8 @@
           }
         },
         "required": [
+          "description",
+          "scenarios",
           "id",
           "name",
           "isDefault",
@@ -390,6 +398,7 @@
       "Label": {
         "type": "object",
         "properties": {
+          "description": { "type": "string" },
           "id": {
             "type": "string"
           },
@@ -404,6 +413,7 @@
           }
         },
         "required": [
+          "description",
           "id",
           "name",
           "color",
@@ -1060,6 +1070,7 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "description": { "type": "string", "minLength": 1, "maxLength": 2000 },
                   "name": {
                     "type": "string",
                     "minLength": 1,
@@ -1072,7 +1083,8 @@
                   }
                 },
                 "required": [
-                  "name"
+                  "name",
+                  "description"
                 ]
               }
             }
@@ -1103,6 +1115,22 @@
       }
     },
     "/api/v1/projects/{projectId}": {
+      "patch": {
+        "tags": ["项目"],
+        "summary": "更新项目描述和工作路径",
+        "parameters": [{ "name": "projectId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": {
+          "type": "object", "properties": {
+            "description": { "type": "string", "maxLength": 2000 },
+            "workPath": { "type": "string", "maxLength": 1024 }
+          }
+        } } } },
+        "responses": {
+          "200": { "description": "已保存", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Project" } } } },
+          "400": { "description": "参数错误" },
+          "404": { "description": "项目不存在" }
+        }
+      },
       "delete": {
         "tags": [
           "项目"
@@ -1132,6 +1160,43 @@
               }
             }
           }
+        }
+      }
+    },
+    "/api/v1/work-item-context": {
+      "get": {
+        "tags": ["项目"],
+        "summary": "列出工作项归类用的项目 ID、名称与描述",
+        "responses": { "200": { "description": "projects 数组" } }
+      }
+    },
+    "/api/v1/projects/{projectId}/work-item-context": {
+      "get": {
+        "tags": ["项目"],
+        "summary": "读取工作项归类所用的当前业务定义",
+        "parameters": [{ "name": "projectId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "project、themes、labels、agents。智能体条目包含 ID、名称和职责描述。" },
+          "404": { "description": "项目不存在" }
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/themes": {
+      "post": {
+        "tags": ["看板"],
+        "summary": "新建主题",
+        "parameters": [{ "name": "projectId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": {
+          "type": "object", "required": ["name", "description"], "properties": {
+            "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+            "description": { "type": "string", "minLength": 1, "maxLength": 2000 },
+            "scenarios": { "type": "string", "maxLength": 2000 }
+          }
+        } } } },
+        "responses": {
+          "201": { "description": "已创建", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Theme" } } } },
+          "400": { "description": "参数错误" },
+          "404": { "description": "项目不存在" }
         }
       }
     },
@@ -1328,6 +1393,7 @@
         ],
         "summary": "任务列表（支持逾期/项目/标签/优先级筛选）",
         "parameters": [
+          { "name": "title", "in": "query", "schema": { "type": "string" }, "description": "按标题片段筛选" },
           {
             "schema": {
               "type": "string",
@@ -2147,6 +2213,7 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "description": { "type": "string", "minLength": 1, "maxLength": 2000 },
                   "name": {
                     "type": "string",
                     "minLength": 1,
@@ -2159,7 +2226,8 @@
                   }
                 },
                 "required": [
-                  "name"
+                  "name",
+                  "description"
                 ]
               }
             }

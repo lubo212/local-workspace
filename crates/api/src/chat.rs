@@ -10,8 +10,8 @@ use crate::error::Fail;
 use crate::time::now_iso;
 
 pub const SESSION_ID: &str = "qa-chat-session";
-const AGENT_NAME: &str = "聊天框";
-const AGENT_INSTRUCTIONS: &str = "回答用户的问题，沿用这场对话。";
+pub(crate) const AGENT_NAME: &str = "聊天框";
+const AGENT_DESCRIPTION: &str = "回答用户的问题，沿用这场对话。";
 const EMPTY_REPLY: &str = "这次没有文字回复";
 
 #[derive(Debug, Serialize)]
@@ -293,7 +293,7 @@ pub fn ensure_agent(conn: &Connection, runtime_id: &str) -> Result<ChatView, Fai
     ensure_session(conn)?;
     if named_agent(conn)?.is_none() {
         let workspace_id = agents::shared_workspace(conn)?;
-        agents::create_agent(conn, &workspace_id, AGENT_NAME, AGENT_INSTRUCTIONS, runtime_id)?;
+        agents::create_agent(conn, &workspace_id, AGENT_NAME, runtime_id, AGENT_DESCRIPTION)?;
     }
     view(conn)
 }
@@ -405,7 +405,7 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
     ensure_session(conn)?;
     let row: Option<(Option<String>, String, String, String, String)> = conn
         .query_row(
-            "SELECT s.follow_up, a.id, a.instructions, r.provider, r.id
+            "SELECT s.follow_up, a.id, a.description, r.provider, r.id
              FROM chat_sessions s
              JOIN agents a ON a.id = s.agent_id
              JOIN runtimes r ON r.id = a.runtime_id
@@ -419,7 +419,7 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         )
         .optional()
         .map_err(sql_err)?;
-    let Some((follow_up, agent_id, instructions, provider, runtime_id)) = row else {
+    let Some((follow_up, agent_id, agent_description, provider, runtime_id)) = row else {
         return Ok(None);
     };
     let prompt = follow_up.unwrap_or_default().trim().to_string();
@@ -463,7 +463,7 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         title: "答疑".to_string(),
         description_md: String::new(),
         agent_id,
-        instructions,
+        agent_description,
         provider,
         runtime_id,
         session_id,

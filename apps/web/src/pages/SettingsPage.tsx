@@ -4,6 +4,7 @@ import { useLocation } from "react-router-dom";
 import type { DaemonTokenRow, LabelDto } from "@goosefs/types";
 import { UI_COPY } from "@goosefs/types";
 import { api } from "../api/client";
+import { WorkItemDescriptionField } from "../components/WorkItemDescriptionField";
 import { DEFAULT_WORKSPACE } from "../data/workspace";
 import { MainHeader } from "../layout/MainHeader";
 
@@ -24,6 +25,7 @@ type EditState = {
   id: string;
   name: string;
   color: string;
+  description: string;
 };
 
 export function SettingsPage() {
@@ -33,6 +35,7 @@ export function SettingsPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [newName, setNewName] = useState("");
+  const [newDescription, setNewDescription] = useState("");
   const [newColor, setNewColor] = useState(PRESET_COLORS[9]!);
   const [editing, setEditing] = useState<EditState | null>(null);
 
@@ -66,7 +69,8 @@ export function SettingsPage() {
     setBusy(true);
     setError(null);
     try {
-      await api.createLabel({ name: newName.trim(), color: newColor });
+      await api.createLabel({ name: newName.trim(), color: newColor, description: newDescription });
+      setNewDescription("");
       setNewName("");
       await reload();
     } catch (err) {
@@ -83,7 +87,7 @@ export function SettingsPage() {
     setBusy(true);
     setError(null);
     try {
-      await api.patchLabel(editing.id, { name, color: editing.color });
+      await api.patchLabel(editing.id, { name, color: editing.color, description: editing.description });
       setEditing(null);
       await reload();
     } catch (err) {
@@ -140,8 +144,14 @@ export function SettingsPage() {
           <form className="label-create" onSubmit={(e) => void onCreate(e)}>
             <input
               value={newName}
-              onChange={(e) => setNewName(e.target.value)}
+              onChange={(event) => {
+                const input = event.currentTarget;
+                input.setCustomValidity(input.value.trim() ? "" : "请填写标签名称");
+                setNewName(input.value);
+              }}
               placeholder="新标签名称"
+              aria-label="新标签名称"
+              required
               disabled={busy}
               maxLength={80}
             />
@@ -158,11 +168,14 @@ export function SettingsPage() {
                 />
               ))}
             </div>
-            <button
-              type="submit"
-              className="btn-primary"
-              disabled={busy || !newName.trim()}
-            >
+            <WorkItemDescriptionField
+              kind="label"
+              value={newDescription}
+              onChange={setNewDescription}
+              required
+              disabled={busy}
+            />
+            <button type="submit" className="btn-primary" disabled={busy}>
               <Plus size={14} aria-hidden />
               添加
             </button>
@@ -183,6 +196,7 @@ export function SettingsPage() {
                         style={{ background: editing.color }}
                       />
                       <input
+                        aria-label="标签名称"
                         className="label-edit-name"
                         value={editing.name}
                         disabled={busy}
@@ -230,6 +244,12 @@ export function SettingsPage() {
                       >
                         <X size={14} />
                       </button>
+                      <WorkItemDescriptionField
+                        kind="label"
+                        value={editing.description}
+                        onChange={(description) => setEditing({ ...editing, description })}
+                        disabled={busy}
+                      />
                     </>
                   ) : (
                     <>
@@ -248,6 +268,7 @@ export function SettingsPage() {
                             id: label.id,
                             name: label.name,
                             color: label.color,
+                            description: label.description,
                           })
                         }
                       >
@@ -262,6 +283,9 @@ export function SettingsPage() {
                       >
                         <Trash2 size={14} />
                       </button>
+                      {label.description ? (
+                        <p className="work-item-context-summary is-full-width">{label.description}</p>
+                      ) : null}
                     </>
                   )}
                 </li>
