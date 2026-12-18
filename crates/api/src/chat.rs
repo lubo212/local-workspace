@@ -11,7 +11,8 @@ use crate::time::now_iso;
 
 pub const SESSION_ID: &str = "qa-chat-session";
 pub(crate) const AGENT_NAME: &str = "聊天框";
-const AGENT_DESCRIPTION: &str = "回答用户的问题，沿用这场对话。";
+pub(crate) const PREVIOUS_AGENT_DESCRIPTION: &str = "回答用户的问题，沿用这场对话。";
+pub(crate) const AGENT_DESCRIPTION: &str = "你是当前工作区的调度者。管理项目，把需求拆成任务卡片，分派或修改已有卡片。需求不清楚时，用 work_item_context 读取该项目的 workPath，只在这个目录检索。项目列表不带工作路径，聊天的当前目录也不是项目目录。不实现卡片上的工作：不改代码、不跑测试、不提交。";
 const EMPTY_REPLY: &str = "这次没有文字回复";
 
 #[derive(Debug, Serialize)]
@@ -425,6 +426,84 @@ fn resolve_focus(conn: &Connection, agent_id: &str, skill_id: Option<&str>) -> R
     Ok(Some((found.id, found.name)))
 }
 
+fn skill_file_name(conn: &Connection, skill_id: &str) -> Result<Option<String>, Fail> {
+    let content: Option<String> = conn
+        .query_row(
+            "SELECT content FROM skill_files WHERE skill_id = ?1 AND path = 'SKILL.md'",
+            params![skill_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    Ok(content.as_deref().and_then(frontmatter_name))
+}
+
+fn frontmatter_name(content: &str) -> Option<String> {
+    let start = if content.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
+    let head = content.get(start..)?;
+    if !head.starts_with("---") {
+        return None;
+    }
+    let after_dashes = start + 3;
+    let mut cursor = if content[after_dashes..].starts_with("\r\n") {
+        after_dashes + 2
+    } else if content[after_dashes..].starts_with('\n') {
+        after_dashes + 1
+    } else {
+        return None;
+    };
+    while cursor < content.len() && cursor - start <= 64 * 1024 {
+        let next = content[cursor..]
+            .find('\n')
+            .map(|index| cursor + index + 1)
+            .unwrap_or(content.len());
+        let logical = content[cursor..next].trim_end_matches(['\n', '\r']);
+        if logical.trim() == "---" {
+            return None;
+        }
+        if let Some(value) = name_value(logical) {
+            let name = value.trim();
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+        if next == cursor {
+            break;
+        }
+        cursor = next;
+    }
+    None
+}
+
+fn name_value(line: &str) -> Option<String> {
+    let rest = line.trim_start().strip_prefix("name")?;
+    let rest = rest.trim_start().strip_prefix(':')?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some(inner) = rest.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = inner.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                }
+                continue;
+            }
+            if ch == '"' {
+                return Some(out);
+            }
+            out.push(ch);
+        }
+        return None;
+    }
+    if let Some(inner) = rest.strip_prefix('\'') {
+        return inner.split('\'').next().filter(|value| !value.is_empty()).map(str::to_string);
+    }
+    Some(rest.split('#').next().unwrap_or(rest).trim().to_string())
+}
+
 fn remembered_skill_name(conn: &Connection, skill_id: &str) -> Result<String, Fail> {
     let catalog: Option<String> = conn
         .query_row("SELECT name FROM skills WHERE id = ?1", params![skill_id], |row| row.get(0))
@@ -453,9 +532,10 @@ fn focus_prompt(conn: &Connection, agent_id: &str, skill_id: Option<&str>, user_
     let workspace_id = agents::shared_workspace(conn)?;
     let mounted = agents::mounts(conn, &workspace_id, agent_id)?;
     let line = if let Some(skill) = mounted.skills.iter().find(|skill| skill.id == skill_id) {
-        format!("这一句请使用技能「{}」，并按其说明执行。", skill.name)
+        let name = skill_file_name(conn, &skill.id)?.unwrap_or_else(|| skill.name.clone());
+        format!("这一句请使用技能「{name}」，并按其说明执行。")
     } else {
-        let name = remembered_skill_name(conn, skill_id)?;
+        let name = skill_file_name(conn, skill_id)?.unwrap_or(remembered_skill_name(conn, skill_id)?);
         format!("技能「{name}」已不在聊天框上。")
     };
     let user_text = user_text.trim();
@@ -994,6 +1074,8 @@ mod tests {
         let claimed = agents::claim(conn, &auth, "machine-1").unwrap().unwrap();
         assert_eq!(claimed.kind, "chat");
         assert_eq!(claimed.agent_description, AGENT_DESCRIPTION);
+        assert!(AGENT_DESCRIPTION.contains("不实现"));
+        assert!(AGENT_DESCRIPTION.contains("workPath"));
         assert_eq!(claimed.task_id, SESSION_ID);
         assert_ne!(claimed.task_id, board.id);
         assert!(!claimed.resume);
@@ -1273,5 +1355,45 @@ mod tests {
         send(conn, "第三句").unwrap();
         let plain = agents::claim(conn, &auth, "machine-1").unwrap().unwrap();
         assert_eq!(plain.prompt, "第三句");
+    }
+
+    #[test]
+    fn slash_prompt_uses_the_skill_file_name() {
+        let (mut db, auth, runtime_id) = ready();
+        let conn = &mut db.conn;
+        let created = ensure_agent(conn, &runtime_id).unwrap();
+        let agent_id = created.agent.unwrap().id;
+        let skill_id = skill_with_file(conn, &db.workspace_id, "工作台标签描述");
+        conn.execute(
+            "UPDATE skill_files SET content = ?1 WHERE skill_id = ?2 AND path = 'SKILL.md'",
+            params![
+                "---\nname: \"workbench-boundaries\"\ndescription: 起草\n---\n\n# 工作台边界\n",
+                skill_id
+            ],
+        )
+        .unwrap();
+        agents::replace_mounts(conn, &db.workspace_id, &agent_id, &[skill_id.clone()], &[]).unwrap();
+
+        let sent = send_with(conn, Path::new("."), "把边界想清楚", &[], Some(&skill_id)).unwrap();
+        assert_eq!(sent.messages.last().unwrap().skill_name.as_deref(), Some("工作台标签描述"));
+        let claimed = agents::claim(conn, &auth, "machine-1").unwrap().unwrap();
+        assert!(claimed.prompt.starts_with("这一句请使用技能「workbench-boundaries」，并按其说明执行。"));
+        assert_eq!(claimed.skills.iter().find(|item| item.id == skill_id).unwrap().name, "工作台标签描述");
+        agents::finish(conn, &auth, &claimed.task_id, &claimed.run_id, true, "好").unwrap();
+
+        send_with(conn, Path::new("."), "再看一眼", &[], Some(&skill_id)).unwrap();
+        agents::replace_mounts(conn, &db.workspace_id, &agent_id, &[], &[]).unwrap();
+        let dropped = agents::claim(conn, &auth, "machine-1").unwrap().unwrap();
+        assert!(dropped.prompt.starts_with("技能「workbench-boundaries」已不在聊天框上。"));
+    }
+
+    #[test]
+    fn frontmatter_name_reads_the_declared_name() {
+        assert_eq!(frontmatter_name("正文"), None);
+        assert_eq!(
+            frontmatter_name("---\nname: workbench-boundaries # 真实名称\n---\n").as_deref(),
+            Some("workbench-boundaries")
+        );
+        assert_eq!(frontmatter_name("---\nnamespace: no\nname: real\n---\n").as_deref(), Some("real"));
     }
 }

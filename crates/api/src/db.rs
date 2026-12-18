@@ -138,11 +138,27 @@ fn ensure_routing_fields(conn: &Connection) -> Result<(), Fail> {
                 .map_err(|err| Fail::internal(err.to_string()))?;
         }
     }
-    let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))
+    let mut version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|err| Fail::internal(err.to_string()))?;
     if version < 1 {
         backfill_agent_descriptions(&tx)?;
         tx.pragma_update(None, "user_version", 1)
+            .map_err(|err| Fail::internal(err.to_string()))?;
+        version = 1;
+    }
+    if version < 2 {
+        if column_exists(&tx, "agents", "name")? {
+            tx.execute(
+                "UPDATE agents SET description = ?1 WHERE name = ?2 AND description = ?3",
+                params![
+                    crate::chat::AGENT_DESCRIPTION,
+                    crate::chat::AGENT_NAME,
+                    crate::chat::PREVIOUS_AGENT_DESCRIPTION
+                ],
+            )
+            .map_err(|err| Fail::internal(err.to_string()))?;
+        }
+        tx.pragma_update(None, "user_version", 2)
             .map_err(|err| Fail::internal(err.to_string()))?;
     }
     tx.commit().map_err(|err| Fail::internal(err.to_string()))
@@ -197,6 +213,38 @@ mod tests {
         conn.execute("UPDATE agents SET description = '' WHERE id = 'legacy'", []).unwrap();
         ensure_routing_fields(&conn).unwrap();
         assert_eq!(description("legacy"), "");
+    }
+
+    #[test]
+    fn chat_agent_keeps_a_custom_description() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projects (id TEXT);
+             CREATE TABLE themes (id TEXT);
+             CREATE TABLE labels (id TEXT);
+             CREATE TABLE agents (
+                id TEXT, name TEXT NOT NULL, description TEXT NOT NULL, instructions TEXT NOT NULL
+             );
+             INSERT INTO agents VALUES
+                ('chat', '聊天框', '回答用户的问题，沿用这场对话。', ''),
+                ('custom', '聊天框', '我自己写的职责', ''),
+                ('worker', '执行', '回答用户的问题，沿用这场对话。', '');",
+        )
+        .unwrap();
+        ensure_routing_fields(&conn).unwrap();
+        let description = |id: &str| {
+            conn.query_row(
+                "SELECT description FROM agents WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(description("chat"), crate::chat::AGENT_DESCRIPTION);
+        assert_eq!(description("custom"), "我自己写的职责");
+        assert_eq!(description("worker"), "回答用户的问题，沿用这场对话。");
+        ensure_routing_fields(&conn).unwrap();
+        assert_eq!(description("chat"), crate::chat::AGENT_DESCRIPTION);
     }
 }
 
