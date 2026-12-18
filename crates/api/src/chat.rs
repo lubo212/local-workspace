@@ -53,6 +53,8 @@ pub struct ChatMessageDto {
     pub attachments: Vec<ChatAttachmentDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_name: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub timeline: Vec<ChatEventDto>,
 }
@@ -175,7 +177,7 @@ pub fn view(conn: &Connection) -> Result<ChatView, Fail> {
     let mut messages = {
         let mut stmt = conn
             .prepare(
-                "SELECT m.id, m.role, m.content, m.created_at, m.run_id
+                "SELECT m.id, m.role, m.content, m.created_at, m.run_id, m.skill_name
                  FROM chat_messages m LEFT JOIN chat_runs r ON r.id = m.run_id
                  WHERE m.session_id = ?1
                  ORDER BY COALESCE(r.started_at, m.created_at), m.rowid",
@@ -196,6 +198,7 @@ pub fn view(conn: &Connection) -> Result<ChatView, Fail> {
                     created_at: row.get(3)?,
                     attachments: Vec::new(),
                     run_id,
+                    skill_name: row.get(5)?,
                     timeline,
                 })
             })
@@ -318,10 +321,16 @@ pub fn attachment_dir(database: &Path) -> PathBuf {
 }
 
 pub fn send(conn: &Connection, body: &str) -> Result<ChatView, Fail> {
-    send_with(conn, Path::new("."), body, &[])
+    send_with(conn, Path::new("."), body, &[], None)
 }
 
-pub fn send_with(conn: &Connection, dir: &Path, body: &str, files: &[IncomingFile]) -> Result<ChatView, Fail> {
+pub fn send_with(
+    conn: &Connection,
+    dir: &Path,
+    body: &str,
+    files: &[IncomingFile],
+    skill_id: Option<&str>,
+) -> Result<ChatView, Fail> {
     let body = body.trim();
     if (body.is_empty() && files.is_empty()) || body.chars().count() > 8000 {
         return Err(Fail::bad("内容无效"));
@@ -343,6 +352,7 @@ pub fn send_with(conn: &Connection, dir: &Path, body: &str, files: &[IncomingFil
     if agent.runtime_status != "online" {
         return Err(Fail::bad("运行时不在线"));
     }
+    let focus = resolve_focus(&tx, &agent.id, skill_id)?;
     let stored = write_files(dir, &prepared)?;
     let mut pending = PendingFiles {
         paths: stored.iter().map(|file| file.path.clone()).collect(),
@@ -351,9 +361,9 @@ pub fn send_with(conn: &Connection, dir: &Path, body: &str, files: &[IncomingFil
     let now = now_iso();
     let message_id = auth::new_id();
     tx.execute(
-        "INSERT INTO chat_messages (id, session_id, role, content, created_at)
-         VALUES (?1, ?2, 'user', ?3, ?4)",
-        params![message_id, SESSION_ID, body, now],
+        "INSERT INTO chat_messages (id, session_id, role, content, created_at, skill_name)
+         VALUES (?1, ?2, 'user', ?3, ?4, ?5)",
+        params![message_id, SESSION_ID, body, now, focus.as_ref().map(|(_, name)| name.as_str())],
     )
     .map_err(sql_err)?;
     for file in &stored {
@@ -365,9 +375,9 @@ pub fn send_with(conn: &Connection, dir: &Path, body: &str, files: &[IncomingFil
     }
     tx.execute(
         "UPDATE chat_sessions
-         SET follow_up = ?1, phase = 'waiting', updated_at = ?2
-         WHERE id = ?3",
-        params![body, now, SESSION_ID],
+         SET follow_up = ?1, phase = 'waiting', focus_skill_id = ?2, updated_at = ?3
+         WHERE id = ?4",
+        params![body, focus.as_ref().map(|(id, _)| id.as_str()), now, SESSION_ID],
     )
     .map_err(sql_err)?;
     let next = view(&tx)?;
@@ -401,11 +411,66 @@ pub fn read_attachment(conn: &Connection, dir: &Path, id: &str) -> Result<(Strin
     Ok((mime, name, bytes))
 }
 
+fn resolve_focus(conn: &Connection, agent_id: &str, skill_id: Option<&str>) -> Result<Option<(String, String)>, Fail> {
+    let Some(skill_id) = skill_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    let workspace_id = agents::shared_workspace(conn)?;
+    let mounted = agents::mounts(conn, &workspace_id, agent_id)?;
+    let found = mounted
+        .skills
+        .into_iter()
+        .find(|skill| skill.id == skill_id)
+        .ok_or_else(|| Fail::bad("这个 Skill 没有挂在聊天框上"))?;
+    Ok(Some((found.id, found.name)))
+}
+
+fn remembered_skill_name(conn: &Connection, skill_id: &str) -> Result<String, Fail> {
+    let catalog: Option<String> = conn
+        .query_row("SELECT name FROM skills WHERE id = ?1", params![skill_id], |row| row.get(0))
+        .optional()
+        .map_err(sql_err)?;
+    if let Some(name) = catalog.filter(|name| !name.trim().is_empty()) {
+        return Ok(name);
+    }
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT skill_name FROM chat_messages
+             WHERE session_id = ?1 AND skill_name IS NOT NULL
+             ORDER BY created_at DESC LIMIT 1",
+            params![SESSION_ID],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    Ok(stored.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| "该技能".to_string()))
+}
+
+fn focus_prompt(conn: &Connection, agent_id: &str, skill_id: Option<&str>, user_text: &str) -> Result<String, Fail> {
+    let Some(skill_id) = skill_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(user_text.to_string());
+    };
+    let workspace_id = agents::shared_workspace(conn)?;
+    let mounted = agents::mounts(conn, &workspace_id, agent_id)?;
+    let line = if let Some(skill) = mounted.skills.iter().find(|skill| skill.id == skill_id) {
+        format!("这一句请使用技能「{}」，并按其说明执行。", skill.name)
+    } else {
+        let name = remembered_skill_name(conn, skill_id)?;
+        format!("技能「{name}」已不在聊天框上。")
+    };
+    let user_text = user_text.trim();
+    if user_text.is_empty() {
+        Ok(line)
+    } else {
+        Ok(format!("{line}\n\n{user_text}"))
+    }
+}
+
 pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result<Option<ClaimedTask>, Fail> {
     ensure_session(conn)?;
-    let row: Option<(Option<String>, String, String, String, String)> = conn
+    let row: Option<(Option<String>, Option<String>, String, String, String, String)> = conn
         .query_row(
-            "SELECT s.follow_up, a.id, a.description, r.provider, r.id
+            "SELECT s.follow_up, s.focus_skill_id, a.id, a.description, r.provider, r.id
              FROM chat_sessions s
              JOIN agents a ON a.id = s.agent_id
              JOIN runtimes r ON r.id = a.runtime_id
@@ -415,23 +480,26 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
                AND a.archived = 0
                AND r.daemon_id = ?3",
             params![SESSION_ID, AGENT_NAME, daemon_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
         )
         .optional()
         .map_err(sql_err)?;
-    let Some((follow_up, agent_id, agent_description, provider, runtime_id)) = row else {
+    let Some((follow_up, focus_skill_id, agent_id, agent_description, provider, runtime_id)) = row else {
         return Ok(None);
     };
-    let prompt = follow_up.unwrap_or_default().trim().to_string();
+    let user_text = follow_up.unwrap_or_default().trim().to_string();
     let attachments = latest_user_attachments(conn)?;
-    if prompt.is_empty() && attachments.is_empty() {
+    if user_text.is_empty() && attachments.is_empty() {
         conn.execute(
-            "UPDATE chat_sessions SET phase = 'idle', follow_up = NULL, updated_at = ?1 WHERE id = ?2",
+            "UPDATE chat_sessions
+             SET phase = 'idle', follow_up = NULL, focus_skill_id = NULL, updated_at = ?1
+             WHERE id = ?2",
             params![now_iso(), SESSION_ID],
         )
         .map_err(sql_err)?;
         return Ok(None);
     }
+    let prompt = focus_prompt(conn, &agent_id, focus_skill_id.as_deref(), &user_text)?;
     let api_credential = Some(auth::account_credential(conn, &auth.user_id)?);
     let stored: Option<String> = conn
         .query_row(
@@ -442,6 +510,7 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         .map_err(sql_err)?;
     let session_id = stored.unwrap_or_default().trim().to_string();
     let resume = !session_id.is_empty();
+    let mounted = agents::mounts(conn, &auth.workspace_id, &agent_id)?;
     let now = now_iso();
     let run_id = auth::new_id();
     conn.execute(
@@ -452,7 +521,9 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
     )
     .map_err(sql_err)?;
     conn.execute(
-        "UPDATE chat_sessions SET follow_up = NULL, phase = 'running', updated_at = ?1 WHERE id = ?2",
+        "UPDATE chat_sessions
+         SET follow_up = NULL, phase = 'running', focus_skill_id = NULL, updated_at = ?1
+         WHERE id = ?2",
         params![now, SESSION_ID],
     )
     .map_err(sql_err)?;
@@ -478,6 +549,8 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
                 mime: item.mime,
             })
             .collect(),
+        skills: mounted.skills,
+        mcp_servers: mounted.mcp_servers,
     }))
 }
 
@@ -920,6 +993,7 @@ mod tests {
         assert_eq!(send(conn, "等待时发送").unwrap_err().code, "conflict");
         let claimed = agents::claim(conn, &auth, "machine-1").unwrap().unwrap();
         assert_eq!(claimed.kind, "chat");
+        assert_eq!(claimed.agent_description, AGENT_DESCRIPTION);
         assert_eq!(claimed.task_id, SESSION_ID);
         assert_ne!(claimed.task_id, board.id);
         assert!(!claimed.resume);
@@ -1073,6 +1147,7 @@ mod tests {
                 mime: "text/plain".into(),
                 bytes: secret.to_vec(),
             }],
+            None,
         )
         .unwrap();
         let message = view.messages.last().unwrap();
@@ -1098,7 +1173,7 @@ mod tests {
         ensure_agent(conn, &runtime_id).unwrap();
         let dir = std::env::temp_dir().join(format!("goosefs-attach-{}", auth::new_id()));
         assert_eq!(send(conn, "  ").unwrap_err().message, "内容无效");
-        assert_eq!(send_with(conn, &dir, "", &[]).unwrap_err().message, "内容无效");
+        assert_eq!(send_with(conn, &dir, "", &[], None).unwrap_err().message, "内容无效");
         assert_eq!(
             send_with(
                 conn,
@@ -1109,6 +1184,7 @@ mod tests {
                     mime: "application/octet-stream".into(),
                     bytes: b"MZ".to_vec(),
                 }],
+                None,
             )
             .unwrap_err()
             .message,
@@ -1124,6 +1200,7 @@ mod tests {
                     mime: "text/plain".into(),
                     bytes: vec![b'a'; MAX_ATTACHMENT_BYTES + 1],
                 }],
+                None,
             )
             .unwrap_err()
             .message,
@@ -1136,7 +1213,65 @@ mod tests {
                 bytes: b"x".to_vec(),
             })
             .collect();
-        assert_eq!(send_with(conn, &dir, "看", &many).unwrap_err().message, "一轮最多 5 个附件");
+        assert_eq!(send_with(conn, &dir, "看", &many, None).unwrap_err().message, "一轮最多 5 个附件");
         assert!(view(conn).unwrap().messages.is_empty());
+    }
+
+    fn skill_with_file(conn: &Connection, workspace_id: &str, name: &str) -> String {
+        let body: crate::catalog::EntryBody =
+            serde_json::from_str(&format!(r#"{{"name":"{name}"}}"#)).unwrap();
+        let entry = crate::catalog::create(conn, crate::catalog::Catalog::Skills, workspace_id, &body).unwrap();
+        conn.execute(
+            "INSERT INTO skill_files (skill_id, path, content) VALUES (?1, 'SKILL.md', '正文')",
+            params![entry.id],
+        )
+        .unwrap();
+        entry.id
+    }
+
+    #[test]
+    fn slash_skill_is_named_only_when_it_was_mounted() {
+        let (mut db, auth, runtime_id) = ready();
+        let conn = &mut db.conn;
+        let created = ensure_agent(conn, &runtime_id).unwrap();
+        let agent_id = created.agent.unwrap().id;
+        let skill_id = skill_with_file(conn, &db.workspace_id, "记事");
+        let other_id = skill_with_file(conn, &db.workspace_id, "别的");
+        agents::replace_mounts(conn, &db.workspace_id, &agent_id, &[skill_id.clone()], &[]).unwrap();
+
+        let rejected = send_with(conn, Path::new("."), "用别的", &[], Some(&other_id)).unwrap_err();
+        assert_eq!(rejected.message, "这个 Skill 没有挂在聊天框上");
+        assert!(view(conn).unwrap().messages.is_empty());
+
+        let sent = send_with(conn, Path::new("."), "帮我记一下", &[], Some(&skill_id)).unwrap();
+        let message = sent.messages.last().unwrap();
+        assert_eq!(message.content, "帮我记一下");
+        assert_eq!(message.skill_name.as_deref(), Some("记事"));
+
+        let claimed = agents::claim(conn, &auth, "machine-1").unwrap().unwrap();
+        assert!(claimed.prompt.contains("这一句请使用技能「记事」，并按其说明执行。"));
+        assert!(claimed.prompt.contains("帮我记一下"));
+        assert!(claimed.skills.iter().any(|item| item.id == skill_id));
+        let focus: Option<String> = conn
+            .query_row(
+                "SELECT focus_skill_id FROM chat_sessions WHERE id = ?1",
+                params![SESSION_ID],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(focus.unwrap_or_default().is_empty());
+        agents::finish(conn, &auth, &claimed.task_id, &claimed.run_id, true, "记下了").unwrap();
+
+        send_with(conn, Path::new("."), "第二句", &[], Some(&skill_id)).unwrap();
+        agents::replace_mounts(conn, &db.workspace_id, &agent_id, &[], &[]).unwrap();
+        let dropped = agents::claim(conn, &auth, "machine-1").unwrap().unwrap();
+        assert!(dropped.prompt.contains("技能「记事」已不在聊天框上。"));
+        assert!(dropped.prompt.contains("第二句"));
+        assert!(dropped.skills.is_empty());
+        agents::finish(conn, &auth, &dropped.task_id, &dropped.run_id, true, "好").unwrap();
+
+        send(conn, "第三句").unwrap();
+        let plain = agents::claim(conn, &auth, "machine-1").unwrap().unwrap();
+        assert_eq!(plain.prompt, "第三句");
     }
 }

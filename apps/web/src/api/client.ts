@@ -19,6 +19,7 @@ import type {
   WorkspaceDto,
   LabelDto,
   AgentDto,
+  AgentMounts,
   ChatView,
   CatalogEntry,
   CatalogEntryBody,
@@ -334,15 +335,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ runtimeId }),
     }),
-  sendChat: (body: string, files: File[] = []) => {
+  sendChat: (body: string, files: File[] = [], skillId?: string) => {
     if (files.length === 0) {
       return request<ChatView>("/api/v1/chat/messages", {
         method: "POST",
-        body: JSON.stringify({ body }),
+        body: JSON.stringify(skillId ? { body, skillId } : { body }),
       });
     }
     const form = new FormData();
     form.append("body", body);
+    if (skillId) form.append("skillId", skillId);
     for (const file of files) form.append("file", file, file.name);
     return request<ChatView>("/api/v1/chat/messages", {
       method: "POST",
@@ -377,6 +379,16 @@ export const api = {
   ) =>
     request<AgentDto>(`/api/v1/agents/${agentId}`, {
       method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  agentMounts: (agentId: string) =>
+    request<AgentMounts>(`/api/v1/agents/${agentId}/mounts`),
+  saveAgentMounts: (
+    agentId: string,
+    body: { skillIds: string[]; mcpServerIds: string[] },
+  ) =>
+    request<AgentMounts>(`/api/v1/agents/${agentId}/mounts`, {
+      method: "PUT",
       body: JSON.stringify(body),
     }),
   issueDaemonToken: () =>

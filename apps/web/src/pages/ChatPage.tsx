@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Alert, BezelButton } from "@shadeui/ui";
-import { UI_COPY, type ChatView, type RuntimeDto } from "@goosefs/types";
+import { UI_COPY, type AgentMountRef, type ChatView, type RuntimeDto } from "@goosefs/types";
 import { ApiError, api } from "../api/client";
 import QaThread from "../components/qa/QaThread";
 
@@ -10,6 +10,8 @@ export default function ChatPage() {
   const [runtimeId, setRuntimeId] = useState("");
   const [draft, setDraft] = useState("");
   const [files, setFiles] = useState<File[]>([]);
+  const [skills, setSkills] = useState<AgentMountRef[] | null>(null);
+  const [skill, setSkill] = useState<AgentMountRef | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -73,6 +75,26 @@ export default function ChatPage() {
     };
   }, [needsAgent]);
 
+  const agentId = chat?.agent?.id;
+  useEffect(() => {
+    if (!agentId) {
+      setSkills([]);
+      setSkill(null);
+      return;
+    }
+    let cancelled = false;
+    api.agentMounts(agentId).then((mounts) => {
+      if (cancelled) return;
+      setSkills(mounts.skills);
+      setSkill((current) => current && mounts.skills.some((item) => item.id === current.id) ? current : null);
+    }).catch(() => {
+      if (!cancelled) setSkills([]);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [agentId]);
+
   const submit = async (request: () => Promise<ChatView>, success?: () => void) => {
     if (requestInFlight.current || connectionError) return;
     requestInFlight.current = true;
@@ -106,9 +128,11 @@ export default function ChatPage() {
       return;
     }
     const sending = files;
-    await submit(() => api.sendChat(text, sending), () => {
+    const chosen = skill?.id;
+    await submit(() => api.sendChat(text, sending, chosen), () => {
       setDraft("");
       setFiles([]);
+      setSkill(null);
     });
   };
 
@@ -144,8 +168,11 @@ export default function ChatPage() {
           chat={chat}
           draft={draft}
           files={files}
+          skills={skills}
+          skill={skill}
           onDraftChange={setDraft}
           onFilesChange={setFiles}
+          onSkillChange={setSkill}
           onSend={onSend}
           busy={busy}
           unavailable={!chat.agent || offline || !!connectionError}

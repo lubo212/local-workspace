@@ -58,6 +58,7 @@ pub fn open(raw_path: &str) -> Result<Db, Fail> {
     ensure_routing_fields(&conn)?;
     crate::catalog::ensure_schema(&conn)?;
     crate::catalog_assets::ensure_schema(&conn)?;
+    crate::agents::ensure_mount_schema(&conn)?;
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(|err| Fail::internal(err.to_string()))?;
     let workspace_id = seed_if_empty(&conn)?;
@@ -302,6 +303,14 @@ fn ensure_agent_schema(conn: &Connection) -> Result<(), Fail> {
     .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
     if table_exists(conn, "chat_messages")? && !column_exists(conn, "chat_messages", "run_id")? {
         conn.execute("ALTER TABLE chat_messages ADD COLUMN run_id TEXT", [])
+            .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
+    }
+    if table_exists(conn, "chat_messages")? && !column_exists(conn, "chat_messages", "skill_name")? {
+        conn.execute("ALTER TABLE chat_messages ADD COLUMN skill_name TEXT", [])
+            .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
+    }
+    if table_exists(conn, "chat_sessions")? && !column_exists(conn, "chat_sessions", "focus_skill_id")? {
+        conn.execute("ALTER TABLE chat_sessions ADD COLUMN focus_skill_id TEXT", [])
             .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
     }
     if table_exists(conn, "agents")? && !column_exists(conn, "agents", "acp_session_id")? {

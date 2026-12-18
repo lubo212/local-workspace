@@ -10,7 +10,7 @@ import {
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import { BezelButton } from "@shadeui/ui";
 import { ArrowDown, ArrowUp, ChevronDown, Paperclip } from "lucide-react";
-import { UI_COPY, type ChatAttachmentDto, type ChatEventDto, type ChatView } from "@goosefs/types";
+import { UI_COPY, type AgentMountRef, type ChatAttachmentDto, type ChatEventDto, type ChatView } from "@goosefs/types";
 import { api } from "../../api/client";
 import TextareaAutosize from "react-textarea-autosize";
 import remarkGfm from "remark-gfm";
@@ -97,7 +97,7 @@ function chatMessages(chat: ChatView): ThreadMessageLike[] {
     role: message.role,
     content: message.content,
     createdAt: new Date(message.createdAt),
-    metadata: { custom: { timeline: message.timeline, attachments: message.attachments ?? [] } },
+    metadata: { custom: { timeline: message.timeline, attachments: message.attachments ?? [], skillName: message.skillName } },
     ...(message.role === "assistant" && { status: { type: "complete", reason: "stop" } }),
   }));
 
@@ -145,6 +145,7 @@ function QaMessage() {
   const role = useAuiState((state) => state.message.role);
   const timeline = useAuiState((state) => state.message.metadata.custom.timeline) as ChatEventDto[] | undefined;
   const attachments = useAuiState((state) => state.message.metadata.custom.attachments) as ChatAttachmentDto[] | undefined;
+  const skillName = useAuiState((state) => state.message.metadata.custom.skillName) as string | undefined;
   const phase = useAuiState((state) => state.message.metadata.custom.phase);
   const running = useAuiState((state) => state.message.status?.type === "running");
   const hasParts = useAuiState((state) => state.message.parts.length > 0);
@@ -152,6 +153,7 @@ function QaMessage() {
   if (role === "user") {
     return (
       <MessagePrimitive.Root className="qa-user-message">
+        {skillName ? <span className="qa-skill-tag">{skillName}</span> : null}
         {attachments?.length ? (
           <div className="qa-message-files">
             {attachments.map((item) => <MessageFile key={item.id} item={item} />)}
@@ -179,18 +181,40 @@ function QaMessage() {
 
 const renderMessage = () => <QaMessage />;
 
+function slashQuery(draft: string): string | null {
+  if (!draft.startsWith("/")) return null;
+  const rest = draft.slice(1);
+  const space = rest.search(/\s/);
+  return space < 0 ? rest : rest.slice(0, space);
+}
+
 type QaThreadProps = {
   chat: ChatView;
   draft: string;
   files: File[];
+  skills: AgentMountRef[] | null;
+  skill: AgentMountRef | null;
   onDraftChange: (value: string) => void;
   onFilesChange: (files: File[]) => void;
+  onSkillChange: (skill: AgentMountRef | null) => void;
   onSend: (text: string) => Promise<void>;
   busy: boolean;
   unavailable: boolean;
 };
 
-export default function QaThread({ chat, draft, files, onDraftChange, onFilesChange, onSend, busy, unavailable }: QaThreadProps) {
+export default function QaThread({
+  chat,
+  draft,
+  files,
+  skills,
+  skill,
+  onDraftChange,
+  onFilesChange,
+  onSkillChange,
+  onSend,
+  busy,
+  unavailable,
+}: QaThreadProps) {
   const messages = useMemo(() => chatMessages(chat), [chat]);
   const running = chat.phase !== "idle";
   const runtime = useExternalStoreRuntime<ThreadMessageLike>({
@@ -207,9 +231,31 @@ export default function QaThread({ chat, draft, files, onDraftChange, onFilesCha
   const empty = messages.length === 0;
   const fileRef = useRef<HTMLInputElement>(null);
   const canSend = !blocked && (Boolean(text) || files.length > 0);
+  const query = slashQuery(draft);
+  const [menuDismissed, setMenuDismissed] = useState(false);
+  const [active, setActive] = useState(0);
+  const menuOpen = query !== null && !menuDismissed && !blocked;
+  const matches = useMemo(() => {
+    if (!menuOpen || !skills) return [];
+    return skills.filter((item) => !query || item.name.includes(query));
+  }, [menuOpen, skills, query]);
+  const activeIndex = matches.length ? active % matches.length : 0;
+
+  const chooseSkill = (next: AgentMountRef) => {
+    const token = query === null ? "" : `/${query}`;
+    const rest = token && draft.startsWith(token) ? draft.slice(token.length).replace(/^\s+/, "") : draft;
+    onDraftChange(rest);
+    onSkillChange(next);
+    setMenuDismissed(false);
+  };
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (menuOpen) {
+      const chosen = matches[activeIndex];
+      if (chosen) chooseSkill(chosen);
+      return;
+    }
     if (canSend) void onSend(text);
   };
 
@@ -239,6 +285,35 @@ export default function QaThread({ chat, draft, files, onDraftChange, onFilesCha
                 回到最新
               </ThreadPrimitive.ScrollToBottom>
               <div className="qa-composer-box">
+                {menuOpen ? (
+                  <div id="qa-skill-menu" className="qa-skill-menu" role="listbox" aria-label="选择 Skill">
+                    {skills === null ? <p className="qa-skill-empty">加载 Skill…</p> : skills.length === 0 ? (
+                      <p className="qa-skill-empty">聊天框还没有挂载 Skill</p>
+                    ) : matches.length === 0 ? (
+                      <p className="qa-skill-empty">没有匹配的 Skill</p>
+                    ) : matches.map((item, index) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="option"
+                        aria-selected={index === activeIndex}
+                        className={index === activeIndex ? "qa-skill-option is-active" : "qa-skill-option"}
+                        onMouseEnter={() => setActive(index)}
+                        onClick={() => chooseSkill(item)}
+                      >
+                        {item.name}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+                {skill ? (
+                  <p className="qa-skill-chip">
+                    <span>{skill.name}</span>
+                    <button type="button" aria-label={`移除${skill.name}`} onClick={() => onSkillChange(null)}>
+                      ×
+                    </button>
+                  </p>
+                ) : null}
                 {files.length ? (
                   <ul className="qa-pending-files">
                     {files.map((file, index) => (
@@ -280,12 +355,34 @@ export default function QaThread({ chat, draft, files, onDraftChange, onFilesCha
                   placeholder={UI_COPY.qaPlaceholder}
                   aria-label={UI_COPY.qaPlaceholder}
                   aria-describedby={running ? "qa-send-status" : undefined}
+                  aria-expanded={menuOpen}
+                  aria-controls={menuOpen ? "qa-skill-menu" : undefined}
                   minRows={1}
                   maxRows={6}
                   maxLength={8000}
                   enterKeyHint="send"
-                  onChange={(event) => onDraftChange(event.target.value)}
+                  onChange={(event) => {
+                    const next = event.target.value;
+                    if (slashQuery(next) !== query) setMenuDismissed(false);
+                    setActive(0);
+                    onDraftChange(next);
+                  }}
                   onKeyDown={(event) => {
+                    if (menuOpen && event.key === "Escape") {
+                      event.preventDefault();
+                      setMenuDismissed(true);
+                      return;
+                    }
+                    if (menuOpen && event.key === "ArrowDown") {
+                      event.preventDefault();
+                      if (matches.length) setActive((index) => (index + 1) % matches.length);
+                      return;
+                    }
+                    if (menuOpen && event.key === "ArrowUp") {
+                      event.preventDefault();
+                      if (matches.length) setActive((index) => (index - 1 + matches.length) % matches.length);
+                      return;
+                    }
                     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
                       event.preventDefault();
                       event.currentTarget.form?.requestSubmit();

@@ -8,7 +8,7 @@ import {
   StatusBadge,
   TextArea,
 } from "@shadeui/ui";
-import { UI_COPY, type AgentDto, type RuntimeDto } from "@goosefs/types";
+import { UI_COPY, type AgentDto, type CatalogEntry, type RuntimeDto } from "@goosefs/types";
 import { api } from "../api/client";
 import { MainHeader } from "../layout/MainHeader";
 
@@ -322,6 +322,7 @@ export function AgentsPage() {
             }}
             onSubmit={() => void onSubmit()}
             onDelete={() => void onDelete()}
+            onMountsSaved={() => void reload()}
           />
         ) : null}
       </div>
@@ -361,6 +362,9 @@ function AgentCard({
           <span className="agent-card-instructions">{agent.description}</span>
         ) : null}
         <span className="agent-card-acp">{acpLine(agent.acpConnectionCount, agent.acpSessionId)}</span>
+        <span className="agent-card-mounts">
+          Skill {agent.skillCount} · MCP {agent.mcpCount}
+        </span>
       </span>
     </>
   );
@@ -412,6 +416,7 @@ function AgentDrawer({
   onClose,
   onSubmit,
   onDelete,
+  onMountsSaved,
 }: {
   draft: Draft;
   runtimes: RuntimeDto[];
@@ -421,6 +426,7 @@ function AgentDrawer({
   onClose: () => void;
   onSubmit: () => void;
   onDelete: () => void;
+  onMountsSaved: () => void;
 }) {
   const isCreate = draft.mode === "create";
   const locked = !isCreate && draft.savedName === QA_AGENT_NAME;
@@ -533,6 +539,9 @@ function AgentDrawer({
             })}
           </div>
         </div>
+        {!isCreate && draft.agentId ? (
+          <MountSection agentId={draft.agentId} busy={busy} onSaved={onMountsSaved} />
+        ) : null}
       </div>
       <footer className="task-drawer-footer">
         {error ? (
@@ -548,5 +557,146 @@ function AgentDrawer({
         />
       </footer>
     </aside>
+  );
+}
+
+function MountSection({
+  agentId,
+  busy,
+  onSaved,
+}: {
+  agentId: string;
+  busy: boolean;
+  onSaved: () => void;
+}) {
+  const [skills, setSkills] = useState<CatalogEntry[]>([]);
+  const [servers, setServers] = useState<CatalogEntry[]>([]);
+  const [skillIds, setSkillIds] = useState<string[]>([]);
+  const [mcpIds, setMcpIds] = useState<string[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let cancelled = false;
+    Promise.all([
+      api.skills.list(controller.signal),
+      api.mcp.list(controller.signal),
+      api.agentMounts(agentId),
+    ])
+      .then(([nextSkills, nextServers, mounts]) => {
+        if (cancelled) return;
+        setSkills(nextSkills);
+        setServers(nextServers);
+        setSkillIds(mounts.skills.map((item) => item.id));
+        setMcpIds(mounts.mcpServers.map((item) => item.id));
+      })
+      .catch((err: unknown) => {
+        if (cancelled || controller.signal.aborted) return;
+        setError(err instanceof Error ? err.message : "加载挂载失败");
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [agentId]);
+
+  const toggle = (current: string[], id: string, setCurrent: (next: string[]) => void) => {
+    setSaved(false);
+    setCurrent(current.includes(id) ? current.filter((item) => item !== id) : [...current, id]);
+  };
+
+  const save = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      await api.saveAgentMounts(agentId, { skillIds, mcpServerIds: mcpIds });
+      setSaved(true);
+      onSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "保存挂载失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const locked = busy || saving;
+
+  return (
+    <section className="agent-mounts" aria-label="挂载">
+      <div className="agent-mount-columns">
+        <MountList
+          title="Skill"
+          empty="还没有 Skill"
+          entries={skills}
+          selected={skillIds}
+          disabled={locked}
+          onToggle={(id) => toggle(skillIds, id, setSkillIds)}
+        />
+        <MountList
+          title="MCP"
+          empty="还没有 MCP"
+          entries={servers}
+          selected={mcpIds}
+          disabled={locked}
+          onToggle={(id) => toggle(mcpIds, id, setMcpIds)}
+        />
+      </div>
+      {error ? (
+        <Alert status="error" variant="outline" size="sm" title={error} showClose={false} />
+      ) : null}
+      <div className="agent-mount-actions">
+        <BezelButton
+          type="button"
+          color="slate"
+          size="sm"
+          label={saving ? "保存中…" : "保存挂载"}
+          isLoading={saving}
+          disabled={locked}
+          onClick={() => void save()}
+        />
+        {saved ? <span className="agent-mount-saved">已保存</span> : null}
+      </div>
+    </section>
+  );
+}
+
+function MountList({
+  title,
+  empty,
+  entries,
+  selected,
+  disabled,
+  onToggle,
+}: {
+  title: string;
+  empty: string;
+  entries: CatalogEntry[];
+  selected: string[];
+  disabled: boolean;
+  onToggle: (id: string) => void;
+}) {
+  return (
+    <div className="agent-mount-column">
+      <span className="agent-field-label">{title}</span>
+      {entries.length === 0 ? (
+        <p className="agent-mount-empty">{empty}</p>
+      ) : (
+        <div className="agent-mount-list">
+          {entries.map((entry) => (
+            <label key={entry.id} className="agent-mount-item">
+              <input
+                type="checkbox"
+                checked={selected.includes(entry.id)}
+                disabled={disabled}
+                onChange={() => onToggle(entry.id)}
+              />
+              <span>{entry.name}</span>
+            </label>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }

@@ -30,14 +30,14 @@ fn sql_error(error: rusqlite::Error) -> Fail {
     Fail::internal(error.to_string())
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SkillFile {
     path: String,
     content: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SkillFiles {
     files: Vec<SkillFile>,
@@ -88,9 +88,8 @@ impl SkillFiles {
     }
 }
 
-pub fn skill_files(db: &Db, id: &str) -> Result<SkillFiles, Fail> {
-    catalog::get(&db.conn, Catalog::Skills, &db.workspace_id, id)?;
-    let mut statement = db.conn.prepare(
+pub fn stored_skill_files(conn: &Connection, id: &str) -> Result<SkillFiles, Fail> {
+    let mut statement = conn.prepare(
         "SELECT path, content FROM skill_files WHERE skill_id = ?1
          ORDER BY path <> 'SKILL.md', path",
     ).map_err(sql_error)?;
@@ -98,6 +97,23 @@ pub fn skill_files(db: &Db, id: &str) -> Result<SkillFiles, Fail> {
         Ok(SkillFile { path: row.get(0)?, content: row.get(1)? })
     }).map_err(sql_error)?;
     Ok(SkillFiles { files: files.collect::<Result<_, _>>().map_err(sql_error)? })
+}
+
+pub fn stored_mcp_config(conn: &Connection, id: &str) -> Result<McpConfig, Fail> {
+    let body: Option<String> = conn.query_row(
+        "SELECT body FROM mcp_server_configurations WHERE server_id = ?1",
+        [id],
+        |row| row.get(0),
+    ).optional().map_err(sql_error)?;
+    let Some(body) = body else {
+        return Err(Fail::not_found("MCP 还没有配置"));
+    };
+    serde_json::from_str(&body).map_err(|_| Fail::internal("MCP 配置无法读取"))
+}
+
+pub fn skill_files(db: &Db, id: &str) -> Result<SkillFiles, Fail> {
+    catalog::get(&db.conn, Catalog::Skills, &db.workspace_id, id)?;
+    stored_skill_files(&db.conn, id)
 }
 
 pub fn replace_skill_files(db: &Db, id: &str, body: &SkillFiles) -> Result<(), Fail> {

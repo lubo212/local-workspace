@@ -13,7 +13,8 @@ pub struct ClaimedTask {
     pub title: String,
     pub description_md: String,
     pub agent_id: String,
-    pub instructions: String,
+    #[serde(rename = "instructions")]
+    pub agent_description: String,
     pub provider: String,
     pub runtime_id: String,
     #[serde(default)]
@@ -28,6 +29,17 @@ pub struct ClaimedTask {
     pub api_credential: Option<String>,
     #[serde(default)]
     pub attachments: Vec<ClaimedAttachment>,
+    #[serde(default)]
+    pub skills: Vec<ClaimedMount>,
+    #[serde(default)]
+    pub mcp_servers: Vec<ClaimedMount>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimedMount {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -164,6 +176,52 @@ impl Client {
         }
         let task = response.into_json().map_err(|err| err.to_string())?;
         Ok(Some(task))
+    }
+
+    pub fn skill_files(&self, run_id: &str, skill_id: &str) -> Result<Vec<(String, String)>, String> {
+        if !attachment_id_ok(run_id) || !attachment_id_ok(skill_id) {
+            return Err("挂载编号无效".into());
+        }
+        let response = self
+            .agent
+            .get(&format!(
+                "{}/api/v1/daemon/runs/{run_id}/skills/{skill_id}/files",
+                self.server
+            ))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .call()
+            .map_err(explain)?;
+        let body: Value = response.into_json().map_err(|err| err.to_string())?;
+        let files = body
+            .get("files")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "技能文件无效".to_string())?;
+        let mut out = Vec::new();
+        for file in files {
+            let path = file.get("path").and_then(Value::as_str).unwrap_or("");
+            let content = file.get("content").and_then(Value::as_str).unwrap_or("");
+            if path.is_empty() {
+                return Err("技能文件无效".into());
+            }
+            out.push((path.to_string(), content.to_string()));
+        }
+        Ok(out)
+    }
+
+    pub fn mcp_config(&self, run_id: &str, server_id: &str) -> Result<Value, String> {
+        if !attachment_id_ok(run_id) || !attachment_id_ok(server_id) {
+            return Err("挂载编号无效".into());
+        }
+        let response = self
+            .agent
+            .get(&format!(
+                "{}/api/v1/daemon/runs/{run_id}/mcp-servers/{server_id}/configuration",
+                self.server
+            ))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .call()
+            .map_err(explain)?;
+        response.into_json().map_err(|err| err.to_string())
     }
 
     pub fn download_chat_attachment(&self, id: &str) -> Result<Vec<u8>, String> {

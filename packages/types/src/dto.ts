@@ -244,9 +244,23 @@ export const AgentDtoSchema = z.object({
   archived: z.boolean(),
   acpSessionId: z.string().nullable(),
   acpConnectionCount: z.number().int().nonnegative(),
+  skillCount: z.number().int().nonnegative(),
+  mcpCount: z.number().int().nonnegative(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
+
+export const AgentMountRefSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+});
+export type AgentMountRef = z.infer<typeof AgentMountRefSchema>;
+
+export const AgentMountsSchema = z.object({
+  skills: z.array(AgentMountRefSchema),
+  mcpServers: z.array(AgentMountRefSchema),
+});
+export type AgentMounts = z.infer<typeof AgentMountsSchema>;
 export type AgentDto = z.infer<typeof AgentDtoSchema>;
 
 export const ChatEventDtoSchema = z.object({
@@ -270,6 +284,7 @@ export const ChatMessageDtoSchema = z.object({
   role: z.enum(["user", "assistant"]),
   content: z.string(),
   createdAt: z.string(),
+  skillName: z.string().optional(),
   attachments: z.array(ChatAttachmentDtoSchema).optional(),
   runId: z.string().optional(),
   timeline: z.array(ChatEventDtoSchema).optional(),

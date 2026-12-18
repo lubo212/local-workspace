@@ -1023,6 +1023,68 @@ select {
   gap: 0.4rem;
 }
 
+.qa-skill-menu {
+  display: flex;
+  flex-direction: column;
+  max-height: 12rem;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.7rem;
+  background: var(--bg-surface);
+}
+
+.qa-skill-option,
+.qa-skill-empty {
+  margin: 0;
+  padding: 0.45rem 0.7rem;
+  text-align: left;
+  font-size: 0.875rem;
+  color: var(--text-primary);
+}
+
+.qa-skill-option {
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.qa-skill-option.is-active {
+  background: var(--accent-soft);
+}
+
+.qa-skill-empty {
+  color: var(--text-secondary);
+}
+
+.qa-skill-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  width: fit-content;
+  max-width: 100%;
+  margin: 0;
+  padding: 0.15rem 0.45rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--bg-surface);
+  font-size: 0.75rem;
+}
+
+.qa-skill-chip button {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  padding: 0.2rem;
+}
+
+.qa-skill-tag {
+  display: block;
+  margin-bottom: 0.25rem;
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+
 .qa-pending-files,
 .qa-message-files {
   display: flex;
@@ -2845,12 +2907,58 @@ button.agent-card:hover {
   color: var(--text-tertiary);
   font-size: 0.8125rem;
 }
-.agent-card-acp {
+.agent-card-acp,
+.agent-card-mounts {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text-tertiary);
   font-size: 0.75rem;
+}
+.agent-mounts {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.agent-mount-columns {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.75rem;
+}
+.agent-mount-list {
+  max-height: 12rem;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+.agent-mount-item {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+  font-size: 0.875rem;
+}
+.agent-mount-item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-mount-empty,
+.agent-mount-saved {
+  margin: 0;
+  color: var(--text-tertiary);
+  font-size: 0.8125rem;
+}
+.agent-mount-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+@media (max-width: 720px) {
+  .agent-mount-columns {
+    grid-template-columns: 1fr;
+  }
 }
 .agent-card-side {
   flex: 0 1 auto;

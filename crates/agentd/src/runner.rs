@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -8,17 +8,18 @@ use crate::api::ClaimedTask;
 
 const RUN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-pub fn execute(task: &ClaimedTask, cli: Option<&Path>, work_root: &Path) -> (bool, String) {
-    if task.provider != "codebuddy" {
+pub fn execute_in(
+    task: &ClaimedTask,
+    cli: Option<&Path>,
+    dir: &Path,
+    staged: &crate::mounts::Staged,
+) -> (bool, String) {
+    if !crate::mounts::supported(&task.provider) {
         return (false, "这个运行时还不能执行".into());
     }
     let Some(cli) = cli else {
-        return (false, "本机找不到 codebuddy".into());
+        return (false, format!("本机找不到 {}", task.provider));
     };
-    let dir = work_root.join(work_dir_name(&task.kind, &task.task_id));
-    if let Err(err) = fs::create_dir_all(&dir) {
-        return (false, format!("准备工作目录失败: {err}"));
-    }
     let prompt = if task.prompt.trim().is_empty() {
         format!("{}\n\n{}", task.title.trim(), task.description_md.trim())
     } else {
@@ -27,27 +28,27 @@ pub fn execute(task: &ClaimedTask, cli: Option<&Path>, work_root: &Path) -> (boo
     if let Err(err) = fs::write(dir.join("prompt.md"), &prompt) {
         return (false, format!("写提示词失败: {err}"));
     }
-    let instructions_path = write_instructions(&dir, &task.instructions);
+    let args = match crate::mounts::launch_args(
+        &task.provider,
+        task.resume,
+        &task.session_id,
+        &prompt,
+        &task.agent_description,
+        dir,
+        staged,
+    ) {
+        Ok(args) => args,
+        Err(err) => return (false, err),
+    };
     let mut command = Command::new(cli);
-    command
-        .current_dir(&dir)
-        .arg("--output-format")
-        .arg("text")
-        .arg("--permission-mode")
-        .arg("acceptEdits");
-    // 本机 codebuddy 的 -p 是布尔开关，提示词是位置参数。
-    // 没有 --append-system-prompt-file，追加说明用 --append-system-prompt。
-    if instructions_path.is_some() {
-        command.arg("--append-system-prompt").arg(task.instructions.trim());
-    }
-    for arg in session_args(task.resume, &task.session_id) {
+    command.current_dir(dir);
+    for arg in &args {
         command.arg(arg);
     }
-    command.arg("-p").arg(&prompt);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(err) => return (false, format!("启动 codebuddy 失败: {err}")),
+        Err(err) => return (false, format!("启动 {} 失败: {err}", task.provider)),
     };
     let started = Instant::now();
     loop {
@@ -81,7 +82,7 @@ pub fn execute(task: &ClaimedTask, cli: Option<&Path>, work_root: &Path) -> (boo
     }
 }
 
-fn work_dir_name(kind: &str, task_id: &str) -> String {
+pub(crate) fn work_dir_name(kind: &str, task_id: &str) -> String {
     if kind == "chat" {
         format!("chat-{task_id}")
     } else {
@@ -89,50 +90,27 @@ fn work_dir_name(kind: &str, task_id: &str) -> String {
     }
 }
 
-fn session_args(resume: bool, session_id: &str) -> Vec<String> {
-    let session_id = session_id.trim();
-    if session_id.is_empty() {
-        return Vec::new();
-    }
-    if resume {
-        vec![
-            "--resume".into(),
-            session_id.into(),
-            "--resume-create-missing".into(),
-        ]
-    } else {
-        vec!["--session-id".into(), session_id.into()]
-    }
-}
-
-fn write_instructions(dir: &Path, instructions: &str) -> Option<PathBuf> {
-    if instructions.trim().is_empty() {
-        return None;
-    }
-    let path = dir.join("instructions.md");
-    fs::write(&path, instructions).ok()?;
-    Some(path)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::session_args;
+    use std::path::Path;
+
+    use crate::mounts::{self, Staged};
+
+    fn staged() -> Staged {
+        mounts::stage(Path::new("/tmp"), Path::new("/tmp/unused"), "codebuddy", "run-1", &[], &[]).unwrap()
+    }
 
     #[test]
     fn first_run_pins_session_and_later_run_resumes_it() {
-        assert_eq!(
-            session_args(false, "abc"),
-            vec!["--session-id".to_string(), "abc".to_string()]
-        );
-        assert_eq!(
-            session_args(true, "abc"),
-            vec![
-                "--resume".to_string(),
-                "abc".to_string(),
-                "--resume-create-missing".to_string()
-            ]
-        );
-        assert!(session_args(true, "  ").is_empty());
+        let staged = staged();
+        let dir = Path::new("/tmp");
+        let first = mounts::launch_args("codebuddy", false, "abc", "去做", "", dir, &staged).unwrap();
+        assert!(first.windows(2).any(|pair| pair == ["--session-id", "abc"]));
+        let again = mounts::launch_args("codebuddy", true, "abc", "去做", "", dir, &staged).unwrap();
+        assert!(again.windows(2).any(|pair| pair == ["--resume", "abc"]));
+        assert!(again.iter().any(|arg| arg == "--resume-create-missing"));
+        let blank = mounts::launch_args("codebuddy", true, "  ", "去做", "", dir, &staged).unwrap();
+        assert!(!blank.iter().any(|arg| arg == "--resume" || arg == "--session-id"));
     }
 
     #[test]

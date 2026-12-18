@@ -90,7 +90,7 @@ goosefs-agent stop
 
 Skill 详情可上传文件、导入文件夹或导入 ZIP 格式的 `.zip` / `.skill` 包。Skill 内容保存在 SQLite，包含根目录的 `SKILL.md` 和配套 UTF-8 文本文件，保留相对路径。最多 128 个文件，单文件 1 MiB，合计 8 MiB。导入内容先进入草稿，用户确认保存后生效。MCP 详情可导入或粘贴一个 STDIO 或 Streamable HTTP 连接的 JSON。配置按完整 JSON 明文写入 SQLite，管理 API 原样返回，替换时提交完整的新配置，改名单独保存。
 
-后续装载由智能体或工作项显式选择。文件在本期保存于工作台，未来可在运行机按 ID 落盘，例如 `~/.goosefs-agent/skills/<skill-id>/SKILL.md` 和 `~/.goosefs-agent/mcp/<mcp-id>/config.json`。
+挂载记在智能体上。在智能体详情里选择已有的 Skill 和 MCP，使用这个智能体的看板任务和聊天默认带上这些能力。「聊天框」也可以挂载。聊天输入框用 `/` 点名其中一项，只在这一句的提示词里写明优先按它的说明执行，不改挂载。认领只带编号和名称，守护进程再按这场认领取回文件。codebuddy 把技能写到本轮工作目录的 `.codebuddy/skills/`，看板用 `--mcp-config`，聊天走 ACP。grok，以及本机实际同为 grok 的 cursor-agent，写 `.grok/skills/` 和本轮目录里的 `.grok/config.toml`，并带 `--trust`。tcodex 用这一次的 `exec -c` 传入 MCP，技能写到工作目录，并在 `~/.tcodex/skills/goosefs-<回合>/` 放一份副本，回合结束后删掉。不改 `~/.grok` 和 `~/.tcodex/config.toml` 里原有的配置。
 
 ## 数据、客户端与部署
 

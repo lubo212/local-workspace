@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 
 use attach::{EnvPair, McpServer};
 pub use attach::SessionAttach;
-pub use link::{prompt_content, PromptImage, Update};
+#[cfg(test)]
+pub use link::prompt_content;
+pub use link::{PromptImage, Update};
 use link::{Host, Link, Opened, PermissionAnswer, PermissionRequest};
 pub use process::launch_codebuddy;
 
@@ -289,6 +291,20 @@ fn join_names(names: &[&str]) -> String {
 }
 
 /// 答疑的一轮。拉起 codebuddy --acp，有旧编号就装回，打完这一句就关掉。编号留在智能体上。
+pub fn chat_attach_with_mounts(
+    mut attach: SessionAttach,
+    skill_dirs: &[PathBuf],
+    mcp_file: Option<&Path>,
+) -> Result<SessionAttach, String> {
+    if let Some(path) = mcp_file {
+        attach::push_chat_mcp_file(&mut attach, path)?;
+    }
+    for dir in skill_dirs {
+        attach::push_skill(&mut attach, dir)?;
+    }
+    Ok(attach)
+}
+
 pub fn chat_mcp_attach(command: &str, base: &str, token: &str) -> SessionAttach {
     let mut attach = SessionAttach::default();
     attach.mcp_servers.push(McpServer::Stdio {
@@ -826,6 +842,33 @@ mod tests {
         assert_eq!(server["env"][1]["value"], token);
         assert!(!params["cwd"].as_str().unwrap_or("").contains(token));
         assert!(params.get("prompt").is_none());
+    }
+
+    #[test]
+    fn mounted_goosefs_keeps_the_builtin_server_under_an_alias() {
+        let root = std::env::temp_dir().join(format!("goosefs-attach-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let skill = root.join("记事");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"), "hello").unwrap();
+        let mcp = root.join("mcp.json");
+        fs::write(
+            &mcp,
+            r#"{"mcpServers":{"goosefs":{"type":"stdio","command":"/bin/mounted","args":[],"env":{}},"other":{"type":"stdio","command":"/bin/other","args":[],"env":{}}}}"#,
+        )
+        .unwrap();
+        let builtin = chat_mcp_attach("/usr/bin/goosefs-agent", "http://127.0.0.1:8787", "gfs_secret");
+        let attach = chat_attach_with_mounts(builtin, &[skill], Some(&mcp)).unwrap();
+        let (_method, params) = attach::session_params("/tmp/chat", None, &attach);
+        let servers = params["mcpServers"].as_array().unwrap();
+        let goosefs: Vec<_> = servers.iter().filter(|server| server["name"] == "goosefs").collect();
+        assert_eq!(goosefs.len(), 1);
+        assert_eq!(goosefs[0]["command"], "/bin/mounted");
+        assert_eq!(servers[0]["name"], "goosefs-workbench");
+        assert_eq!(servers[0]["command"], "/usr/bin/goosefs-agent");
+        assert!(servers.iter().any(|server| server["name"] == "other"));
+        assert_eq!(params["_meta"]["goosefs"]["skills"][0]["name"], "记事");
+        let _ = fs::remove_dir_all(&root);
     }
 
 }

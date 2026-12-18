@@ -85,10 +85,22 @@ pub fn run(config: Config) -> Result<(), String> {
                         .find(|item| item.provider == task.provider)
                         .map(|item| item.path.clone());
                     let work = config::work_root()?;
-                    let (ok, summary) = if task.kind == "chat" {
-                        run_chat(&config, &client, &task, &work)
-                    } else {
-                        runner::execute(&task, cli.as_deref(), &work)
+                    let dir = work.join(runner::work_dir_name(&task.kind, &task.task_id));
+                    let prepared = match fs::create_dir_all(&dir) {
+                        Ok(()) => crate::mounts::materialize(&client, &task, &dir),
+                        Err(err) => Err(format!("准备工作目录失败: {err}")),
+                    };
+                    let (ok, summary) = match prepared {
+                        Ok(staged) => {
+                            let outcome = if task.kind == "chat" && task.provider == "codebuddy" {
+                                run_chat(&config, &client, &task, &dir, &staged)
+                            } else {
+                                runner::execute_in(&task, cli.as_deref(), &dir, &staged)
+                            };
+                            drop(staged);
+                            outcome
+                        }
+                        Err(err) => (false, err),
                     };
                     if let Err(err) = client.finish(&task.task_id, &task.run_id, ok, &summary) {
                         log(&format!("回写结果失败: {err}"));
@@ -105,27 +117,25 @@ pub fn run(config: Config) -> Result<(), String> {
     }
 }
 
-fn run_chat(config: &Config, client: &Client, task: &crate::api::ClaimedTask, work: &std::path::Path) -> (bool, String) {
-    if task.provider != "codebuddy" {
-        return (false, "这个运行时还不能执行".into());
-    }
-    let dir = work.join(format!("chat-{}", task.task_id));
-    if let Err(err) = fs::create_dir_all(&dir) {
-        return (false, format!("准备工作目录失败: {err}"));
-    }
+fn run_chat(
+    config: &Config,
+    client: &Client,
+    task: &crate::api::ClaimedTask,
+    dir: &std::path::Path,
+    staged: &crate::mounts::Staged,
+) -> (bool, String) {
     let api_credential = task
         .api_credential
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let staged = match stage_attachments(client, task, &dir) {
-        Ok(staged) => staged,
+    let attachments = match stage_attachments(client, task, dir) {
+        Ok(attachments) => attachments,
         Err(err) => return (false, err),
     };
-    let paths: Vec<String> = staged.iter().map(|item| item.relative.clone()).collect();
-    let images: Vec<crate::acp::PromptImage> = staged.into_iter().filter_map(|item| item.image).collect();
-    let prompt = chat_prompt(&task.instructions, &task.prompt, api_credential.is_some(), &paths);
-    let attach = if let Some(credential) = api_credential {
+    let paths: Vec<String> = attachments.iter().map(|item| item.relative.clone()).collect();
+    let images: Vec<crate::acp::PromptImage> = attachments.into_iter().filter_map(|item| item.image).collect();
+    let builtin = if let Some(credential) = api_credential {
         let Ok(command) = std::env::current_exe() else {
             return (false, "找不到本机进程".into());
         };
@@ -133,6 +143,15 @@ fn run_chat(config: &Config, client: &Client, task: &crate::api::ClaimedTask, wo
     } else {
         crate::acp::SessionAttach::default()
     };
+    let attach = match crate::acp::chat_attach_with_mounts(builtin, &staged.skill_dirs, staged.mcp_config.as_deref())
+    {
+        Ok(attach) => attach,
+        Err(err) => return (false, err),
+    };
+    let workbench_mcp = api_credential
+        .and_then(|_| attach.mcp_servers.first())
+        .map(|server| server.name());
+    let prompt = chat_prompt(&task.agent_description, &task.prompt, workbench_mcp, &paths);
     let server = config.server.clone();
     let token = config.token.clone();
     let run_id = task.run_id.clone();
@@ -170,7 +189,13 @@ fn run_chat(config: &Config, client: &Client, task: &crate::api::ClaimedTask, wo
     }
 }
 
-const CHAT_TOOL_HINT: &str = "需要查改工作台时调用 MCP goosefs 的工具 call。不要打印令牌。";
+const CHAT_TOOL_HINT: &str = r#"需要录入、纠正、归类或分派工作项时，本轮先调用 work_item_context 获取实时定义。不传参数获取项目列表，随后用 projectId 查该项目的主题（模块）、标签和可指派智能体。以当前结果为准，把描述和场景作为归类资料。明确指定优先，其次按描述匹配。仅追问有歧义的字段，在归属明确前先不写入。只有用户明确要求分派时才写 agentId；录入本身不代表分派或执行。
+
+使用同一 MCP 服务的 call 工具写入，路径均以 /api/v1 开头：
+- 新建：POST /projects/{projectId}/tasks，正文含 title、显式 themeId 和 labelIds，按需附 descriptionMd 和 agentId。默认主题也使用查询所得 ID。
+- 查已有工作项：GET /tasks?project_id={projectId}&title={URL 编码的标题或片段}。纠正前确认匹配的是用户所指的原记录，有多个候选先问。用 PATCH /tasks/{taskId} 更新 labelIds 或 agentId；改主题用 POST /tasks/{taskId}/move，正文含 themeId。调整标签保留其他关联。
+- 用户要求长期沿用某个归类规则时，先展示要更新的对象和具体描述，等用户确认后才用 PATCH 保存。项目用 /projects/{id} 的 description，主题用 /themes/{id} 的 description 或 scenarios，标签用 /labels/{id} 的 description，智能体用 /agents/{id} 的 description。单次纠正只更新工作项。
+- 写入后根据工具返回的真实结果回复项目、主题、标签及指派。遇到失败报告实际已保存的记录和失败项。不要输出令牌。"#;
 
 struct StagedAttachment {
     relative: String,
@@ -227,13 +252,13 @@ fn safe_file_name(name: &str) -> String {
     }
 }
 
-fn chat_prompt(instructions: &str, user_text: &str, with_tools: bool, paths: &[String]) -> String {
-    let mut prompt = if instructions.trim().is_empty() {
+fn chat_prompt(description: &str, user_text: &str, workbench_mcp: Option<&str>, paths: &[String]) -> String {
+    let mut prompt = if description.trim().is_empty() {
         user_text.trim().to_string()
     } else if user_text.trim().is_empty() {
-        instructions.trim().to_string()
+        description.trim().to_string()
     } else {
-        format!("{}\n\n{}", instructions.trim(), user_text.trim())
+        format!("{}\n\n{}", description.trim(), user_text.trim())
     };
     if !paths.is_empty() {
         if !prompt.is_empty() {
@@ -246,8 +271,10 @@ fn chat_prompt(instructions: &str, user_text: &str, with_tools: bool, paths: &[S
             prompt.push('\n');
         }
     }
-    if with_tools {
-        prompt.push_str("\n\n");
+    if let Some(name) = workbench_mcp {
+        prompt.push_str("\n\n工作台 MCP 服务：");
+        prompt.push_str(name);
+        prompt.push('\n');
         prompt.push_str(CHAT_TOOL_HINT);
     }
     prompt
@@ -358,11 +385,11 @@ mod tests {
     #[test]
     fn chat_prompt_mentions_the_tool_and_not_a_token() {
         let token = "gfs_secret_token";
-        let prompt = chat_prompt("回答用户的问题。", "把这件事改到待办", true, &[]);
+        let prompt = chat_prompt("回答用户的问题。", "把这件事改到待办", Some("goosefs"), &[]);
         assert!(prompt.contains("call"));
         assert!(prompt.contains("把这件事改到待办"));
         assert!(!prompt.contains(token));
-        let plain = chat_prompt("", "只是问一句", false, &[]);
+        let plain = chat_prompt("", "只是问一句", None, &[]);
         assert_eq!(plain, "只是问一句");
     }
 
@@ -373,7 +400,7 @@ mod tests {
         let prompt = super::chat_prompt(
             "回答用户的问题。",
             "看一下",
-            false,
+            None,
             &[image.relative.clone(), document.relative.clone()],
         );
         assert!(prompt.contains("attachments/img1-pic.png"));

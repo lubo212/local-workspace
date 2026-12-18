@@ -3,6 +3,7 @@ mod api;
 mod api_mcp;
 mod config;
 mod daemon;
+mod mounts;
 mod probe;
 mod runner;
 

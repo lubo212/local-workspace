@@ -125,6 +125,26 @@ pub fn push_mcp_file(attach: &mut SessionAttach, path: &Path) -> Result<(), Stri
     Ok(())
 }
 
+pub(super) fn push_chat_mcp_file(attach: &mut SessionAttach, path: &Path) -> Result<(), String> {
+    let mut mounted = SessionAttach::default();
+    push_mcp_file(&mut mounted, path)?;
+    if let Some(McpServer::Stdio { name, .. }) = attach.mcp_servers.first_mut() {
+        if mounted.mcp_servers.iter().any(|server| server.name() == name) {
+            let mut alias = "goosefs-workbench".to_string();
+            let mut suffix = 2;
+            while mounted.mcp_servers.iter().any(|server| server.name() == alias) {
+                alias = format!("goosefs-workbench-{suffix}");
+                suffix += 1;
+            }
+            *name = alias;
+        }
+    }
+    for server in mounted.mcp_servers {
+        push_mcp(attach, server)?;
+    }
+    Ok(())
+}
+
 pub fn push_skill(attach: &mut SessionAttach, path: &Path) -> Result<(), String> {
     let path = absolute(path);
     let meta = fs::metadata(&path).map_err(|_| format!("skill 不存在: {}", path.display()))?;
@@ -297,7 +317,7 @@ fn check_name(kind: &str, name: &str) -> Result<(), String> {
         || name.len() > 80
         || name.contains('/')
         || name.contains('\\')
-        || name.chars().any(char::is_whitespace)
+        || name.chars().any(char::is_control)
     {
         return Err(format!("{kind} 名字无效"));
     }

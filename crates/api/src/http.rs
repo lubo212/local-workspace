@@ -95,6 +95,10 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
         )
         .route("/api/v1/agents", get(list_agents).post(create_agent))
         .route("/api/v1/agents/{agent_id}", patch(patch_agent))
+        .route(
+            "/api/v1/agents/{agent_id}/mounts",
+            get(get_agent_mounts).put(put_agent_mounts),
+        )
         .merge(catalog_routes("/api/v1/skills", Catalog::Skills))
         .merge(catalog_routes("/api/v1/mcp-servers", Catalog::McpServers))
         .route(
@@ -127,6 +131,14 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
         .route("/api/v1/daemon/tasks/{task_id}/finish", post(daemon_finish))
         .route("/api/v1/daemon/chat/events", post(daemon_chat_events))
         .route("/api/v1/daemon/chat-attachments/{id}", get(get_chat_attachment))
+        .route(
+            "/api/v1/daemon/runs/{run_id}/skills/{skill_id}/files",
+            get(daemon_skill_files),
+        )
+        .route(
+            "/api/v1/daemon/runs/{run_id}/mcp-servers/{server_id}/configuration",
+            get(daemon_mcp_configuration),
+        )
         .route(
             "/api/v1/daemon/agents/{agent_id}/acp",
             get(daemon_acp_state).post(daemon_record_acp),
@@ -346,6 +358,76 @@ async fn revoke_daemon_token(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MountsBody {
+    #[serde(default)]
+    skill_ids: Vec<String>,
+    #[serde(default)]
+    mcp_server_ids: Vec<String>,
+}
+
+async fn get_agent_mounts(State(state): State<AppState>, AxumPath(agent_id): AxumPath<String>) -> Response {
+    let db = state.db.lock().expect("db");
+    let workspace_id = match agents::shared_workspace(&db.conn) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    match agents::mounts(&db.conn, &workspace_id, &agent_id) {
+        Ok(rows) => Json(rows).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn put_agent_mounts(
+    State(state): State<AppState>,
+    AxumPath(agent_id): AxumPath<String>,
+    body: Result<Json<MountsBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    let workspace_id = match agents::shared_workspace(&db.conn) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    match agents::replace_mounts(
+        &db.conn,
+        &workspace_id,
+        &agent_id,
+        &body.skill_ids,
+        &body.mcp_server_ids,
+    ) {
+        Ok(rows) => Json(rows).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn daemon_skill_files(
+    State(state): State<AppState>,
+    axum::Extension(CurrentDaemon(auth)): axum::Extension<CurrentDaemon>,
+    AxumPath((run_id, skill_id)): AxumPath<(String, String)>,
+) -> Response {
+    let db = state.db.lock().expect("db");
+    match agents::claimed_skill_files(&db.conn, &auth, &run_id, &skill_id) {
+        Ok(files) => Json(files).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn daemon_mcp_configuration(
+    State(state): State<AppState>,
+    axum::Extension(CurrentDaemon(auth)): axum::Extension<CurrentDaemon>,
+    AxumPath((run_id, server_id)): AxumPath<(String, String)>,
+) -> Response {
+    let db = state.db.lock().expect("db");
+    match agents::claimed_mcp_config(&db.conn, &auth, &run_id, &server_id) {
+        Ok(config) => Json(config).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
 async fn list_agents(State(state): State<AppState>) -> Response {
     let db = state.db.lock().expect("db");
     let workspace_id = match agents::shared_workspace(&db.conn) {
@@ -438,6 +520,8 @@ struct ChatAgentBody {
 #[serde(rename_all = "camelCase")]
 struct ChatMessageBody {
     body: String,
+    #[serde(default)]
+    skill_id: Option<String>,
 }
 
 async fn get_chat(State(state): State<AppState>) -> Response {
@@ -514,20 +598,21 @@ async fn send_chat_message(State(state): State<AppState>, request: Request) -> R
         parse_chat_multipart(request).await
     } else {
         match Json::<ChatMessageBody>::from_request(request, &state).await {
-            Ok(Json(body)) => Ok((body.body, Vec::new())),
+            Ok(Json(body)) => Ok((body.body, Vec::new(), body.skill_id)),
             Err(_) => Err(json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误")),
         }
     };
-    let (text, files) = match parsed {
+    let (text, files, skill_id) = match parsed {
         Ok(value) => value,
         Err(response) => return response,
     };
     let db = state.db.lock().expect("db");
     let dir = crate::chat::attachment_dir(&db.path);
-    let saved = if files.is_empty() {
+    let plain = files.is_empty() && skill_id.as_deref().map(str::trim).unwrap_or("").is_empty();
+    let saved = if plain {
         crate::chat::send(&db.conn, &text)
     } else {
-        crate::chat::send_with(&db.conn, &dir, &text, &files)
+        crate::chat::send_with(&db.conn, &dir, &text, &files, skill_id.as_deref())
     };
     match saved {
         Ok(view) => {
@@ -540,11 +625,12 @@ async fn send_chat_message(State(state): State<AppState>, request: Request) -> R
 
 async fn parse_chat_multipart(
     request: Request,
-) -> Result<(String, Vec<crate::chat::IncomingFile>), Response> {
+) -> Result<(String, Vec<crate::chat::IncomingFile>, Option<String>), Response> {
     let mut multipart = Multipart::from_request(request, &())
         .await
         .map_err(|_| json_error(StatusCode::BAD_REQUEST, "bad_request", "附件无法读取"))?;
     let mut body = String::new();
+    let mut skill_id = None;
     let mut files = Vec::new();
     loop {
         let field = match multipart.next_field().await {
@@ -554,6 +640,7 @@ async fn parse_chat_multipart(
         };
         match field.name().unwrap_or("") {
             "body" => body = field.text().await.unwrap_or_default(),
+            "skillId" => skill_id = Some(field.text().await.unwrap_or_default()),
             "file" | "files" => {
                 let name = field.file_name().unwrap_or("file").to_string();
                 let mime = field.content_type().unwrap_or("application/octet-stream").to_string();
@@ -567,7 +654,7 @@ async fn parse_chat_multipart(
             _ => {}
         }
     }
-    Ok((body, files))
+    Ok((body, files, skill_id))
 }
 
 async fn get_chat_attachment(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
