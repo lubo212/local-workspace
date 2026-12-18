@@ -288,7 +288,7 @@ export default function QaThread({
                 {menuOpen ? (
                   <div id="qa-skill-menu" className="qa-skill-menu" role="listbox" aria-label="选择 Skill">
                     {skills === null ? <p className="qa-skill-empty">加载 Skill…</p> : skills.length === 0 ? (
-                      <p className="qa-skill-empty">聊天框还没有挂载 Skill</p>
+                      <p className="qa-skill-empty">这个智能体还没有挂载 Skill</p>
                     ) : matches.length === 0 ? (
                       <p className="qa-skill-empty">没有匹配的 Skill</p>
                     ) : matches.map((item, index) => (

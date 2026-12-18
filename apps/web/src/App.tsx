@@ -12,8 +12,11 @@ import { AgentsPage } from "./pages/AgentsPage";
 import { CatalogDetailPage, CatalogPage } from "./pages/CatalogPage";
 import { LoginPage } from "./pages/LoginPage";
 import { TaskDeepLinkPage } from "./pages/TaskDeepLinkPage";
+import { DraftsPage } from "./pages/DraftsPage";
 
 const ChatPage = lazy(() => import("./pages/ChatPage"));
+const DraftPage = lazy(() => import("./pages/DraftPage"));
+const ProjectChatPage = lazy(() => import("./pages/ProjectChatPage"));
 
 function ProjectIdRedirect() {
   const { projectId } = useParams();
@@ -55,6 +58,14 @@ export function App() {
                   element={<ProjectBoardPage />}
                 />
                 <Route
+                  path="/projects/:projectId/chat"
+                  element={
+                    <Suspense fallback={<p className="chat-notice" role="status">加载聊天…</p>}>
+                      <ProjectChatPage />
+                    </Suspense>
+                  }
+                />
+                <Route
                   path="/projects/:projectId/calendar"
                   element={<ProjectCalendarPage />}
                 />
@@ -67,6 +78,12 @@ export function App() {
                 <Route path="/chat" element={
                   <Suspense fallback={<p className="chat-notice" role="status">加载聊天…</p>}>
                     <ChatPage />
+                  </Suspense>
+                } />
+                <Route path="/chat/drafts" element={<DraftsPage />} />
+                <Route path="/chat/drafts/:draftId" element={
+                  <Suspense fallback={<p className="chat-notice" role="status">加载草稿…</p>}>
+                    <DraftPage />
                   </Suspense>
                 } />
                 <Route path="/skills" element={<CatalogPage key="skills" kind="skills" />} />

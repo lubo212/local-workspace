@@ -62,6 +62,8 @@ pub fn open(raw_path: &str) -> Result<Db, Fail> {
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(|err| Fail::internal(err.to_string()))?;
     let workspace_id = seed_if_empty(&conn)?;
+    crate::drafts::ensure_schema(&conn)?;
+    crate::drafts::ensure_agent(&conn)?;
     crate::store::backfill_themes(&conn)?;
     auth::upgrade_stub_passwords(&conn)?;
     auth::ensure_api_credentials(&conn)?;
@@ -160,6 +162,38 @@ fn ensure_routing_fields(conn: &Connection) -> Result<(), Fail> {
         }
         tx.pragma_update(None, "user_version", 2)
             .map_err(|err| Fail::internal(err.to_string()))?;
+        version = 2;
+    }
+    if version < 3 {
+        if column_exists(&tx, "agents", "name")? {
+            tx.execute(
+                "UPDATE agents SET description = ?1 WHERE name = ?2 AND description = ?3",
+                params![
+                    crate::chat::AGENT_DESCRIPTION,
+                    crate::chat::AGENT_NAME,
+                    crate::chat::AGENT_DESCRIPTION_BEFORE_DRAFTS
+                ],
+            )
+            .map_err(|err| Fail::internal(err.to_string()))?;
+        }
+        tx.pragma_update(None, "user_version", 3)
+            .map_err(|err| Fail::internal(err.to_string()))?;
+        version = 3;
+    }
+    if version < 4 {
+        if column_exists(&tx, "agents", "name")? {
+            tx.execute(
+                "UPDATE agents SET description = ?1 WHERE name = ?2 AND description = ?3",
+                params![
+                    crate::chat::AGENT_DESCRIPTION,
+                    crate::chat::AGENT_NAME,
+                    crate::chat::AGENT_DESCRIPTION_AUTO_DRAFT
+                ],
+            )
+            .map_err(|err| Fail::internal(err.to_string()))?;
+        }
+        tx.pragma_update(None, "user_version", 4)
+            .map_err(|err| Fail::internal(err.to_string()))?;
     }
     tx.commit().map_err(|err| Fail::internal(err.to_string()))
 }
@@ -245,6 +279,38 @@ mod tests {
         assert_eq!(description("worker"), "回答用户的问题，沿用这场对话。");
         ensure_routing_fields(&conn).unwrap();
         assert_eq!(description("chat"), crate::chat::AGENT_DESCRIPTION);
+    }
+
+    #[test]
+    fn chat_agent_stops_creating_drafts_for_every_request() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projects (id TEXT, description TEXT NOT NULL DEFAULT '', work_path TEXT NOT NULL DEFAULT '');
+             CREATE TABLE themes (id TEXT, description TEXT NOT NULL DEFAULT '', scenarios TEXT NOT NULL DEFAULT '');
+             CREATE TABLE labels (id TEXT, description TEXT NOT NULL DEFAULT '');
+             CREATE TABLE agents (
+                id TEXT, name TEXT NOT NULL, description TEXT NOT NULL, instructions TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agents VALUES ('chat', '聊天框', ?1, ''), ('custom', '聊天框', '我自己写的职责', '')",
+            params![crate::chat::AGENT_DESCRIPTION_AUTO_DRAFT],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 3).unwrap();
+        ensure_routing_fields(&conn).unwrap();
+        let description = |id: &str| {
+            conn.query_row(
+                "SELECT description FROM agents WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(description("chat"), crate::chat::AGENT_DESCRIPTION);
+        assert_eq!(description("custom"), "我自己写的职责");
+        assert_eq!(conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 4);
     }
 }
 
@@ -393,6 +459,25 @@ fn ensure_agent_schema(conn: &Connection) -> Result<(), Fail> {
     }
     if table_exists(conn, "tasks")? && !column_exists(conn, "tasks", "agent_follow_up")? {
         conn.execute("ALTER TABLE tasks ADD COLUMN agent_follow_up TEXT", [])
+            .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
+    }
+    if table_exists(conn, "projects")? && !column_exists(conn, "projects", "agent_id")? {
+        conn.execute("ALTER TABLE projects ADD COLUMN agent_id TEXT", [])
+            .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
+    }
+    if table_exists(conn, "projects")? && !column_exists(conn, "projects", "chat_phase")? {
+        conn.execute(
+            "ALTER TABLE projects ADD COLUMN chat_phase TEXT NOT NULL DEFAULT 'idle'",
+            [],
+        )
+        .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
+    }
+    if table_exists(conn, "projects")? && !column_exists(conn, "projects", "chat_follow_up")? {
+        conn.execute("ALTER TABLE projects ADD COLUMN chat_follow_up TEXT", [])
+            .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
+    }
+    if table_exists(conn, "projects")? && !column_exists(conn, "projects", "chat_acp_session_id")? {
+        conn.execute("ALTER TABLE projects ADD COLUMN chat_acp_session_id TEXT", [])
             .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
     }
     Ok(())

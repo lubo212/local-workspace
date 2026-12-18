@@ -16,6 +16,15 @@ pub use link::prompt_content;
 pub use link::{PromptImage, Update};
 use link::{Host, Link, Opened, PermissionAnswer, PermissionRequest};
 pub use process::launch_codebuddy;
+pub use process::launch_grok;
+
+pub(crate) fn launcher(provider: &str) -> Launcher {
+    if provider == "grok" {
+        Box::new(launch_grok)
+    } else {
+        Box::new(launch_codebuddy)
+    }
+}
 
 /// 一个进程里同时最多这么多路 ACP。每个智能体同时只占一路。
 pub const MAX_CONNECTIONS: usize = 8;

@@ -57,6 +57,7 @@ export const ProjectDtoSchema = z.object({
   workPath: z.string(),
   sortOrder: z.number().int(),
   archived: z.boolean(),
+  agentId: z.string().nullable(),
 });
 export type ProjectDto = z.infer<typeof ProjectDtoSchema>;
 
@@ -309,6 +310,17 @@ export const ChatViewSchema = z.object({
 });
 export type ChatView = z.infer<typeof ChatViewSchema>;
 
+export const ProjectChatViewSchema = z.object({
+  projectId: z.string(),
+  projectName: z.string(),
+  agentName: z.string().nullable(),
+  phase: z.enum(["idle", "waiting", "running"]),
+  inputLocked: z.boolean(),
+  lockMessage: z.string().nullable().optional(),
+  chat: ChatViewSchema,
+});
+export type ProjectChatView = z.infer<typeof ProjectChatViewSchema>;
+
 export const TaskRunDtoSchema = z.object({
   id: z.string(),
   taskId: z.string(),
@@ -333,3 +345,47 @@ export const DaemonTokenRowSchema = z.object({
   createdAt: z.string(),
 });
 export type DaemonTokenRow = z.infer<typeof DaemonTokenRowSchema>;
+
+export type DraftCard = {
+  id: string;
+  projectId: string;
+  projectName: string;
+  themeId: string | null;
+  themeName: string | null;
+  title: string;
+  descriptionMd: string;
+  columnKey: string;
+  priority: string;
+  startAt: string | null;
+  dueAt: string | null;
+  agentId: string | null;
+  phase: "idle" | "waiting" | "running";
+  itemCount: number;
+  updatedAt: string;
+};
+
+export type DraftItem = {
+  id: string;
+  title: string;
+  descriptionMd: string;
+  columnKey: string;
+  priority: string;
+  startAt: string | null;
+  dueAt: string | null;
+  agentId: string | null;
+  labelIds: string[];
+  sortOrder: number;
+};
+
+export type DraftDetail = {
+  draft: DraftCard;
+  items: DraftItem[];
+  chat: ChatView;
+  themes: { id: string; name: string }[];
+  columns: { key: string; name: string }[];
+  labels: { id: string; name: string; color: string }[];
+  agents: { id: string; name: string }[];
+  runtimeReady: boolean;
+  runtimeMessage?: string | null;
+  inputLocked: boolean;
+};

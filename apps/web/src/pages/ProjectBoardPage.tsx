@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Navigate, useParams } from "react-router-dom";
+import { Link, Navigate, useParams } from "react-router-dom";
 import type { BoardResponse } from "@goosefs/types";
 import { UI_COPY } from "@goosefs/types";
 import { api } from "../api/client";
@@ -64,7 +64,23 @@ export function ProjectBoardPage() {
           { label: UI_COPY.board },
         ]}
         trailing={
-          board ? <ViewSwitch projectId={board.project.id} /> : undefined
+          board ? (
+            <>
+              {board.project.workPath.trim() ? (
+                <Link className="btn-ghost project-chat-entry" to={`/projects/${board.project.id}/chat`}>
+                  聊天
+                </Link>
+              ) : (
+                <>
+                  <button type="button" className="btn-ghost project-chat-entry" disabled>
+                    聊天
+                  </button>
+                  <span className="project-chat-note">先填写工作路径</span>
+                </>
+              )}
+              <ViewSwitch projectId={board.project.id} />
+            </>
+          ) : undefined
         }
       />
       {board ? (

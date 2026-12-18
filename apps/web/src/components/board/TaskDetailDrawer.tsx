@@ -165,7 +165,7 @@ export function TaskDetailDrawer({
   const labelIds = isCreate ? draft!.labelIds : task!.labelIds;
   const agentId = isCreate ? (draft!.agentId ?? "") : (task!.agentId ?? "");
   const assignOptions = agents.filter(
-    (agent) => !agent.archived || agent.id === agentId,
+    (agent) => agent.name !== "工作项草稿" && (!agent.archived || agent.id === agentId),
   );
   const column = columns.find((c) => c.id === columnId);
   const canSubmit = title.trim().length > 0;

@@ -11,6 +11,7 @@ import type {
   PatchLabelBody,
   PatchTaskBody,
   ProjectDto,
+  ProjectChatView,
   TaskActivityDto,
   TaskCommentDto,
   TaskDto,
@@ -21,6 +22,8 @@ import type {
   AgentDto,
   AgentMounts,
   ChatView,
+  DraftCard,
+  DraftDetail,
   CatalogEntry,
   CatalogEntryBody,
   SkillFile,
@@ -203,10 +206,20 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  patchProject: (projectId: string, body: Partial<Pick<ProjectDto, "description" | "workPath">>) =>
+  patchProject: (
+    projectId: string,
+    body: Partial<Pick<ProjectDto, "description" | "workPath">> & { agentId?: string | null },
+  ) =>
     request<ProjectDto>(`/api/v1/projects/${projectId}`, {
       method: "PATCH",
       body: JSON.stringify(body),
+    }),
+  projectChat: (projectId: string) =>
+    request<ProjectChatView>(`/api/v1/projects/${projectId}/chat`),
+  sendProjectChat: (projectId: string, content: string, skillId?: string) =>
+    request<ProjectChatView>(`/api/v1/projects/${projectId}/chat/messages`, {
+      method: "POST",
+      body: JSON.stringify(skillId ? { content, skillId } : { content }),
     }),
   deleteProject: (projectId: string) =>
     request<void>(`/api/v1/projects/${projectId}`, { method: "DELETE" }),
@@ -399,4 +412,42 @@ export const api = {
     ),
   revokeDaemonToken: (tokenId: string) =>
     request<void>(`/api/v1/auth/daemon-tokens/${tokenId}`, { method: "DELETE" }),
+  drafts: (signal?: AbortSignal) =>
+    request<{ drafts: DraftCard[] }>("/api/v1/drafts", { signal }).then((result) => result.drafts),
+  draft: (draftId: string) =>
+    request<DraftDetail>(`/api/v1/drafts/${encodeURIComponent(draftId)}`),
+  patchDraft: (draftId: string, body: Record<string, unknown>) =>
+    request<DraftDetail>(`/api/v1/drafts/${encodeURIComponent(draftId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  createDraftItem: (draftId: string, title: string) =>
+    request<DraftDetail>(`/api/v1/drafts/${encodeURIComponent(draftId)}/items`, {
+      method: "POST",
+      body: JSON.stringify({ title }),
+    }),
+  patchDraftItem: (draftId: string, itemId: string, body: Record<string, unknown>) =>
+    request<DraftDetail>(
+      `/api/v1/drafts/${encodeURIComponent(draftId)}/items/${encodeURIComponent(itemId)}`,
+      { method: "PATCH", body: JSON.stringify(body) },
+    ),
+  deleteDraftItem: (draftId: string, itemId: string) =>
+    request<DraftDetail>(
+      `/api/v1/drafts/${encodeURIComponent(draftId)}/items/${encodeURIComponent(itemId)}`,
+      { method: "DELETE" },
+    ),
+  setDraftItemLabels: (draftId: string, itemId: string, labelIds: string[]) =>
+    request<DraftDetail>(
+      `/api/v1/drafts/${encodeURIComponent(draftId)}/items/${encodeURIComponent(itemId)}/labels`,
+      { method: "PUT", body: JSON.stringify({ labelIds }) },
+    ),
+  sendDraft: (draftId: string, body: string) =>
+    request<DraftDetail>(`/api/v1/drafts/${encodeURIComponent(draftId)}/messages`, {
+      method: "POST",
+      body: JSON.stringify({ body }),
+    }),
+  promoteDraft: (draftId: string) =>
+    request<TaskDto>(`/api/v1/drafts/${encodeURIComponent(draftId)}/promote`, { method: "POST" }),
+  deleteDraft: (draftId: string) =>
+    request<void>(`/api/v1/drafts/${encodeURIComponent(draftId)}`, { method: "DELETE" }),
 };

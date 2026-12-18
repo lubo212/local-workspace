@@ -18,6 +18,7 @@ pub struct ProjectDto {
     pub work_path: String,
     pub sort_order: i64,
     pub archived: bool,
+    pub agent_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -260,45 +261,38 @@ pub fn workspace(conn: &Connection, workspace_id: &str) -> Result<Value, Fail> {
     Ok(json!({ "id": id, "name": name }))
 }
 
+fn read_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectDto> {
+    Ok(ProjectDto {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        slug: row.get(2)?,
+        sort_order: row.get(3)?,
+        archived: row.get::<_, i64>(4)? == 1,
+        description: row.get(5)?,
+        work_path: row.get(6)?,
+        agent_id: row.get(7)?,
+    })
+}
+
 pub fn list_projects(conn: &Connection, workspace_id: &str) -> Result<Vec<ProjectDto>, Fail> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, name, slug, sort_order, archived, description, work_path FROM projects
+            "SELECT id, name, slug, sort_order, archived, description, work_path, agent_id FROM projects
              WHERE workspace_id = ?1 AND archived = 0
              ORDER BY sort_order ASC, name ASC",
         )
         .map_err(sql_err)?;
     let rows = stmt
-        .query_map(params![workspace_id], |row| {
-            Ok(ProjectDto {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                slug: row.get(2)?,
-                sort_order: row.get(3)?,
-                archived: row.get::<_, i64>(4)? == 1,
-                description: row.get(5)?,
-                work_path: row.get(6)?,
-            })
-        })
+        .query_map(params![workspace_id], read_project)
         .map_err(sql_err)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
 }
 
 pub fn get_project(conn: &Connection, workspace_id: &str, project_id: &str) -> Result<Option<ProjectDto>, Fail> {
     conn.query_row(
-        "SELECT id, name, slug, sort_order, archived, description, work_path FROM projects WHERE id = ?1 AND workspace_id = ?2",
+        "SELECT id, name, slug, sort_order, archived, description, work_path, agent_id FROM projects WHERE id = ?1 AND workspace_id = ?2",
         params![project_id, workspace_id],
-        |row| {
-            Ok(ProjectDto {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                slug: row.get(2)?,
-                sort_order: row.get(3)?,
-                archived: row.get::<_, i64>(4)? == 1,
-                description: row.get(5)?,
-                work_path: row.get(6)?,
-            })
-        },
+        read_project,
     )
     .optional()
     .map_err(sql_err)

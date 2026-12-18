@@ -54,6 +54,8 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
         .route("/api/v1/work-item-context", get(work_item_projects))
         .route("/api/v1/projects/{project_id}/work-item-context", get(work_item_context))
         .route("/api/v1/projects/{project_id}/board", get(board))
+        .route("/api/v1/projects/{project_id}/chat", get(get_project_chat))
+        .route("/api/v1/projects/{project_id}/chat/messages", post(send_project_chat))
         .route("/api/v1/projects/{project_id}/themes", post(create_theme))
         .route(
             "/api/v1/themes/{theme_id}",
@@ -123,6 +125,16 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
             post(send_chat_message).layer(DefaultBodyLimit::max(42 * 1024 * 1024)),
         )
         .route("/api/v1/chat/attachments/{id}", get(get_chat_attachment))
+        .route("/api/v1/drafts", get(list_drafts).post(create_draft))
+        .route("/api/v1/drafts/{draft_id}", get(get_draft).patch(patch_draft).delete(discard_draft))
+        .route("/api/v1/drafts/{draft_id}/items", post(create_draft_item))
+        .route(
+            "/api/v1/drafts/{draft_id}/items/{item_id}",
+            patch(patch_draft_item).delete(delete_draft_item),
+        )
+        .route("/api/v1/drafts/{draft_id}/items/{item_id}/labels", put(put_draft_labels))
+        .route("/api/v1/drafts/{draft_id}/messages", post(send_draft_message))
+        .route("/api/v1/drafts/{draft_id}/promote", post(promote_draft))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
     let daemon = Router::new()
         .route("/api/v1/daemon/register", post(daemon_register))
@@ -925,6 +937,23 @@ struct CreateProjectBody {
 struct PatchProjectBody {
     description: Option<String>,
     work_path: Option<String>,
+    #[serde(default, deserialize_with = "present_agent_id")]
+    agent_id: Option<Option<String>>,
+}
+
+fn present_agent_id<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(Some(value.and_then(|text| {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })))
 }
 
 async fn create_project(
@@ -957,6 +986,16 @@ async fn patch_project(
         return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
     };
     let db = state.db.lock().expect("db");
+    if let Some(agent_id) = body.agent_id.as_ref() {
+        if let Err(err) = crate::project_chat::set_agent(
+            &db.conn,
+            &db.workspace_id,
+            &project_id,
+            agent_id.as_deref(),
+        ) {
+            return err.into_response();
+        }
+    }
     match store::patch_project(
         &db.conn,
         &db.workspace_id,
@@ -965,6 +1004,42 @@ async fn patch_project(
         body.work_path.as_deref(),
     ) {
         Ok(project) => Json(project).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn get_project_chat(State(state): State<AppState>, AxumPath(project_id): AxumPath<String>) -> Response {
+    let db = state.db.lock().expect("db");
+    match crate::project_chat::view(&db.conn, &db.workspace_id, &project_id) {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SendProjectChatBody {
+    content: String,
+    #[serde(default, rename = "skillId")]
+    skill_id: Option<String>,
+}
+
+async fn send_project_chat(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+    body: Result<Json<SendProjectChatBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    match crate::project_chat::send(
+        &db.conn,
+        &db.workspace_id,
+        &project_id,
+        &body.content,
+        body.skill_id.as_deref(),
+    ) {
+        Ok(view) => Json(view).into_response(),
         Err(err) => err.into_response(),
     }
 }
@@ -991,7 +1066,11 @@ async fn work_item_context(
     let shared_workspace = agents::shared_workspace(&db.conn)?;
     let agents: Vec<_> = agents::list_agents(&db.conn, &shared_workspace)?
         .into_iter()
-        .filter(|agent| !agent.archived && agent.name != crate::chat::AGENT_NAME)
+        .filter(|agent| {
+            !agent.archived
+                && agent.name != crate::chat::AGENT_NAME
+                && agent.name != crate::drafts::DRAFT_AGENT_NAME
+        })
         .map(|agent| json!({ "id": agent.id, "name": agent.name, "description": agent.description }))
         .collect();
     Ok(Json(json!({ "project": project, "themes": themes, "labels": labels, "agents": agents })))
@@ -1780,6 +1859,146 @@ pub async fn serve(db: Db, web_dist: Option<PathBuf>, port: u16) -> Result<(), s
     println!("健康检查 http://127.0.0.1:{port}/api/v1/health");
     println!("OpenAPI 文档 http://127.0.0.1:{port}/api/docs");
     axum::serve(listener, app).await
+}
+
+fn json_body(body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Result<Value, Response> {
+    match body {
+        Ok(Json(value)) => Ok(value),
+        Err(_) => Err(json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误")),
+    }
+}
+
+async fn list_drafts(State(state): State<AppState>) -> Response {
+    let db = state.db.lock().expect("db");
+    match crate::drafts::list(&db.conn, &db.workspace_id) {
+        Ok(drafts) => Json(json!({ "drafts": drafts })).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn create_draft(
+    State(state): State<AppState>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(body) = json_body(body) else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    match crate::drafts::create(&db.conn, &db.workspace_id, &body) {
+        Ok(detail) => Json(detail).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn get_draft(State(state): State<AppState>, AxumPath(draft_id): AxumPath<String>) -> Response {
+    let db = state.db.lock().expect("db");
+    match crate::drafts::detail(&db.conn, &db.workspace_id, &draft_id) {
+        Ok(detail) => Json(detail).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn patch_draft(
+    State(state): State<AppState>,
+    AxumPath(draft_id): AxumPath<String>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(body) = json_body(body) else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    match crate::drafts::patch(&db.conn, &db.workspace_id, &draft_id, &body) {
+        Ok(detail) => Json(detail).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn create_draft_item(
+    State(state): State<AppState>,
+    AxumPath(draft_id): AxumPath<String>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(body) = json_body(body) else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    match crate::drafts::create_item(&db.conn, &db.workspace_id, &draft_id, &body) {
+        Ok(detail) => Json(detail).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn patch_draft_item(
+    State(state): State<AppState>,
+    AxumPath((draft_id, item_id)): AxumPath<(String, String)>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(body) = json_body(body) else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    match crate::drafts::patch_item(&db.conn, &db.workspace_id, &draft_id, &item_id, &body) {
+        Ok(detail) => Json(detail).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn delete_draft_item(
+    State(state): State<AppState>,
+    AxumPath((draft_id, item_id)): AxumPath<(String, String)>,
+) -> Response {
+    let db = state.db.lock().expect("db");
+    match crate::drafts::delete_item(&db.conn, &db.workspace_id, &draft_id, &item_id) {
+        Ok(detail) => Json(detail).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn put_draft_labels(
+    State(state): State<AppState>,
+    AxumPath((draft_id, item_id)): AxumPath<(String, String)>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(body) = json_body(body) else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    match crate::drafts::set_labels(&db.conn, &db.workspace_id, &draft_id, &item_id, &body) {
+        Ok(detail) => Json(detail).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn send_draft_message(
+    State(state): State<AppState>,
+    AxumPath(draft_id): AxumPath<String>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(body) = json_body(body) else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let text = body.get("body").and_then(|value| value.as_str()).unwrap_or("");
+    let db = state.db.lock().expect("db");
+    match crate::drafts::send(&db.conn, &db.workspace_id, &draft_id, text) {
+        Ok(detail) => Json(detail).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn discard_draft(State(state): State<AppState>, AxumPath(draft_id): AxumPath<String>) -> Response {
+    let db = state.db.lock().expect("db");
+    match crate::drafts::discard(&db.conn, &db.workspace_id, &draft_id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn promote_draft(State(state): State<AppState>, AxumPath(draft_id): AxumPath<String>) -> Response {
+    let db = state.db.lock().expect("db");
+    match crate::drafts::promote(&db.conn, &db.workspace_id, &draft_id) {
+        Ok(task) => Json(task).into_response(),
+        Err(err) => err.into_response(),
+    }
 }
 
 #[cfg(test)]

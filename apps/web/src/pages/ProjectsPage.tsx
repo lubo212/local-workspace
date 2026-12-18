@@ -1,7 +1,7 @@
 import { Pencil, Plus, Trash2 } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
-import { UI_COPY, type ProjectDto } from "@goosefs/types";
+import { UI_COPY, type AgentDto, type ProjectDto } from "@goosefs/types";
 import { api } from "../api/client";
 import { WorkItemDescriptionField } from "../components/WorkItemDescriptionField";
 import { useProjects } from "../hooks/useProjects";
@@ -17,6 +17,36 @@ export function ProjectsPage() {
   const [busy, setBusy] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [editing, setEditing] = useState<ProjectDto | null>(null);
+  const [agents, setAgents] = useState<AgentDto[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api.agents().then((rows) => {
+      if (!cancelled) setAgents(rows);
+    }).catch((err: unknown) => {
+      if (!cancelled) setFormError(err instanceof Error ? err.message : "智能体加载失败");
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const chatAgents = agents.filter(
+    (agent) => !agent.archived && agent.name !== "聊天框" && agent.name !== "工作项草稿",
+  );
+
+  const onAgent = async (projectId: string, agentId: string) => {
+    setBusy(true);
+    setFormError(null);
+    try {
+      await api.patchProject(projectId, { agentId: agentId || null });
+      await reload();
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : "更换智能体失败");
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const onCreate = async (e: FormEvent) => {
     e.preventDefault();
@@ -165,6 +195,33 @@ export function ProjectsPage() {
                 >
                   <Trash2 size={15} />
                 </button>
+              </div>
+              <div className="project-card-chat">
+                <label>
+                  智能体
+                  <select
+                    aria-label={`${project.name}的智能体`}
+                    value={project.agentId ?? ""}
+                    disabled={busy}
+                    onChange={(event) => void onAgent(project.id, event.target.value)}
+                  >
+                    <option value="">不聊天</option>
+                    {project.agentId && !chatAgents.some((agent) => agent.id === project.agentId) ? (
+                      <option value={project.agentId}>当前智能体不可用</option>
+                    ) : null}
+                    {chatAgents.map((agent) => (
+                      <option key={agent.id} value={agent.id}>{agent.name}</option>
+                    ))}
+                  </select>
+                </label>
+                {project.workPath.trim() ? (
+                  <Link className="btn-ghost project-chat-entry" to={`/projects/${project.id}/chat`}>聊天</Link>
+                ) : (
+                  <>
+                    <button type="button" className="btn-ghost project-chat-entry" disabled>聊天</button>
+                    <span className="project-chat-note">先填写工作路径</span>
+                  </>
+                )}
               </div>
               {editing?.id === project.id ? (
                 <form className="project-info-editor" onSubmit={(event) => void onSave(event)}>

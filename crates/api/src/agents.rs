@@ -76,6 +76,8 @@ pub struct ClaimedTask {
     pub skills: Vec<ClaimedMount>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<ClaimedMount>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub work_path: String,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -277,6 +279,9 @@ pub fn create_agent(
 ) -> Result<AgentDto, Fail> {
     let description = agent_description(description)?;
     let name = trim_required(name, "名字", 80)?;
+    if name == crate::drafts::DRAFT_AGENT_NAME {
+        return Err(Fail::bad("这个名字留给工作台"));
+    }
     if !runtime_in_workspace(conn, workspace_id, runtime_id)? {
         return Err(Fail::bad("运行时不存在"));
     }
@@ -316,6 +321,7 @@ pub fn patch_agent(
         .into_iter()
         .find(|agent| agent.id == agent_id)
         .ok_or_else(|| Fail::not_found("智能体不存在"))?;
+    let locked_name = current.name == crate::drafts::DRAFT_AGENT_NAME;
     let name = if let Some(name) = name {
         trim_required(name, "名字", 80)?
     } else {
@@ -331,6 +337,14 @@ pub fn patch_agent(
     };
     let description = agent_description(description.unwrap_or(&current.description))?;
     let archived = archived.unwrap_or(current.archived);
+    if locked_name {
+        if name != crate::drafts::DRAFT_AGENT_NAME {
+            return Err(Fail::bad("工作项草稿的名字不能改"));
+        }
+        if archived {
+            return Err(Fail::bad("工作项草稿不能删除"));
+        }
+    }
     let now = now_iso();
     conn.execute(
         "UPDATE agents SET name = ?1, runtime_id = ?2, archived = ?3, updated_at = ?4, description = ?5
@@ -633,6 +647,15 @@ pub fn record_acp(
     if current.archived {
         return Err(Fail::bad("智能体已删除"));
     }
+    if crate::project_chat::remember_running(
+        conn,
+        workspace_id,
+        agent_id,
+        session_id.as_deref(),
+        connection_count,
+    )? {
+        return Ok(());
+    }
     conn.execute(
         "UPDATE agents
          SET acp_session_id = ?1, acp_connection_count = ?2, updated_at = ?3
@@ -640,6 +663,7 @@ pub fn record_acp(
         params![session_id, connection_count, now_iso(), agent_id, workspace_id],
     )
     .map_err(sql_err)?;
+    crate::drafts::remember_acp_session(conn, workspace_id, agent_id, session_id.as_deref())?;
     Ok(())
 }
 
@@ -754,11 +778,14 @@ pub fn validate_agent_for_project(conn: &Connection, project_id: &str, agent_id:
     if project_workspace(conn, project_id)?.is_none() {
         return Err(Fail::bad("项目不存在"));
     }
-    let Some((_, _, archived, _)) = agent_row(conn, agent_id)? else {
+    let Some((_, name, archived, _)) = agent_row(conn, agent_id)? else {
         return Err(Fail::bad("智能体不存在或已归档"));
     };
     if archived != 0 {
         return Err(Fail::bad("智能体不存在或已归档"));
+    }
+    if name == crate::drafts::DRAFT_AGENT_NAME {
+        return Err(Fail::bad("这个智能体不能被指派"));
     }
     Ok(())
 }
@@ -850,6 +877,14 @@ pub fn claim(conn: &mut Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         tx.commit().map_err(sql_err)?;
         return Ok(Some(claimed));
     }
+    if let Some(claimed) = crate::drafts::try_claim(&tx, auth, &daemon_id)? {
+        tx.commit().map_err(sql_err)?;
+        return Ok(Some(claimed));
+    }
+    if let Some(claimed) = crate::project_chat::try_claim(&tx, auth, &daemon_id)? {
+        tx.commit().map_err(sql_err)?;
+        return Ok(Some(claimed));
+    }
     let candidate: Option<ClaimCandidate> = tx
         .query_row(
             "SELECT t.id, t.title, t.description_md, a.id, a.description, r.provider, r.id, t.column_id, c.key, c.workspace_id, p.work_path
@@ -861,6 +896,7 @@ pub fn claim(conn: &mut Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
              WHERE t.deleted_at IS NULL
                AND t.agent_id IS NOT NULL
                AND a.archived = 0
+               AND a.name != '工作项草稿'
                AND r.daemon_id = ?1
                AND (
                  c.key = 'todo'
@@ -1027,6 +1063,7 @@ pub fn claim(conn: &mut Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         attachments: Vec::new(),
         skills: mounted.skills,
         mcp_servers: mounted.mcp_servers,
+        work_path: String::new(),
     };
     tx.commit().map_err(sql_err)?;
     Ok(Some(claimed))
@@ -1055,6 +1092,12 @@ pub fn finish(
     summary: &str,
 ) -> Result<(), Fail> {
     if crate::chat::finish_if_chat(conn, auth, task_id, run_id, ok, summary)? {
+        return Ok(());
+    }
+    if crate::drafts::finish_if_draft(conn, auth, task_id, run_id, ok, summary)? {
+        return Ok(());
+    }
+    if crate::project_chat::finish_if_project(conn, auth, task_id, run_id, ok, summary)? {
         return Ok(());
     }
     let row: Option<(String, String, Option<String>)> = conn

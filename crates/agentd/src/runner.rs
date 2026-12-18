@@ -85,6 +85,8 @@ pub fn execute_in(
 pub(crate) fn work_dir_name(kind: &str, task_id: &str) -> String {
     if kind == "chat" {
         format!("chat-{task_id}")
+    } else if kind == "draft" {
+        format!("draft-{task_id}")
     } else {
         task_id.to_string()
     }

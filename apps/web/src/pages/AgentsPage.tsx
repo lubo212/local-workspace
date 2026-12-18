@@ -13,6 +13,7 @@ import { api } from "../api/client";
 import { MainHeader } from "../layout/MainHeader";
 
 const QA_AGENT_NAME = "聊天框";
+const DRAFT_AGENT_NAME = "工作项草稿";
 
 type Draft = {
   mode: "create" | "edit";
@@ -124,7 +125,9 @@ export function AgentsPage() {
       setDrawerError("请填写名字");
       return;
     }
-    if (!draft.runtimeId || !runtimes.some((runtime) => runtime.id === draft.runtimeId)) {
+    const runtimeChosen = Boolean(draft.runtimeId) && runtimes.some((runtime) => runtime.id === draft.runtimeId);
+    const maySkipRuntime = draft.savedName === DRAFT_AGENT_NAME && !draft.runtimeId;
+    if (!maySkipRuntime && !runtimeChosen) {
       setDrawerError("请选择运行时");
       return;
     }
@@ -141,7 +144,7 @@ export function AgentsPage() {
         await api.patchAgent(draft.agentId, {
           name,
           description: draft.description.trim(),
-          runtimeId: draft.runtimeId,
+          ...(draft.runtimeId ? { runtimeId: draft.runtimeId } : {}),
         });
       }
       setDraft(null);
@@ -154,7 +157,7 @@ export function AgentsPage() {
   };
 
   const onDelete = async () => {
-    if (!draft?.agentId || draft.savedName === QA_AGENT_NAME) return;
+    if (!draft?.agentId || draft.savedName === QA_AGENT_NAME || draft.savedName === DRAFT_AGENT_NAME) return;
     const named = `删除「${draft.savedName}」后不会再出现在「交给」里，也不会再认领新任务。已经做过的工作和评论还在。正在跑的这一次让它跑完。可以恢复。`;
     if (!window.confirm(named)) return;
     setBusy(true);
@@ -357,6 +360,9 @@ function AgentCard({
           {agent.name === QA_AGENT_NAME ? (
             <StatusBadge size="sm" color="zinc" label="答疑" />
           ) : null}
+          {agent.name === DRAFT_AGENT_NAME ? (
+            <StatusBadge size="sm" color="zinc" label="草稿" />
+          ) : null}
         </span>
         {agent.description.trim() ? (
           <span className="agent-card-instructions">{agent.description}</span>
@@ -394,7 +400,9 @@ function AgentCard({
           className={`agent-status-dot${online ? " is-online" : ""}`}
           aria-hidden
         />
-        {runtime ? (
+        {!agent.runtimeId ? (
+          <span>未指定运行时</span>
+        ) : runtime ? (
           <>
             <span className="agent-card-device">{runtime.deviceName}</span>
             <span className="agent-card-cli">· {runtime.name}</span>
@@ -429,7 +437,7 @@ function AgentDrawer({
   onMountsSaved: () => void;
 }) {
   const isCreate = draft.mode === "create";
-  const locked = !isCreate && draft.savedName === QA_AGENT_NAME;
+  const locked = !isCreate && (draft.savedName === QA_AGENT_NAME || draft.savedName === DRAFT_AGENT_NAME);
   const heading = isCreate
     ? "新建智能体"
     : draft.name.trim() || draft.savedName || "智能体";
@@ -476,11 +484,15 @@ function AgentDrawer({
           placeholder="名字"
           error={Boolean(error && !draft.name.trim())}
           aria-invalid={Boolean(error && !draft.name.trim())}
-          disabled={busy}
+          disabled={busy || (!isCreate && draft.savedName === DRAFT_AGENT_NAME)}
           onChange={(event) => onChange({ name: event.target.value })}
         />
         {locked ? (
-          <p className="agent-locked-note">答疑使用这个智能体，不能删除。</p>
+          <p className="agent-locked-note">
+            {draft.savedName === DRAFT_AGENT_NAME
+              ? "工作项草稿使用这个智能体，不能删除，也不能改名。"
+              : "答疑使用这个智能体，不能删除。"}
+          </p>
         ) : null}
         {!isCreate ? (
           <p className="agent-acp-note">

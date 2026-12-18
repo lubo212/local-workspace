@@ -66,6 +66,7 @@ export const UI_COPY = {
   filterOverdue: "仅逾期",
   clearFilters: "清除筛选",
   qaTitle: "聊天",
+  workItemDrafts: "工作项草稿",
   qaEmpty: "有什么可以帮你？",
   qaAwaitingOutput: "等待智能体输出…",
   qaWaiting: "等待智能体接收",

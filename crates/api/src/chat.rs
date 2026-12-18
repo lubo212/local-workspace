@@ -12,7 +12,9 @@ use crate::time::now_iso;
 pub const SESSION_ID: &str = "qa-chat-session";
 pub(crate) const AGENT_NAME: &str = "聊天框";
 pub(crate) const PREVIOUS_AGENT_DESCRIPTION: &str = "回答用户的问题，沿用这场对话。";
-pub(crate) const AGENT_DESCRIPTION: &str = "你是当前工作区的调度者。管理项目，把需求拆成任务卡片，分派或修改已有卡片。需求不清楚时，用 work_item_context 读取该项目的 workPath，只在这个目录检索。项目列表不带工作路径，聊天的当前目录也不是项目目录。不实现卡片上的工作：不改代码、不跑测试、不提交。";
+pub(crate) const AGENT_DESCRIPTION_BEFORE_DRAFTS: &str = "你是当前工作区的调度者。管理项目，把需求拆成任务卡片，分派或修改已有卡片。需求不清楚时，用 work_item_context 读取该项目的 workPath，只在这个目录检索。项目列表不带工作路径，聊天的当前目录也不是项目目录。不实现卡片上的工作：不改代码、不跑测试、不提交。";
+pub(crate) const AGENT_DESCRIPTION_AUTO_DRAFT: &str = "你是当前工作区的调度者。管理项目，把需求拆成任务卡片，分派或修改已有卡片。需求不清楚时，用 work_item_context 读取该项目的 workPath，只在这个目录检索。项目列表不带工作路径，聊天的当前目录也不是项目目录。不实现卡片上的工作：不改代码、不跑测试、不提交。用户提出一条新需求且项目已经明确时，创建一张工作项草稿，回复卡片标题后结束，不要在这场主聊天里继续拆子项。项目不明确时只问项目，不建卡。";
+pub(crate) const AGENT_DESCRIPTION: &str = "你是当前工作区的调度者。管理项目，把需求拆成任务卡片，分派或修改已有卡片。需求不清楚时，用 work_item_context 读取该项目的 workPath，只在这个目录检索。项目列表不带工作路径，聊天的当前目录也不是项目目录。不实现卡片上的工作：不改代码、不跑测试、不提交。简单需求直接录入正式工作项。只有用户点名 bollu-requirement-create 时，才创建一张工作项草稿，回复卡片标题后结束，不要在这场主聊天里继续拆子项。";
 const EMPTY_REPLY: &str = "这次没有文字回复";
 
 #[derive(Debug, Serialize)]
@@ -174,7 +176,7 @@ pub fn view(conn: &Connection) -> Result<ChatView, Fail> {
         )
         .map_err(sql_err)?;
     let run = if phase == "running" { running_run(conn)? } else { None };
-    let events = load_events(conn, run.as_ref().map(|run| run.id.as_str()))?;
+    let events = load_events(conn, SESSION_ID, run.as_ref().map(|run| run.id.as_str()))?;
     let mut messages = {
         let mut stmt = conn
             .prepare(
@@ -228,7 +230,7 @@ pub fn view(conn: &Connection) -> Result<ChatView, Fail> {
     })
 }
 
-fn process_events(items: &[ChatEventDto]) -> Vec<ChatEventDto> {
+pub(crate) fn process_events(items: &[ChatEventDto]) -> Vec<ChatEventDto> {
     items
         .iter()
         .filter(|event| event.kind != "text")
@@ -249,8 +251,9 @@ fn running_run(conn: &Connection) -> Result<Option<ChatRunDto>, Fail> {
     .map_err(sql_err)
 }
 
-fn load_events(
+pub(crate) fn load_events(
     conn: &Connection,
+    session_id: &str,
     active_run: Option<&str>,
 ) -> Result<std::collections::HashMap<String, Vec<ChatEventDto>>, Fail> {
     let mut stmt = conn
@@ -264,7 +267,7 @@ fn load_events(
         )
         .map_err(sql_err)?;
     let rows = stmt
-        .query_map(params![SESSION_ID, active_run], |row| {
+        .query_map(params![session_id, active_run], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 ChatEventDto {
@@ -525,7 +528,7 @@ fn remembered_skill_name(conn: &Connection, skill_id: &str) -> Result<String, Fa
     Ok(stored.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| "该技能".to_string()))
 }
 
-fn focus_prompt(conn: &Connection, agent_id: &str, skill_id: Option<&str>, user_text: &str) -> Result<String, Fail> {
+pub(crate) fn focus_prompt(conn: &Connection, agent_id: &str, skill_id: Option<&str>, user_text: &str) -> Result<String, Fail> {
     let Some(skill_id) = skill_id.map(str::trim).filter(|id| !id.is_empty()) else {
         return Ok(user_text.to_string());
     };
@@ -631,6 +634,7 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
             .collect(),
         skills: mounted.skills,
         mcp_servers: mounted.mcp_servers,
+        work_path: String::new(),
     }))
 }
 
@@ -730,17 +734,29 @@ pub fn append_events(
     if events.len() > 40 {
         return Err(Fail::bad("一次上报太多"));
     }
-    let row: Option<(String, String)> = conn
+    let row: Option<(String, String, String)> = conn
         .query_row(
-            "SELECT status, daemon_token_id FROM chat_runs WHERE id = ?1 AND session_id = ?2",
-            params![run_id, SESSION_ID],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            "SELECT status, daemon_token_id, session_id FROM chat_runs WHERE id = ?1",
+            params![run_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(sql_err)?;
-    let Some((status, token_id)) = row else {
+    let Some((status, token_id, session_id)) = row else {
         return Err(Fail::not_found("这次答疑不存在"));
     };
+    if session_id != SESSION_ID && !crate::project_chat::is_session(conn, &session_id)? {
+        let draft: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_item_drafts WHERE id = ?1)",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .map_err(sql_err)?;
+        if !draft {
+            return Err(Fail::not_found("这次答疑不存在"));
+        }
+    }
     if token_id != auth.token_id {
         return Err(Fail::forbidden("只有领走它的本机进程能上报过程"));
     }
@@ -779,7 +795,7 @@ pub fn append_events(
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 format!("{run_id}:{}", event.seq),
-                SESSION_ID,
+                session_id,
                 run_id,
                 event.seq,
                 kind,
@@ -1076,6 +1092,8 @@ mod tests {
         assert_eq!(claimed.agent_description, AGENT_DESCRIPTION);
         assert!(AGENT_DESCRIPTION.contains("不实现"));
         assert!(AGENT_DESCRIPTION.contains("workPath"));
+        assert!(AGENT_DESCRIPTION.contains("简单需求直接录入"));
+        assert!(!AGENT_DESCRIPTION.contains("用户提出一条新需求且项目已经明确时，创建一张工作项草稿"));
         assert_eq!(claimed.task_id, SESSION_ID);
         assert_ne!(claimed.task_id, board.id);
         assert!(!claimed.resume);

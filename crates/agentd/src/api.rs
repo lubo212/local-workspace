@@ -33,6 +33,8 @@ pub struct ClaimedTask {
     pub skills: Vec<ClaimedMount>,
     #[serde(default)]
     pub mcp_servers: Vec<ClaimedMount>,
+    #[serde(default)]
+    pub work_path: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
