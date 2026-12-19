@@ -6,6 +6,7 @@ mod daemon;
 mod mounts;
 mod probe;
 mod runner;
+mod squad_fs;
 
 use std::fs;
 use std::os::unix::process::CommandExt;

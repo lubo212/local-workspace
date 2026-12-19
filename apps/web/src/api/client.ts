@@ -423,7 +423,13 @@ export const api = {
     }),
   patchSquad: (
     id: string,
-    body: { name?: string; description?: string; pmAgentId?: string; archived?: boolean },
+    body: {
+      name?: string;
+      description?: string;
+      pmAgentId?: string;
+      archived?: boolean;
+      daemonId?: string;
+    },
   ) =>
     request<SquadDto>(`/api/v1/squads/${id}`, {
       method: "PATCH",

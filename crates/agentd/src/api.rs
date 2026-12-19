@@ -358,6 +358,7 @@ impl Client {
             .map_err(explain)?;
         Ok(())
     }
+
 }
 
 fn attachment_id_ok(id: &str) -> bool {

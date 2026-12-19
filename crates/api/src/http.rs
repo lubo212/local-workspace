@@ -642,6 +642,8 @@ struct PatchSquadBody {
     description: Option<String>,
     pm_agent_id: Option<String>,
     archived: Option<bool>,
+    daemon_id: Option<String>,
+    main_project_id: Option<String>,
 }
 
 async fn patch_squad(
@@ -661,10 +663,21 @@ async fn patch_squad(
         &db.conn,
         &workspace_id,
         &squad_id,
-        body.name.as_deref(),
-        body.description.as_deref(),
-        body.pm_agent_id.as_deref(),
-        body.archived,
+        crate::squad::SquadPatch {
+            name: body.name,
+            description: body.description,
+            pm_agent_id: body.pm_agent_id,
+            archived: body.archived,
+            daemon_id: body.daemon_id,
+            main_project_id: body.main_project_id.map(|value| {
+                let trimmed = value.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            }),
+        },
     ) {
         Ok(squad) => Json(squad).into_response(),
         Err(err) => err.into_response(),

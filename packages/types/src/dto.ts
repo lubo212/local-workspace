@@ -298,6 +298,12 @@ export const SquadDtoSchema = z.object({
   members: z.array(SquadMemberDtoSchema),
   openRun: SquadRunBriefSchema.nullable(),
   shareFiles: z.array(SquadShareFileSchema),
+  daemonId: z.string(),
+  daemonName: z.string(),
+  machineStatus: z.string(),
+  machineError: z.string(),
+  mainProjectId: z.string().nullable(),
+  mainProjectName: z.string().nullable(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });

@@ -3383,6 +3383,64 @@ button.agent-card:hover {
   font-size: 0.8125rem;
 }
 
+.squad-page {
+  overflow: auto;
+}
+
+.squad-settings,
+.squad-side-panel {
+  margin: 0.75rem 1rem 0;
+}
+
+.squad-side-panel h2 {
+  margin: 0.8rem 0 0.4rem;
+  font-size: 0.875rem;
+}
+
+.squad-inline-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+}
+
+.squad-plain-list,
+.squad-merge-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.squad-plain-list li,
+.squad-merge-list li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  font-size: 0.8125rem;
+}
+
+.squad-merge-list li {
+  flex-direction: column;
+  align-items: stretch;
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.5rem;
+  padding: 0.6rem 0.75rem;
+}
+
+.squad-diff {
+  max-height: 16rem;
+  overflow: auto;
+  margin: 0;
+  padding: 0.5rem;
+  background: var(--bg-subtle, #f6f6f6);
+  font-size: 0.75rem;
+  white-space: pre-wrap;
+}
+
 .draft-side {
   min-height: 0;
   overflow: auto;

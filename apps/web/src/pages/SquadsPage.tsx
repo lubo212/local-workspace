@@ -172,6 +172,8 @@ export function SquadsPage() {
                 <span className="project-card-name">{squad.name}</span>
                 <span className="project-card-meta">
                   PM {squad.pmName}
+                  {squad.daemonName ? ` · ${squad.daemonName}` : ""}
+                  {squad.machineStatus === "offline" ? " · 执行机不可用" : ""}
                   {squad.openRun ? " · 有一次未结束的运行" : ""}
                 </span>
               </button>

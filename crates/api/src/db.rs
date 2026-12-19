@@ -646,6 +646,87 @@ fn ensure_squad_schema(conn: &Connection) -> Result<(), Fail> {
         )
         .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
     }
+    if table_exists(conn, "squads")? && !column_exists(conn, "squads", "daemon_id")? {
+        conn.execute(
+            "ALTER TABLE squads ADD COLUMN daemon_id TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
+    }
+    if table_exists(conn, "squads")? && !column_exists(conn, "squads", "main_project_id")? {
+        conn.execute("ALTER TABLE squads ADD COLUMN main_project_id TEXT", [])
+            .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS squad_project_grants (
+            squad_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            can_commit INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (squad_id, project_id)
+        );
+        CREATE TABLE IF NOT EXISTS squad_project_imports (
+            squad_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            baseline_commit TEXT NOT NULL DEFAULT '',
+            target_branch TEXT NOT NULL DEFAULT '',
+            writable INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            error TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (squad_id, project_id)
+        );
+        CREATE TABLE IF NOT EXISTS squad_merge_requests (
+            id TEXT PRIMARY KEY,
+            squad_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            target_branch TEXT NOT NULL,
+            baseline_commit TEXT NOT NULL,
+            source_commit TEXT NOT NULL,
+            status TEXT NOT NULL,
+            diff_text TEXT NOT NULL DEFAULT '',
+            preview_commit TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            confirmed_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS squad_merge_squad_idx ON squad_merge_requests(squad_id, status);
+        CREATE TABLE IF NOT EXISTS squad_host_jobs (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            squad_id TEXT NOT NULL,
+            daemon_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            status TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            result TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS squad_host_jobs_claim_idx
+            ON squad_host_jobs(daemon_id, status, created_at);",
+    )
+    .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
+    conn.execute(
+        "UPDATE squads
+         SET daemon_id = (
+           SELECT rt.daemon_id
+           FROM agents a
+           JOIN runtimes rt ON rt.id = a.runtime_id
+           WHERE a.id = squads.pm_agent_id
+         )
+         WHERE trim(daemon_id) = ''
+           AND EXISTS (
+             SELECT 1 FROM agents a
+             JOIN runtimes rt ON rt.id = a.runtime_id
+             WHERE a.id = squads.pm_agent_id AND trim(rt.daemon_id) != ''
+           )",
+        [],
+    )
+    .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
     Ok(())
 }
 

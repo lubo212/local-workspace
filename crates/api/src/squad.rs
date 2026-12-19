@@ -92,8 +92,23 @@ pub struct SquadDto {
     pub members: Vec<SquadMemberDto>,
     pub open_run: Option<SquadRunBrief>,
     pub share_files: Vec<ShareFile>,
+    pub daemon_id: String,
+    pub daemon_name: String,
+    pub machine_status: String,
+    pub machine_error: String,
+    pub main_project_id: Option<String>,
+    pub main_project_name: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+pub struct SquadPatch {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub pm_agent_id: Option<String>,
+    pub archived: Option<bool>,
+    pub daemon_id: Option<String>,
+    pub main_project_id: Option<Option<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -266,9 +281,11 @@ fn members_of(conn: &Connection, squad_id: &str) -> Result<Vec<SquadMemberDto>, 
 }
 
 fn squad_dto(conn: &Connection, workspace_id: &str, squad_id: &str) -> Result<SquadDto, Fail> {
+    ensure_squad_machine(conn, squad_id)?;
     let row = conn
         .query_row(
-            "SELECT s.id, s.name, s.description, s.pm_agent_id, a.name, s.archived, s.created_at, s.updated_at
+            "SELECT s.id, s.name, s.description, s.pm_agent_id, a.name, s.archived, s.created_at, s.updated_at,
+                    s.daemon_id, s.main_project_id
              FROM squads s
              JOIN agents a ON a.id = s.pm_agent_id
              WHERE s.id = ?1 AND s.workspace_id = ?2",
@@ -283,13 +300,33 @@ fn squad_dto(conn: &Connection, workspace_id: &str, squad_id: &str) -> Result<Sq
                     row.get::<_, i64>(5)? != 0,
                     row.get::<_, String>(6)?,
                     row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, Option<String>>(9)?,
                 ))
             },
         )
         .optional()
         .map_err(sql_err)?;
-    let Some((id, name, description, pm_agent_id, pm_name, archived, created_at, updated_at)) = row else {
+    let Some((
+        id,
+        name,
+        description,
+        pm_agent_id,
+        pm_name,
+        archived,
+        created_at,
+        updated_at,
+        daemon_id,
+        main_project_id,
+    )) = row
+    else {
         return Err(Fail::not_found("小队不存在"));
+    };
+    let (daemon_name, machine_status, machine_error) = machine_view(conn, workspace_id, &daemon_id)?;
+    let main_project_name = match main_project_id.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        Some(project_id) => crate::store::get_project(conn, workspace_id, project_id)?
+            .map(|project| project.name),
+        None => None,
     };
     Ok(SquadDto {
         members: members_of(conn, &id)?,
@@ -301,9 +338,120 @@ fn squad_dto(conn: &Connection, workspace_id: &str, squad_id: &str) -> Result<Sq
         pm_agent_id,
         pm_name,
         archived,
+        daemon_id,
+        daemon_name,
+        machine_status,
+        machine_error,
+        main_project_id: main_project_id.filter(|value| !value.trim().is_empty()),
+        main_project_name,
         created_at,
         updated_at,
     })
+}
+
+fn machine_view(
+    conn: &Connection,
+    workspace_id: &str,
+    daemon_id: &str,
+) -> Result<(String, String, String), Fail> {
+    let daemon_id = daemon_id.trim();
+    if daemon_id.is_empty() {
+        return Ok((
+            String::new(),
+            "unbound".to_string(),
+            "还没有绑定执行机".to_string(),
+        ));
+    }
+    let runtime = agents::list_runtimes(conn, workspace_id)?
+        .into_iter()
+        .find(|runtime| runtime.daemon_id == daemon_id);
+    let Some(runtime) = runtime else {
+        return Ok((
+            daemon_id.to_string(),
+            "offline".to_string(),
+            "执行机不可用，队内目录和任务留在原机".to_string(),
+        ));
+    };
+    if runtime.status != "online" {
+        return Ok((
+            runtime.device_name,
+            "offline".to_string(),
+            "执行机不可用，队内目录和任务留在原机".to_string(),
+        ));
+    }
+    Ok((runtime.device_name, "online".to_string(), String::new()))
+}
+
+fn agent_daemon_id(conn: &Connection, agent_id: &str) -> Result<Option<String>, Fail> {
+    let runtime_id: String = conn
+        .query_row(
+            "SELECT runtime_id FROM agents WHERE id = ?1",
+            params![agent_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?
+        .unwrap_or_default();
+    if runtime_id.trim().is_empty() {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT daemon_id FROM runtimes WHERE id = ?1",
+        params![runtime_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(sql_err)
+}
+
+fn squad_daemon_id(conn: &Connection, squad_id: &str) -> Result<String, Fail> {
+    conn.query_row(
+        "SELECT daemon_id FROM squads WHERE id = ?1",
+        params![squad_id],
+        |row| row.get(0),
+    )
+    .map_err(sql_err)
+}
+
+fn ensure_squad_machine(conn: &Connection, squad_id: &str) -> Result<(), Fail> {
+    let current = squad_daemon_id(conn, squad_id).unwrap_or_default();
+    if !current.trim().is_empty() {
+        return Ok(());
+    }
+    let pm_agent_id: String = conn
+        .query_row(
+            "SELECT pm_agent_id FROM squads WHERE id = ?1",
+            params![squad_id],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    if let Some(daemon_id) = agent_daemon_id(conn, &pm_agent_id)? {
+        conn.execute(
+            "UPDATE squads SET daemon_id = ?1, updated_at = ?2 WHERE id = ?3 AND trim(daemon_id) = ''",
+            params![daemon_id, now_iso(), squad_id],
+        )
+        .map_err(sql_err)?;
+    }
+    Ok(())
+}
+
+fn require_same_machine(conn: &Connection, squad_id: &str, agent_id: &str, agent_name: &str) -> Result<(), Fail> {
+    ensure_squad_machine(conn, squad_id)?;
+    let squad_machine = squad_daemon_id(conn, squad_id)?;
+    if squad_machine.trim().is_empty() {
+        return Err(Fail::bad("先给小队绑定执行机"));
+    }
+    let Some(agent_machine) = agent_daemon_id(conn, agent_id)? else {
+        return Err(Fail::bad(format!("先给「{agent_name}」指定运行时")));
+    };
+    if agent_machine != squad_machine {
+        return Err(Fail::bad(format!("「{agent_name}」不在本队执行机上")));
+    }
+    Ok(())
+}
+
+pub(crate) fn share_files_for_migrate(conn: &Connection, squad_id: &str) -> Result<Vec<ShareFile>, Fail> {
+    share_files(conn, squad_id)
 }
 
 fn share_files(conn: &Connection, squad_id: &str) -> Result<Vec<ShareFile>, Fail> {
@@ -480,12 +628,20 @@ fn missing_prereq(summary: &str) -> Option<String> {
     None
 }
 
-fn normalize_members(conn: &Connection, workspace_id: &str, members: &[MemberInput]) -> Result<Vec<MemberInput>, Fail> {
+fn normalize_members(
+    conn: &Connection,
+    workspace_id: &str,
+    squad_id: Option<&str>,
+    members: &[MemberInput],
+) -> Result<Vec<MemberInput>, Fail> {
     let mut seen = Vec::new();
     let mut out = Vec::new();
     for member in members {
         let agent = usable_agent(conn, workspace_id, &member.agent_id)?;
         require_schedulable(&agent)?;
+        if let Some(squad_id) = squad_id {
+            require_same_machine(conn, squad_id, &agent.id, &agent.name)?;
+        }
         if seen.iter().any(|id: &String| id == &agent.id) {
             return Err(Fail::bad("成员重复了"));
         }
@@ -526,14 +682,26 @@ pub fn create_squad(
     let name = required_text(name, "请填写小队名称", 80, "小队名称不能超过 80 字")?;
     let description = optional_text(description, 4000, "说明不能超过 4000 字")?;
     let pm = usable_agent(conn, workspace_id, pm_agent_id)?;
-    let members = normalize_members(conn, workspace_id, members)?;
+    let daemon_id = agent_daemon_id(conn, &pm.id)?.unwrap_or_default();
+    let members = normalize_members(conn, workspace_id, None, members)?;
+    if !daemon_id.is_empty() {
+        for member in &members {
+            let agent = load_agent(conn, workspace_id, &member.agent_id)?;
+            let Some(member_machine) = agent_daemon_id(conn, &member.agent_id)? else {
+                return Err(Fail::bad(format!("先给「{}」指定运行时", agent.name)));
+            };
+            if member_machine != daemon_id {
+                return Err(Fail::bad(format!("「{}」不在本队执行机上", agent.name)));
+            }
+        }
+    }
     let tx = conn.unchecked_transaction().map_err(sql_err)?;
     let id = new_id();
     let now = now_iso();
     tx.execute(
-        "INSERT INTO squads (id, workspace_id, name, description, pm_agent_id, archived, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
-        params![id, workspace_id, name, description, pm.id, now],
+        "INSERT INTO squads (id, workspace_id, name, description, pm_agent_id, archived, daemon_id, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?7)",
+        params![id, workspace_id, name, description, pm.id, daemon_id, now],
     )
     .map_err(sql_err)?;
     for member in &members {
@@ -557,36 +725,81 @@ pub fn patch_squad(
     conn: &Connection,
     workspace_id: &str,
     squad_id: &str,
-    name: Option<&str>,
-    description: Option<&str>,
-    pm_agent_id: Option<&str>,
-    archived: Option<bool>,
+    patch: SquadPatch,
 ) -> Result<SquadDto, Fail> {
     let current = squad_dto(conn, workspace_id, squad_id)?;
-    let name = match name {
+    let name = match patch.name.as_deref() {
         Some(value) => required_text(value, "请填写小队名称", 80, "小队名称不能超过 80 字")?,
-        None => current.name,
+        None => current.name.clone(),
     };
-    let description = match description {
+    let description = match patch.description.as_deref() {
         Some(value) => optional_text(value, 4000, "说明不能超过 4000 字")?,
-        None => current.description,
+        None => current.description.clone(),
     };
-    let pm_agent_id = match pm_agent_id {
+    let pm_agent_id = match patch.pm_agent_id.as_deref() {
         Some(value) => usable_agent(conn, workspace_id, value)?.id,
-        None => current.pm_agent_id,
+        None => current.pm_agent_id.clone(),
     };
-    let archived = archived.unwrap_or(current.archived);
+    let archived = patch.archived.unwrap_or(current.archived);
     if archived && !current.archived && current.open_run.is_some() {
         return Err(Fail::bad("还有未结束的运行，请先停掉"));
     }
+    let mut daemon_id = match patch.daemon_id.as_deref() {
+        Some(value) => {
+            let value = value.trim();
+            if value.is_empty() {
+                return Err(Fail::bad("请选择执行机"));
+            }
+            if current.open_run.is_some() && value != current.daemon_id {
+                return Err(Fail::bad("还有未结束的运行，不能改执行机"));
+            }
+            value.to_string()
+        }
+        None => current.daemon_id.clone(),
+    };
+    if daemon_id.trim().is_empty() {
+        if let Some(found) = agent_daemon_id(conn, &pm_agent_id)? {
+            daemon_id = found;
+        }
+    }
+    if !daemon_id.trim().is_empty() {
+        let pm = load_agent(conn, workspace_id, &pm_agent_id)?;
+        if let Some(pm_machine) = agent_daemon_id(conn, &pm_agent_id)? {
+            if pm_machine != daemon_id {
+                return Err(Fail::bad(format!("「{}」不在本队执行机上", pm.name)));
+            }
+        }
+        for member in &current.members {
+            require_same_machine_on(conn, &daemon_id, &member.agent_id, &member.name)?;
+        }
+    }
+    let main_project_id = match patch.main_project_id {
+        Some(value) => match value {
+            Some(project_id) => {
+                let project_id = project_id.trim().to_string();
+                if project_id.is_empty() {
+                    None
+                } else {
+                    crate::store::get_project(conn, workspace_id, &project_id)?
+                        .ok_or_else(|| Fail::bad("主项目不存在"))?;
+                    Some(project_id)
+                }
+            }
+            None => None,
+        },
+        None => current.main_project_id.clone(),
+    };
     conn.execute(
-        "UPDATE squads SET name = ?1, description = ?2, pm_agent_id = ?3, archived = ?4, updated_at = ?5
-         WHERE id = ?6 AND workspace_id = ?7",
+        "UPDATE squads SET name = ?1, description = ?2, pm_agent_id = ?3, archived = ?4,
+                daemon_id = ?5, main_project_id = ?6, updated_at = ?7
+         WHERE id = ?8 AND workspace_id = ?9",
         params![
             name,
             description,
             pm_agent_id,
             i64::from(archived),
+            daemon_id,
+            main_project_id,
             now_iso(),
             squad_id,
             workspace_id
@@ -594,6 +807,21 @@ pub fn patch_squad(
     )
     .map_err(sql_err)?;
     squad_dto(conn, workspace_id, squad_id)
+}
+
+fn require_same_machine_on(
+    conn: &Connection,
+    squad_machine: &str,
+    agent_id: &str,
+    agent_name: &str,
+) -> Result<(), Fail> {
+    let Some(agent_machine) = agent_daemon_id(conn, agent_id)? else {
+        return Err(Fail::bad(format!("先给「{agent_name}」指定运行时")));
+    };
+    if agent_machine != squad_machine {
+        return Err(Fail::bad(format!("「{agent_name}」不在本队执行机上")));
+    }
+    Ok(())
 }
 
 pub fn add_member(
@@ -606,6 +834,7 @@ pub fn add_member(
     squad_exists(conn, workspace_id, squad_id)?;
     let agent = usable_agent(conn, workspace_id, agent_id)?;
     require_schedulable(&agent)?;
+    require_same_machine(conn, squad_id, &agent.id, &agent.name)?;
     let role = optional_text(role, 80, "角色不能超过 80 字")?;
     let exists: bool = conn
         .query_row(
@@ -1121,7 +1350,7 @@ fn pm_prompt(conn: &Connection, workspace_id: &str, squad_id: &str, run_id: &str
         }
     }
     text.push_str(
-        "\n共享资源区里有这次运行的任务链和交互结果。只能读，只能新增文件，不能改已写入的内容。后一条任务若依赖前一条，等前一条验收通过后再派，并把前一条的结果写进背景。\n\n人只和你对话。成员的执行和验收由你转述给人。需要人手时自己拉成员：\n加入：智能体名字\n角色：可选\n移出：智能体名字\n\n人在对话里交代的事，先建成任务：\n新建任务：标题\n描述：可选\n\n派出时按这四行写，可以多组：\n派给：成员名字\n任务：任务标题\n背景：项目背景和这条任务需要的上下文\n安排：这一轮要做的事\n\n验收时写：\n验收通过：任务标题\n或\n验收退回：任务标题\n原因：一句话\n\n只是回答人、还没有要调度时，直接说话，不要写上面这些行。不要把实现任务派给自己。名字和标题必须与上面列出的一致。",
+        "\n共享区可以公共读写。后一条任务若依赖前一条，等前一条验收通过后再派，并把前一条的结果写进背景。\n\n人只和你对话。成员的执行和验收由你转述给人。需要人手时自己拉成员：\n加入：智能体名字\n角色：可选\n移出：智能体名字\n\n人在对话里交代的事，先建成任务：\n新建任务：标题\n描述：可选\n\n派出时按这四行写，可以多组：\n派给：成员名字\n任务：任务标题\n背景：项目背景和这条任务需要的上下文\n安排：这一轮要做的事\n\n验收时写：\n验收通过：任务标题\n或\n验收退回：任务标题\n原因：一句话\n\n只是回答人、还没有要调度时，直接说话，不要写上面这些行。不要把实现任务派给自己。名字和标题必须与上面列出的一致。代码区只允许执行 git 命令。共享区可以公共读写。本队区本队私有读写。其它路径不允许读写。",
     );
     Ok(text)
 }
@@ -1144,6 +1373,11 @@ fn available_agents(
                AND a.pm_schedulable = 1
                AND NOT EXISTS (
                  SELECT 1 FROM squad_members m WHERE m.squad_id = ?5 AND m.agent_id = a.id
+               )
+               AND EXISTS (
+                 SELECT 1 FROM runtimes rt
+                 JOIN squads s ON s.id = ?5
+                 WHERE rt.id = a.runtime_id AND (trim(s.daemon_id) = '' OR rt.daemon_id = s.daemon_id)
                )
              ORDER BY a.name",
         )
@@ -1234,7 +1468,7 @@ fn latest_task_message(conn: &Connection, run_id: &str, task_id: &str) -> Result
 
 fn member_prompt(squad_name: &str, squad_description: &str, title: &str, description: &str, background: &str, arrangement: &str) -> String {
     format!(
-        "你在执行小队任务。先读共享资源区里的任务链和已有结果。做完把结果写在回复里，不要自行改派。共享区只能新增文件，不能改已写入的内容。若前置信息不够，不要猜测，回复里写一行：缺前置：缺什么\n\n小队：{squad_name}\n小队说明：{}\n任务：{title}\n描述：{}\n背景：{}\nPM 的安排：{}",
+        "你在执行小队任务。先读共享区里的任务链和已有结果。做完把结果写在回复里，不要自行改派。共享区可以公共读写。若前置信息不够，不要猜测，回复里写一行：缺前置：缺什么\n\n小队：{squad_name}\n小队说明：{}\n任务：{title}\n描述：{}\n背景：{}\nPM 的安排：{}",
         if squad_description.trim().is_empty() { "（无）" } else { squad_description.trim() },
         if description.trim().is_empty() { "（无）" } else { description.trim() },
         if background.trim().is_empty() { "（无）" } else { background.trim() },
@@ -1269,11 +1503,32 @@ struct PmCandidate {
 }
 
 pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result<Option<ClaimedTask>, Fail> {
+    prepare_claimable_squads(conn, &auth.workspace_id, daemon_id)?;
     if let Some(member) = claim_member(conn, auth, daemon_id)? {
         return Ok(Some(member));
     }
     claim_pm(conn, auth, daemon_id)
 }
+
+fn prepare_claimable_squads(conn: &Connection, workspace_id: &str, daemon_id: &str) -> Result<(), Fail> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id FROM squads
+             WHERE workspace_id = ?1 AND archived = 0
+               AND (trim(daemon_id) = '' OR daemon_id = ?2)",
+        )
+        .map_err(sql_err)?;
+    let ids = stmt
+        .query_map(params![workspace_id, daemon_id], |row| row.get::<_, String>(0))
+        .map_err(sql_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql_err)?;
+    for squad_id in ids {
+        ensure_squad_machine(conn, &squad_id)?;
+    }
+    Ok(())
+}
+
 
 fn claim_member(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result<Option<ClaimedTask>, Fail> {
     let row = conn
@@ -1292,6 +1547,7 @@ fn claim_member(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result
                AND a.archived = 0
                AND a.acp_connection_count = 0
                AND rt.daemon_id = ?2
+               AND (trim(s.daemon_id) = '' OR s.daemon_id = ?2)
                AND NOT EXISTS (
                  SELECT 1 FROM squad_turns turn
                  WHERE turn.agent_id = a.id AND turn.status = 'running' AND turn.finished_at IS NULL
@@ -1370,7 +1626,7 @@ fn claim_member(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result
             &candidate.arrangement,
         ),
         kind: "squad".to_string(),
-        api_credential: None,
+        api_credential: Some(crate::auth::account_credential(conn, &auth.user_id)?),
         attachments: Vec::new(),
         skills: mounted.skills,
         mcp_servers: mounted.mcp_servers,
@@ -1395,6 +1651,7 @@ fn claim_pm(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result<Opt
                AND a.archived = 0
                AND a.acp_connection_count = 0
                AND rt.daemon_id = ?2
+               AND (trim(s.daemon_id) = '' OR s.daemon_id = ?2)
                AND NOT EXISTS (
                  SELECT 1 FROM squad_turns turn
                  WHERE turn.agent_id = a.id AND turn.status = 'running' AND turn.finished_at IS NULL
@@ -1480,7 +1737,7 @@ fn claim_pm(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result<Opt
         resume,
         prompt,
         kind: "squad".to_string(),
-        api_credential: None,
+        api_credential: Some(crate::auth::account_credential(conn, &auth.user_id)?),
         attachments: Vec::new(),
         skills: mounted.skills,
         mcp_servers: mounted.mcp_servers,
@@ -1559,10 +1816,7 @@ pub fn finish_if_squad(
     } else {
         finish_member(&tx, &turn, ok, text, &now)?;
     }
-    if !share_files.is_empty() {
-        let squad_id = squad_id_of_run(&tx, &turn.run_id)?;
-        save_agent_files(&tx, &squad_id, &turn.run_id, &turn.agent_id, share_files)?;
-    }
+    let _ = share_files;
     tx.commit().map_err(sql_err)?;
     Ok(true)
 }
@@ -2091,6 +2345,9 @@ fn interpret(conn: &Connection, workspace_id: &str, run_id: &str, summary: &str)
                 if let Err(err) = require_schedulable(&agent) {
                     return Ok(Protocol::Rejected(err.message));
                 }
+                if let Err(err) = require_same_machine(conn, &squad.id, &agent.id, &agent.name) {
+                    return Ok(Protocol::Rejected(err.message));
+                }
                 if members.iter().any(|item| item.agent_id == agent.id) {
                     return Ok(Protocol::Rejected(format!("「{name}」已经是成员")));
                 }
@@ -2181,6 +2438,9 @@ fn interpret(conn: &Connection, workspace_id: &str, run_id: &str, summary: &str)
                     Err(err) => return Ok(Protocol::Rejected(err.message)),
                 };
                 if let Err(err) = require_schedulable(&assignee) {
+                    return Ok(Protocol::Rejected(err.message));
+                }
+                if let Err(err) = require_same_machine(conn, &squad.id, &assignee.id, &assignee.name) {
                     return Ok(Protocol::Rejected(err.message));
                 }
                 task.status = "assigned".to_string();
@@ -2456,6 +2716,12 @@ fn chat_block(conn: &Connection, workspace_id: &str, squad: &SquadDto) -> Result
     };
     if runtime.status != "online" {
         return Ok(Some("运行时不在线".to_string()));
+    }
+    if !squad.machine_error.is_empty() {
+        return Ok(Some(squad.machine_error.clone()));
+    }
+    if runtime.daemon_id != squad.daemon_id && !squad.daemon_id.trim().is_empty() {
+        return Ok(Some("PM 不在本队执行机上".to_string()));
     }
     Ok(None)
 }
@@ -2810,7 +3076,20 @@ mod tests {
         assert!(after.messages.last().unwrap().body.contains("不能把实现任务派给 PM"));
         stop_run(&bench.db.conn, &workspace, &run.id).unwrap();
         assert!(agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().is_none());
-        patch_squad(&bench.db.conn, &workspace, &squad.id, None, None, None, Some(true)).unwrap();
+        patch_squad(
+            &bench.db.conn,
+            &workspace,
+            &squad.id,
+            SquadPatch {
+                name: None,
+                description: None,
+                pm_agent_id: None,
+                archived: Some(true),
+                daemon_id: None,
+                main_project_id: None,
+            },
+        )
+        .unwrap();
         let err = launch(&bench.db.conn, &workspace, &squad.id, &[]).unwrap_err();
         assert_eq!(err.message, "已归档的小队不能拉起");
     }
@@ -2960,7 +3239,7 @@ mod tests {
     }
 
     #[test]
-    fn sessions_stay_inside_one_squad_and_share_files_cannot_be_rewritten() {
+    fn sessions_stay_inside_one_squad_and_share_upload_is_ignored() {
         let mut bench = bench();
         let first = squad_with_member(&bench);
         let second = create_squad(
@@ -3040,31 +3319,8 @@ mod tests {
         )
         .unwrap();
         let squad = get_squad(&bench.db.conn, &bench.db.workspace_id, &first.id).unwrap();
-        assert!(squad.share_files.iter().any(|file| file.path == "笔记.md" && file.body == "阈值 3 秒"));
-        let err = save_agent_files(
-            &bench.db.conn,
-            &first.id,
-            &run.id,
-            &bench.member_id,
-            &[ShareFile {
-                path: "说明.md".to_string(),
-                body: "改掉".to_string(),
-            }],
-        )
-        .unwrap_err();
-        assert_eq!(err.message, "不能改系统记录");
-        let err = save_agent_files(
-            &bench.db.conn,
-            &first.id,
-            &run.id,
-            &bench.member_id,
-            &[ShareFile {
-                path: "笔记.md".to_string(),
-                body: "改掉".to_string(),
-            }],
-        )
-        .unwrap_err();
-        assert_eq!(err.message, "不能改已写入的共享文件");
+        assert!(!squad.share_files.iter().any(|file| file.path == "笔记.md"));
+        assert_eq!(squad.daemon_id, "machine-1");
         let pm = agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().unwrap();
         assert_eq!(pm.session_id, first_session);
         assert!(pm.resume);
@@ -3495,5 +3751,52 @@ mod tests {
         )
         .unwrap();
         assert!(run.tasks.iter().all(|task| task.status != "assigned"));
+    }
+
+    #[test]
+    fn members_must_share_the_squad_machine() {
+        let bench = bench();
+        let squad = create_squad(
+            &bench.db.conn,
+            &bench.db.workspace_id,
+            "同机小队",
+            "",
+            &bench.pm_id,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(squad.daemon_id, "machine-1");
+        let other = agents::register(
+            &bench.db.conn,
+            &bench.auth,
+            "machine-2",
+            "另一台",
+            &[RuntimeInput {
+                provider: "codebuddy",
+                name: "codebuddy",
+                version: "1",
+            }],
+        )
+        .unwrap();
+        let outsider = agents::create_agent(
+            &bench.db.conn,
+            &bench.db.workspace_id,
+            "外机",
+            &other[0].id,
+            "写代码",
+        )
+        .unwrap();
+        let err = add_member(
+            &bench.db.conn,
+            &bench.db.workspace_id,
+            &squad.id,
+            &outsider.id,
+            "",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("不在本队执行机上"));
+        let mut claim_bench = bench;
+        let claimed = agents::claim(&mut claim_bench.db.conn, &claim_bench.auth, "machine-2").unwrap();
+        assert!(claimed.is_none());
     }
 }

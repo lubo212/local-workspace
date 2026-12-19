@@ -149,7 +149,13 @@ fn run_claimed(
         std::path::PathBuf::from(task.work_path.trim())
     } else if task.kind == "squad" {
         match config::work_root() {
-            Ok(root) => root.join(runner::squad_session_dir(&task.squad_id, &task.agent_id)),
+            Ok(root) => match crate::squad_fs::prepare_squad_dirs(&root, &task.squad_id, &task.agent_id) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    let _ = client.finish(&task.task_id, &task.run_id, false, &err);
+                    return;
+                }
+            },
             Err(err) => {
                 let _ = client.finish(&task.task_id, &task.run_id, false, &err);
                 return;
@@ -164,26 +170,22 @@ fn run_claimed(
             }
         }
     };
-    let share_dir = if task.kind == "squad" {
+    if task.kind == "squad" {
         match config::work_root() {
-            Ok(root) => Some(root.join(runner::squad_share_dir(&task.squad_id))),
+            Ok(root) => match crate::squad_fs::boundary_prompt(&root, &task.squad_id, &task.agent_id) {
+                Ok(boundary) => {
+                    task.prompt = format!("{boundary}\n\n{}", task.prompt);
+                }
+                Err(err) => {
+                    let _ = client.finish(&task.task_id, &task.run_id, false, &err);
+                    return;
+                }
+            },
             Err(err) => {
                 let _ = client.finish(&task.task_id, &task.run_id, false, &err);
                 return;
             }
         }
-    } else {
-        None
-    };
-    if let Some(share_dir) = share_dir.as_ref() {
-        if let Err(err) = runner::sync_share(share_dir, &task.share_files) {
-            let _ = client.finish(&task.task_id, &task.run_id, false, &err);
-            return;
-        }
-        task.prompt.push_str(&format!(
-            "\n\n共享资源区：{}\n只能读已有文件，只能新增文件，不能改已写入的内容。",
-            share_dir.display()
-        ));
     }
     let prepared = if task.kind == "project" {
         if !dir.is_dir() {
@@ -209,12 +211,7 @@ fn run_claimed(
         }
         Err(err) => (false, err),
     };
-    let mut added = Vec::new();
-    if let Some(share_dir) = share_dir.as_ref() {
-        let _ = runner::sync_share(share_dir, &task.share_files);
-        added = runner::collect_new_share(share_dir, &task.share_files).unwrap_or_default();
-    }
-    if let Err(err) = client.finish_with_share(&task.task_id, &task.run_id, ok, &summary, &added) {
+    if let Err(err) = client.finish(&task.task_id, &task.run_id, ok, &summary) {
         log(&format!("回写结果失败: {err}"));
     } else {
         log(if ok { "任务完成" } else { "任务失败" });
@@ -380,13 +377,13 @@ fn project_prompt(description: &str, user_text: &str) -> String {
 
 fn squad_prompt(description: &str, user_text: &str) -> String {
     let mut parts = Vec::new();
-    let duty = description.trim();
-    if !duty.is_empty() {
-        parts.push(duty.to_string());
-    }
     let body = user_text.trim();
     if !body.is_empty() {
         parts.push(body.to_string());
+    }
+    let duty = description.trim();
+    if !duty.is_empty() {
+        parts.push(duty.to_string());
     }
     parts.join("\n\n")
 }

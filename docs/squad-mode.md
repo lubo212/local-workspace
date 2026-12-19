@@ -14,6 +14,10 @@
 - 「聊天框」和「工作项草稿」不能当 PM，也不能当成员。
 - 智能体可以关掉「允许 PM 调度」。关掉后不出现在可拉名单，PM 拉人或派活会被拒绝。已经在小队里的成员不会自动移出。
 - 工作区初始化就有智能体「PM」。不能改名，不能删除。运行时先是待指定，之后可以选定。职责和挂载可以改。新建小队时默认选它。
+- 每支小队固定一台执行机。PM 和成员必须在这台机器上。本队目录是 `<workRoot>/squads/<小队 id>/`。
+- 第一版只用会话软约束：工作目录落到本队 `agents/<智能体 id>/`，每轮提示词最前面自动写入路径约定。界面不展示这些约定。越界不会被操作系统拦住，回合结束后也不巡检。
+- 代码区 `/agentdrive/Anydev/bollu/code` 只允许执行 git 命令。共享区 `/agentdrive/Anydev/bollu/share` 公共读写。本队区 `<workRoot>/squads/<小队 id>/` 本队私有读写。其它路径不允许读写。
+- 验收、登记、提交授权和合并由使用者自己的 Skill 处理，工作台不再提供导入副本、提交授权和合并申请。
 
 参考：Multica 的名册、空小队和队长派活；CrewAI 的经理挑选成员。不采用 CrewAI 在同一次运行里同步等待成员。
 
@@ -77,7 +81,7 @@ PM 一轮可以派出多名空闲成员，每条任务只点名一人。成员�
 | `crates/api/src/http.rs` | 只挂路由，处理函数转到 `squad` |
 | `crates/api/src/lib.rs` | `mod squad` |
 | `crates/api/src/agents.rs` | `claim` 在项目聊天之后调用 `squad::try_claim`，不再领取看板工作项；`finish` 先交给 `squad::finish_if_squad` |
-| `crates/agentd` | 识别 `kind = squad`。工作目录按小队和智能体固定，共享区落到 `squad-share-<小队 id>`。`codebuddy` 和 `grok` 走 ACP |
+| `crates/agentd` | 识别 `kind = squad`。工作目录落到 `<workRoot>/squads/<小队 id>/agents/<智能体 id>/`，每轮在提示词最前面注入同一段路径约定。`codebuddy` 和 `grok` 走 ACP |
 | `packages/types` | 小队 DTO 和中文文案 |
 | `apps/web` | `/squads` 列表和 `/squads/:id` 详情 |
 
@@ -87,14 +91,14 @@ PM 一轮可以派出多名空闲成员，每条任务只点名一人。成员�
 
 新表，不改 `tasks`：
 
-- `squads`：`id`、`workspace_id`、`name`、`description`、`pm_agent_id`、`archived`、时间
+- `squads`：`id`、`workspace_id`、`name`、`description`、`pm_agent_id`、`archived`、`daemon_id`、时间
 - `squad_members`：`squad_id`、`agent_id`、`role`
 - `squad_runs`：`id`、`squad_id`、`status`、时间
 - `squad_tasks`：`id`、`run_id`、`title`、`description`、`status`、`assignee_agent_id`、`arrangement`、`background`、时间
 - `squad_messages`：`id`、`run_id`、`task_id`、`author_agent_id`、`body`、时间
 - `squad_turns`：一次 PM 或成员认领，对应现有 `task_runs` 的角色，但挂在小队任务或 PM 调度回合上
 - `squad_sessions`：小队里每个智能体一场长驻会话。主键是小队加智能体
-- `squad_share_files`：小队共享资源区。路径在小队内唯一，只追加
+- `squad_share_files`：存量共享文件记录。共享区现在是 `/agentdrive/Anydev/bollu/share`，公共读写
 
 PM 的调度回合单独记，不占用某一条成员任务。会话挂在小队和智能体上，跨任务、跨同小队的下一次运行都续上。不同小队里同一个智能体的会话不互通。
 
@@ -108,9 +112,9 @@ PM 被叫醒的条件：运行是 `running`，且存在 `queued`、`review`、`f
 
 PM 提示包含：小队说明、名册、每名成员的职责和已挂技能、待派任务、待验收任务、已验收结果。并写明只调度和验收，派出必须写背景。
 
-成员提示包含：小队名、小队说明、任务标题、描述、背景、PM 的安排。并写明先读共享区，做完把结果写在回复里，不要自行改派。前置不够时写「缺前置：缺什么」。
+成员提示包含：小队名、小队说明、任务标题、描述、背景、PM 的安排。并写明先读共享区，做完把结果写在回复里，不要自行改派。前置不够时写「缺前置：缺什么」。共享区可以公共读写。
 
-工作目录：`/agentdrive/Anydev/bollu/workspace/.goosefs-agent/work/squad-<小队 id>-<智能体 id>`。共享区：`/agentdrive/Anydev/bollu/workspace/.goosefs-agent/work/squad-share-<小队 id>`。不使用项目工作路径。认领带回共享文件，守护进程落到磁盘并设为只读；被改过的旧文件按库里的内容恢复。执行后只上传新文件。
+工作目录：`<workRoot>/squads/<小队 id>/agents/<智能体 id>/`。守护进程每轮在 prompt 最前面注入同一段路径约定，ACP 续聊也重发。约定是：代码区 `/agentdrive/Anydev/bollu/code` 只允许执行 git 命令；共享区 `/agentdrive/Anydev/bollu/share` 公共读写；本队区本队私有读写；其它路径不允许读写。这些约定不在界面展示。第一版不上 Docker，也不做回合后巡检。存量小队首次启用时，把旧的 `squad-<小队 id>-<智能体 id>` 迁入本队 `agents/<智能体 id>/`。
 
 ## PM 怎么派出和验收
 
@@ -152,7 +156,7 @@ PM 提示包含：小队说明、名册、每名成员的职责和已挂技能�
 - `POST /api/v1/squad-runs/{id}/stop`
 - `GET /api/v1/squad-runs/{id}`：任务和消息
 
-守护进程继续用现有 claim / finish。不新增守护进程专用的小队协议。
+守护进程继续用现有 claim / finish。
 
 校验失败要返回中文，界面能看见：
 
@@ -170,7 +174,7 @@ PM 提示包含：小队说明、名册、每名成员的职责和已挂技能�
 
 - `/squads`：小队列表。空状态可以新建。
 - 新建：名称、说明、PM。底部确定才创建。不选成员。
-- `/squads/:id`：和 PM 的聊天框。没有名册表单、拉起按钮和任务表。
+- `/squads/:id`：和 PM 的聊天框。路径约定只进提示词，界面不展示。可以改执行机。
 - 看板这次拿掉整个「交给」。工作项只自己处理。
 - 归档前确认。
 
@@ -203,5 +207,6 @@ PM 提示包含：小队说明、名册、每名成员的职责和已挂技能�
 - 派出缺少背景被拒绝
 - 成员写缺前置后任务停在 blocked，PM 再次被领到
 - 同一小队同一智能体续上同一场会话，换小队则另开
-- 共享文件不能覆盖已写入内容
+- 跨机成员不能加入小队
+- 共享区以 `/agentdrive/Anydev/bollu/share` 为准，不再把回合结果扫回 SQLite
 - 看板工作项不再被智能体领取
