@@ -4,12 +4,24 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+fn default_max_acp() -> usize {
+    8
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub server: String,
     pub token: String,
     #[serde(rename = "daemonId")]
     pub daemon_id: String,
+    #[serde(default = "default_max_acp", rename = "maxAcp")]
+    pub max_acp: usize,
+}
+
+impl Config {
+    pub fn acp_limit(&self) -> usize {
+        self.max_acp.max(1)
+    }
 }
 
 pub fn home_dir() -> Result<PathBuf, String> {

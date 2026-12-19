@@ -251,6 +251,7 @@ export const AgentDtoSchema = z.object({
   acpConnectionCount: z.number().int().nonnegative(),
   skillCount: z.number().int().nonnegative(),
   mcpCount: z.number().int().nonnegative(),
+  pmSchedulable: z.boolean(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -380,6 +381,7 @@ export const ChatViewSchema = z.object({
   messages: z.array(ChatMessageDtoSchema),
   run: z.object({ id: z.string(), startedAt: z.string() }).optional(),
   timeline: z.array(ChatEventDtoSchema).optional(),
+  queuedCount: z.number().int().nonnegative().optional(),
 });
 export type ChatView = z.infer<typeof ChatViewSchema>;
 

@@ -18,19 +18,30 @@ use link::{Host, Link, Opened, PermissionAnswer, PermissionRequest};
 pub use process::launch_codebuddy;
 pub use process::launch_grok;
 
+#[allow(dead_code)]
 pub(crate) fn launcher(provider: &str) -> Launcher {
     if provider == "grok" {
-        Box::new(launch_grok)
+        Box::new(|_provider, cwd| launch_grok(cwd))
     } else {
-        Box::new(launch_codebuddy)
+        Box::new(|_provider, cwd| launch_codebuddy(cwd))
     }
+}
+
+pub(crate) fn mixed_launcher() -> Launcher {
+    Box::new(|provider, cwd| {
+        if provider == "grok" {
+            launch_grok(cwd)
+        } else {
+            launch_codebuddy(cwd)
+        }
+    })
 }
 
 /// 一个进程里同时最多这么多路 ACP。每个智能体同时只占一路。
 pub const MAX_CONNECTIONS: usize = 8;
 
 type Recorder = Box<dyn Fn(&str, Option<&str>, u64) -> Result<(), String> + Send + Sync>;
-type Launcher = Box<dyn Fn(&Path) -> Result<Opened, String> + Send + Sync>;
+type Launcher = Box<dyn Fn(&str, &Path) -> Result<Opened, String> + Send + Sync>;
 
 #[derive(Clone)]
 struct Slot {
@@ -59,6 +70,7 @@ impl Pool {
     pub fn connect(
         &self,
         agent_id: &str,
+        provider: &str,
         cwd: &Path,
         session_id: Option<&str>,
         attach: &SessionAttach,
@@ -77,7 +89,7 @@ impl Pool {
                 return Err("ACP 连接已满".into());
             }
         }
-        let opened = (self.launch)(cwd)?;
+        let opened = (self.launch)(provider, cwd)?;
         let stop = Arc::clone(&opened.stop);
         let cwd_text = cwd.display().to_string();
         let link = match Link::handshake(opened, &cwd_text, session_id, attach, host) {
@@ -253,10 +265,10 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             }
             crate::api::Client::new(server.clone(), token.clone()).record_acp(id, session_id, count)
         }),
-        Box::new(launch_codebuddy),
+        Box::new(|_provider, cwd| launch_codebuddy(cwd)),
     );
     let mut host = CliHost;
-    let session_id = pool.connect(&agent_id, &cwd, state.session_id.as_deref(), &attach, &mut host)?;
+    let session_id = pool.connect(&agent_id, "codebuddy", &cwd, state.session_id.as_deref(), &attach, &mut host)?;
     println!("已接入，会话 {session_id}。输入一句开始，/close 结束。需要授权时输入 allow 或 reject。");
     if !attach.mcp_servers.is_empty() || !attach.skills.is_empty() {
         let mcp_names: Vec<&str> = attach.mcp_servers.iter().map(|server| server.name()).collect();
@@ -346,17 +358,31 @@ pub fn run_chat_turn(
     report: impl FnMut(Update),
 ) -> Result<String, String> {
     let pool = Pool::new(MAX_CONNECTIONS, record, launch);
+    run_chat_turn_on_pool(&pool, agent_id, "codebuddy", cwd, session_id, prompt, images, attach, report)
+}
+
+pub fn run_chat_turn_on_pool(
+    pool: &Pool,
+    agent_id: &str,
+    provider: &str,
+    cwd: &Path,
+    session_id: Option<&str>,
+    prompt: &str,
+    images: &[PromptImage],
+    attach: &SessionAttach,
+    report: impl FnMut(Update),
+) -> Result<String, String> {
     let mut host = ChatHost {
         reply: String::new(),
         report,
         prompting: false,
     };
     let existing = session_id.map(str::trim).filter(|value| !value.is_empty());
-    if let Err(err) = pool.connect(agent_id, cwd, existing, attach, &mut host) {
+    if let Err(err) = pool.connect(agent_id, provider, cwd, existing, attach, &mut host) {
         if existing.is_none() {
             return Err(err);
         }
-        pool.connect(agent_id, cwd, None, attach, &mut host)?;
+        pool.connect(agent_id, provider, cwd, None, attach, &mut host)?;
     }
     host.prompting = true;
     let prompted = pool.prompt_with_images(agent_id, prompt, images, &mut host);
@@ -627,7 +653,7 @@ mod tests {
         let pool = Pool::new(
             1,
             record,
-            Box::new(move |_cwd| {
+            Box::new(move |_provider, _cwd| {
                 let (peer, opened) = pair();
                 tx.send(peer).map_err(|err| err.to_string())?;
                 Ok(opened)
@@ -643,7 +669,7 @@ mod tests {
             updates: Vec::new(),
         };
         let session = pool
-            .connect(agent, Path::new("/tmp"), None, &SessionAttach::default(), &mut host)
+            .connect(agent, "codebuddy", Path::new("/tmp"), None, &SessionAttach::default(), &mut host)
             .unwrap();
         assert_eq!(session, "sess-1");
         let reason = pool.prompt(agent, "看一下当前目录", &mut host).unwrap();
@@ -669,7 +695,7 @@ mod tests {
         let pool = Pool::new(
             1,
             record,
-            Box::new(move |_cwd| {
+            Box::new(move |_provider, _cwd| {
                 let (peer, opened) = pair();
                 tx.send(peer).map_err(|err| err.to_string())?;
                 Ok(opened)
@@ -702,6 +728,7 @@ mod tests {
         let session = pool
             .connect(
                 "agent-a",
+                "codebuddy",
                 Path::new("/tmp"),
                 Some("sess-keep"),
                 &SessionAttach::default(),
@@ -710,12 +737,13 @@ mod tests {
             .unwrap();
         assert_eq!(session, "sess-keep");
         let err = pool
-            .connect("agent-b", Path::new("/tmp"), None, &SessionAttach::default(), &mut host)
+            .connect("agent-b", "codebuddy", Path::new("/tmp"), None, &SessionAttach::default(), &mut host)
             .unwrap_err();
         assert_eq!(err, "ACP 连接已满");
         let err = pool
             .connect(
                 "agent-a",
+                "codebuddy",
                 Path::new("/tmp"),
                 Some("sess-keep"),
                 &SessionAttach::default(),
@@ -733,7 +761,7 @@ mod tests {
         let pool = Pool::new(
             4,
             record,
-            Box::new(move |_cwd| {
+            Box::new(move |_provider, _cwd| {
                 let (peer, opened) = pair();
                 tx.send(peer).map_err(|err| err.to_string())?;
                 Ok(opened)
@@ -760,7 +788,7 @@ mod tests {
             answer: PermissionAnswer::RejectOnce,
             updates: Vec::new(),
         };
-        pool.connect("agent-a", Path::new("/tmp"), None, &SessionAttach::default(), &mut host)
+        pool.connect("agent-a", "codebuddy", Path::new("/tmp"), None, &SessionAttach::default(), &mut host)
             .unwrap();
         pool.close("agent-a").unwrap();
         handle.join().unwrap();
@@ -821,7 +849,7 @@ mod tests {
             &[],
             &SessionAttach::default(),
             record,
-            Box::new(move |_cwd| {
+            Box::new(move |_provider, _cwd| {
                 let (peer, opened) = pair();
                 tx.send(peer).map_err(|err| err.to_string())?;
                 Ok(opened)

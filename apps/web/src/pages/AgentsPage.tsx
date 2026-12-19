@@ -25,6 +25,7 @@ type Draft = {
   runtimeId: string;
   acpSessionId: string | null;
   acpConnectionCount: number;
+  pmSchedulable: boolean;
 };
 
 function acpLine(count: number | undefined, sessionId: string | null | undefined): string {
@@ -102,6 +103,7 @@ export function AgentsPage() {
       runtimeId: preferredRuntimeId(runtimes),
       acpSessionId: null,
       acpConnectionCount: 0,
+      pmSchedulable: true,
     });
   };
 
@@ -116,6 +118,7 @@ export function AgentsPage() {
       runtimeId: agent.runtimeId,
       acpSessionId: agent.acpSessionId,
       acpConnectionCount: agent.acpConnectionCount,
+      pmSchedulable: agent.pmSchedulable,
     });
   };
 
@@ -140,11 +143,13 @@ export function AgentsPage() {
           name,
           description: draft.description.trim(),
           runtimeId: draft.runtimeId,
+          pmSchedulable: draft.pmSchedulable,
         });
       } else if (draft.agentId) {
         await api.patchAgent(draft.agentId, {
           name,
           description: draft.description.trim(),
+          pmSchedulable: draft.pmSchedulable,
           ...(draft.runtimeId ? { runtimeId: draft.runtimeId } : {}),
         });
       }
@@ -159,7 +164,7 @@ export function AgentsPage() {
 
   const onDelete = async () => {
     if (!draft?.agentId || draft.savedName === QA_AGENT_NAME || draft.savedName === DRAFT_AGENT_NAME) return;
-    const named = `删除「${draft.savedName}」后不会再出现在「交给」里，也不会再认领新任务。已经做过的工作和评论还在。正在跑的这一次让它跑完。可以恢复。`;
+    const named = `删除「${draft.savedName}」后不会再被项目聊天或小队使用，也不会再开始新的回复。已经做过的工作和评论还在。正在跑的这一次让它跑完。可以恢复。`;
     if (!window.confirm(named)) return;
     setBusy(true);
     setDrawerError(null);
@@ -375,6 +380,9 @@ function AgentCard({
         <span className="agent-card-mounts">
           Skill {agent.skillCount} · MCP {agent.mcpCount}
         </span>
+        {!agent.pmSchedulable ? (
+          <span className="agent-card-mounts">不允许 PM 调度</span>
+        ) : null}
       </span>
     </>
   );
@@ -434,7 +442,7 @@ function AgentDrawer({
   runtimes: RuntimeDto[];
   busy: boolean;
   error: string | null;
-  onChange: (patch: Partial<Pick<Draft, "name" | "description" | "runtimeId">>) => void;
+  onChange: (patch: Partial<Pick<Draft, "name" | "description" | "runtimeId" | "pmSchedulable">>) => void;
   onClose: () => void;
   onSubmit: () => void;
   onDelete: () => void;
@@ -520,6 +528,19 @@ function AgentDrawer({
           onChange={(event) => onChange({ description: event.target.value })}
         />
         <p className="work-item-context-hint">AI 分派任务时会参考这段描述，智能体执行任务时也会收到它。</p>
+        <div className="agent-config-field">
+          <span className="agent-field-label">配置</span>
+          <label className="agent-config-check">
+            <input
+              type="checkbox"
+              checked={draft.pmSchedulable}
+              disabled={busy}
+              onChange={(event) => onChange({ pmSchedulable: event.target.checked })}
+            />
+            <span>允许 PM 调度</span>
+          </label>
+          <p className="work-item-context-hint">勾选后，小队 PM 可以拉这个智能体并派活。不勾选则不会出现在可拉名单里，也不能再派新任务。</p>
+        </div>
         <div className="agent-runtime-field">
           <span className="agent-field-label" id="agent-runtime-label">
             运行时

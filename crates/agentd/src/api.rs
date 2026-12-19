@@ -4,7 +4,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)]
 pub struct ClaimedTask {
@@ -166,6 +166,17 @@ impl Client {
             }))
             .map_err(explain)?;
         Ok(())
+    }
+
+    pub fn recover(&self, daemon_id: &str) -> Result<i64, String> {
+        let response = self
+            .agent
+            .post(&format!("{}/api/v1/daemon/recover", self.server))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .send_json(json!({ "daemonId": daemon_id }))
+            .map_err(explain)?;
+        let body: Value = response.into_json().map_err(|err| err.to_string())?;
+        Ok(body.get("interrupted").and_then(Value::as_i64).unwrap_or(0))
     }
 
     pub fn heartbeat(&self, daemon_id: &str) -> Result<(), String> {

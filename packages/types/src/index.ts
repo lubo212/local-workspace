@@ -71,7 +71,7 @@ export const UI_COPY = {
   qaEmpty: "有什么可以帮你？",
   qaAwaitingOutput: "等待智能体输出…",
   qaWaiting: "等待智能体接收",
-  qaBusy: "上一轮回复结束后即可发送",
+  qaBusy: "前面的回复结束后会按发送顺序继续",
   qaSend: "发送",
   qaPlaceholder: "输入问题…",
   qaNeedAgent: "还没有名为「聊天框」的智能体。选一个在线运行时创建它，之后都在这一场对话里。",

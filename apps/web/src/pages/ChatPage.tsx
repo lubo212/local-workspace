@@ -117,7 +117,7 @@ export default function ChatPage() {
     if (needsAgent && runtimeId) void submit(() => api.ensureChatAgent(runtimeId));
   };
   const onSend = async (text: string) => {
-    if (chat?.phase !== "idle" || chat.agent?.runtimeStatus !== "online") return;
+    if (chat?.agent?.runtimeStatus !== "online") return;
     if (!text && files.length === 0) return;
     if (files.length > 5) {
       setError("一轮最多 5 个附件");

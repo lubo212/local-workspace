@@ -980,10 +980,6 @@ pub fn create_task(
             return Err(Fail::bad("参数错误"));
         }
     }
-    let assigned = body.agent_id.map(str::trim).filter(|value| !value.is_empty());
-    if let Some(agent_id) = assigned {
-        crate::agents::validate_agent_for_project(conn, project_id, agent_id)?;
-    }
     let created_at = now_iso();
     let task_id = auth::new_id();
     let sort_order = next_sort(conn, project_id, column_id)?;
@@ -1017,12 +1013,7 @@ pub fn create_task(
         replace_labels(conn, &task_id, body.label_ids)?;
     }
     record_activity(conn, &task_id, "created", None, None, Some(title), None)?;
-    if let Some(agent_id) = assigned {
-        crate::agents::set_task_agent(conn, &task_id, Some(agent_id))?;
-    }
-    if let Some(squad_id) = body.squad_id.map(str::trim).filter(|value| !value.is_empty()) {
-        crate::squad::set_task_squad(conn, &task_id, Some(squad_id))?;
-    }
+    let _ = (body.agent_id, body.squad_id);
     to_task_dto(conn, &task_id)?.ok_or_else(|| Fail::internal("创建后读取失败"))
 }
 
@@ -1363,15 +1354,7 @@ pub fn patch_task(conn: &Connection, task_id: &str, body: PatchTask<'_>) -> Resu
         params![title, description, priority, start_at, due_at, now_iso(), task_id],
     )
     .map_err(sql_err)?;
-    if let Some(agent_id) = body.agent_id {
-        crate::agents::set_task_agent(conn, task_id, agent_id)?;
-        if agent_id.is_some() {
-            crate::squad::set_task_squad(conn, task_id, None)?;
-        }
-    }
-    if let Some(squad_id) = body.squad_id {
-        crate::squad::set_task_squad(conn, task_id, squad_id)?;
-    }
+    let _ = (body.agent_id, body.squad_id);
     if let Some(label_ids) = body.label_ids {
         let prev = label_map(conn, &[task_id.to_string()])?
             .remove(task_id)

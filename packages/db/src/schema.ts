@@ -344,6 +344,7 @@ export const agents = sqliteTable(
     archived: integer("archived").notNull().default(0),
     acpSessionId: text("acp_session_id"),
     acpConnectionCount: integer("acp_connection_count").notNull().default(0),
+    pmSchedulable: integer("pm_schedulable").notNull().default(1),
   },
   (t) => [index("agents_workspace_archived_idx").on(t.workspaceId, t.archived)],
 );

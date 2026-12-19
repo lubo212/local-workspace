@@ -185,11 +185,34 @@ pub fn send(
         params![auth::new_id(), session, content, now, skill_name],
     )
     .map_err(sql_err)?;
-    tx.execute(
-        "UPDATE projects SET chat_phase = 'waiting', chat_follow_up = ?1, updated_at = ?2 WHERE id = ?3",
-        params![follow_up, now, project_id],
-    )
-    .map_err(sql_err)?;
+    if bound.phase == "idle" {
+        tx.execute(
+            "UPDATE projects SET chat_phase = 'waiting', chat_follow_up = ?1, updated_at = ?2 WHERE id = ?3",
+            params![follow_up, now, project_id],
+        )
+        .map_err(sql_err)?;
+    } else {
+        let pending: Option<String> = tx
+            .query_row(
+                "SELECT chat_pending_turns FROM projects WHERE id = ?1",
+                params![project_id],
+                |row| row.get(0),
+            )
+            .map_err(sql_err)?;
+        let queued = crate::chat_queue::push(
+            pending.as_deref(),
+            crate::chat_queue::PendingTurn {
+                text: follow_up,
+                skill_id: skill_id.map(str::to_string),
+                message_id: None,
+            },
+        );
+        tx.execute(
+            "UPDATE projects SET chat_pending_turns = ?1, updated_at = ?2 WHERE id = ?3",
+            params![queued, now, project_id],
+        )
+        .map_err(sql_err)?;
+    }
     let bound = load(&tx, workspace_id, project_id)?;
     let shown = present(&tx, workspace_id, &bound)?;
     tx.commit().map_err(sql_err)?;
@@ -213,6 +236,14 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
                AND a.name != ?3
                AND a.name != 'PM'
                AND a.acp_connection_count = 0
+               AND NOT EXISTS (
+                 SELECT 1 FROM chat_runs cr
+                 WHERE cr.agent_id = a.id AND cr.status = 'running' AND cr.finished_at IS NULL
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM squad_turns turn
+                 WHERE turn.agent_id = a.id AND turn.status = 'running' AND turn.finished_at IS NULL
+               )
                AND r.daemon_id = ?4
                AND r.status = 'online'
                AND r.provider IN ('codebuddy', 'grok')
@@ -347,11 +378,31 @@ pub fn finish_if_project(
         )
         .map_err(sql_err)?;
     }
-    tx.execute(
-        "UPDATE projects SET chat_phase = 'idle', chat_follow_up = NULL, updated_at = ?1 WHERE id = ?2",
-        params![now, task_id],
-    )
-    .map_err(sql_err)?;
+    let pending: Option<String> = tx
+        .query_row(
+            "SELECT chat_pending_turns FROM projects WHERE id = ?1",
+            params![task_id],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    let (next, rest) = crate::chat_queue::pop(pending.as_deref());
+    if let Some(turn) = next {
+        tx.execute(
+            "UPDATE projects
+             SET chat_phase = 'waiting', chat_follow_up = ?1, chat_pending_turns = ?2, updated_at = ?3
+             WHERE id = ?4",
+            params![turn.text, rest, now, task_id],
+        )
+        .map_err(sql_err)?;
+    } else {
+        tx.execute(
+            "UPDATE projects
+             SET chat_phase = 'idle', chat_follow_up = NULL, chat_pending_turns = NULL, updated_at = ?1
+             WHERE id = ?2",
+            params![now, task_id],
+        )
+        .map_err(sql_err)?;
+    }
     tx.commit().map_err(sql_err)?;
     Ok(true)
 }
@@ -363,7 +414,6 @@ struct Bound {
     agent_id: Option<String>,
     agent_name: Option<String>,
     agent_archived: bool,
-    connection_count: i64,
     runtime_id: String,
     phase: String,
 }
@@ -372,7 +422,7 @@ fn load(conn: &Connection, workspace_id: &str, project_id: &str) -> Result<Bound
     let row = conn
         .query_row(
             "SELECT p.name, p.work_path, p.agent_id, p.chat_phase,
-                    a.name, a.archived, a.acp_connection_count, a.runtime_id
+                    a.name, a.archived, a.runtime_id
              FROM projects p
              LEFT JOIN agents a ON a.id = p.agent_id
              WHERE p.id = ?1 AND p.workspace_id = ?2 AND p.archived = 0",
@@ -385,14 +435,13 @@ fn load(conn: &Connection, workspace_id: &str, project_id: &str) -> Result<Bound
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<i64>>(5)?,
-                    row.get::<_, Option<i64>>(6)?,
-                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(6)?,
                 ))
             },
         )
         .optional()
         .map_err(sql_err)?;
-    let Some((name, work_path, agent_id, phase, agent_name, archived, connections, runtime_id)) = row else {
+    let Some((name, work_path, agent_id, phase, agent_name, archived, runtime_id)) = row else {
         return Err(Fail::not_found("项目不存在"));
     };
     let phase = match phase.as_str() {
@@ -406,14 +455,13 @@ fn load(conn: &Connection, workspace_id: &str, project_id: &str) -> Result<Bound
         agent_id,
         agent_name,
         agent_archived: archived.unwrap_or(0) != 0,
-        connection_count: connections.unwrap_or(0),
         runtime_id: runtime_id.unwrap_or_default(),
         phase,
     })
 }
 
 fn block_reason(conn: &Connection, workspace_id: &str, bound: &Bound) -> Result<Option<String>, Fail> {
-    let Some(agent_id) = bound.agent_id.as_deref() else {
+    if bound.agent_id.as_deref().unwrap_or("").is_empty() {
         return Ok(Some("先选择智能体".to_string()));
     };
     if bound.work_path.trim().is_empty() {
@@ -436,23 +484,6 @@ fn block_reason(conn: &Connection, workspace_id: &str, bound: &Bound) -> Result<
     }
     if runtime.status != "online" {
         return Ok(Some("运行时不在线".to_string()));
-    }
-    if bound.phase != "idle" {
-        return Ok(Some("请等上一轮回复结束".to_string()));
-    }
-    let other: bool = conn
-        .query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM projects
-                WHERE workspace_id = ?1 AND agent_id = ?2 AND id != ?3 AND archived = 0
-                  AND chat_phase IN ('waiting', 'running')
-             )",
-            params![workspace_id, agent_id, bound.project_id],
-            |row| row.get(0),
-        )
-        .map_err(sql_err)?;
-    if bound.connection_count != 0 || other {
-        return Ok(Some("这个智能体正在别的对话里".to_string()));
     }
     Ok(None)
 }
@@ -498,6 +529,18 @@ fn present(conn: &Connection, workspace_id: &str, bound: &Bound) -> Result<Proje
             messages,
             run,
             timeline,
+            queued_count: {
+                let pending: Option<String> = conn
+                    .query_row(
+                        "SELECT chat_pending_turns FROM projects WHERE id = ?1",
+                        params![bound.project_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(sql_err)?
+                    .flatten();
+                crate::chat_queue::queued_count(pending.as_deref())
+            },
         },
     })
 }
@@ -645,10 +688,8 @@ mod tests {
             .unwrap();
         store::patch_project(&db.conn, &workspace, &beta, None, Some("/tmp")).unwrap();
         set_agent(&db.conn, &workspace, &beta, Some(&coder.id)).unwrap();
-        match send(&db.conn, &workspace, &beta, "也要聊", None) {
-            Err(err) => assert_eq!(err.message, "这个智能体正在别的对话里"),
-            Ok(_) => panic!("占用中不应发送"),
-        }
+        let queued = send(&db.conn, &workspace, &beta, "也要聊", None).unwrap();
+        assert_eq!(queued.phase, "waiting");
 
         db.conn
             .execute(
@@ -733,6 +774,11 @@ mod tests {
             .unwrap();
         assert_eq!(reply, "入口在登录页");
 
+        let beta_turn = agents::claim(&mut db.conn, &auth, "machine-1").unwrap().expect("领到排队的另一场");
+        assert_eq!(beta_turn.task_id, beta);
+        assert_eq!(beta_turn.prompt, "也要聊");
+        agents::finish(&db.conn, &auth, &beta, &beta_turn.run_id, true, "另一场也回了").unwrap();
+
         send(&db.conn, &workspace, &alpha, "再看一眼", None).unwrap();
         let again = agents::claim(&mut db.conn, &auth, "machine-1").unwrap().expect("接回会话");
         assert!(again.resume);
@@ -770,5 +816,83 @@ mod tests {
         assert!(claimed.prompt.contains("帮我写提交说明"));
         assert!(claimed.skills.iter().any(|item| item.id == skill.id));
         agents::finish(&db.conn, &auth, &alpha, &claimed.run_id, true, "写好了").unwrap();
+    }
+
+    #[test]
+    fn daemon_restart_recovers_a_stuck_project_chat() {
+        let mut db = temp_db();
+        let workspace = db.workspace_id.clone();
+        let uid: String = db.conn.query_row("SELECT id FROM users LIMIT 1", [], |row| row.get(0)).unwrap();
+        let (_token, token_id) = auth::issue_daemon_token(&db.conn, &uid).unwrap();
+        let auth = DaemonAuth {
+            token_id,
+            user_id: uid,
+            workspace_id: workspace.clone(),
+        };
+        let runtimes = agents::register(
+            &db.conn,
+            &auth,
+            "machine-1",
+            "本机",
+            &[RuntimeInput { provider: "codebuddy", name: "CodeBuddy", version: "1" }],
+        )
+        .unwrap();
+        let coder = agents::create_agent(
+            &db.conn,
+            &workspace,
+            "编码",
+            &runtimes[0].id,
+            "只改这个仓库。",
+        )
+        .unwrap();
+        let alpha: String = db
+            .conn
+            .query_row("SELECT id FROM projects WHERE name = 'Alpha'", [], |row| row.get(0))
+            .unwrap();
+        store::patch_project(&db.conn, &workspace, &alpha, None, Some("/tmp")).unwrap();
+        set_agent(&db.conn, &workspace, &alpha, Some(&coder.id)).unwrap();
+        send(&db.conn, &workspace, &alpha, "帮我重新部署", None).unwrap();
+        let claimed = agents::claim(&mut db.conn, &auth, "machine-1").unwrap().expect("领到项目聊天");
+        agents::record_acp(&db.conn, &workspace, &coder.id, Some("proj-sess"), 1).unwrap();
+        send(&db.conn, &workspace, &alpha, "帮我看看当前是否有未提交的代码", None).unwrap();
+        let stuck: String = db
+            .conn
+            .query_row("SELECT chat_phase FROM projects WHERE id = ?1", params![alpha], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stuck, "running");
+        assert!(agents::claim(&mut db.conn, &auth, "machine-1").unwrap().is_none());
+
+        let interrupted = agents::recover_interrupted(&db.conn, &auth, "machine-1").unwrap();
+        assert_eq!(interrupted, 1);
+        let (phase, follow, pending, connections): (String, Option<String>, Option<String>, i64) = db
+            .conn
+            .query_row(
+                "SELECT p.chat_phase, p.chat_follow_up, p.chat_pending_turns, a.acp_connection_count
+                 FROM projects p JOIN agents a ON a.id = p.agent_id WHERE p.id = ?1",
+                params![alpha],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(phase, "waiting");
+        assert_eq!(follow.as_deref(), Some("帮我看看当前是否有未提交的代码"));
+        assert!(pending.is_none());
+        assert_eq!(connections, 0);
+        let status: String = db
+            .conn
+            .query_row("SELECT status FROM chat_runs WHERE id = ?1", params![claimed.run_id], |row| row.get(0))
+            .unwrap();
+        assert_eq!(status, "failed");
+        let reply: String = db
+            .conn
+            .query_row(
+                "SELECT content FROM chat_messages WHERE session_id = ?1 AND role = 'assistant' ORDER BY created_at DESC LIMIT 1",
+                params![session_id(&alpha)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reply, "本机进程重启，这次运行中断");
+        let next = agents::claim(&mut db.conn, &auth, "machine-1").unwrap().expect("收回后领到排队的一句");
+        assert_eq!(next.prompt, "帮我看看当前是否有未提交的代码");
+        agents::finish(&db.conn, &auth, &alpha, &next.run_id, true, "工作区是干净的").unwrap();
     }
 }

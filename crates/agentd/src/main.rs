@@ -83,6 +83,7 @@ fn cmd_login(args: impl Iterator<Item = String>) -> Result<(), String> {
         server: server.clone(),
         token,
         daemon_id,
+        max_acp: existing.as_ref().map(|row| row.acp_limit()).unwrap_or(8),
     })?;
     println!("已登录 {server}，配置写在 ~/.goosefs-agent/config.json");
     Ok(())

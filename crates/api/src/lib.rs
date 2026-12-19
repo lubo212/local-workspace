@@ -7,6 +7,7 @@ mod auth;
 mod catalog;
 mod catalog_assets;
 mod chat;
+mod chat_queue;
 mod drafts;
 mod project_chat;
 mod squad;

@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -29,9 +30,21 @@ pub fn run(config: Config) -> Result<(), String> {
     let mut heartbeat_started = false;
 
     let mut known: Vec<FoundCli> = Vec::new();
+    let mut recovered = false;
     let mut next_probe = Instant::now();
-    let mut next_claim = Instant::now();
     let device = config::device_name();
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let pool = Arc::new(crate::acp::Pool::new(
+        config.acp_limit(),
+        Box::new({
+            let server = config.server.clone();
+            let token = config.token.clone();
+            move |id, session_id, count| {
+                Client::new(server.clone(), token.clone()).record_acp(id, session_id, count)
+            }
+        }),
+        crate::acp::mixed_launcher(),
+    ));
     loop {
         if Instant::now() >= next_probe {
             let found = probe::probe();
@@ -76,91 +89,141 @@ pub fn run(config: Config) -> Result<(), String> {
             }
             next_probe = Instant::now() + Duration::from_secs(300);
         }
-        if Instant::now() >= next_claim {
+        if !recovered {
+            match client.recover(&config.daemon_id) {
+                Ok(count) => {
+                    recovered = true;
+                    if count > 0 {
+                        log(&format!("已收回中断的运行 {count}"));
+                    }
+                }
+                Err(err) => {
+                    log(&format!("收回中断运行失败: {err}"));
+                    thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+            }
+        }
+        let limit = config.acp_limit();
+        while inflight.load(Ordering::SeqCst) < limit {
             match client.claim(&config.daemon_id) {
-                Ok(Some(mut task)) => {
+                Ok(Some(task)) => {
                     log(&format!("领到任务 {}", task.task_id));
                     let cli = known
                         .iter()
                         .find(|item| item.provider == task.provider)
                         .map(|item| item.path.clone());
-                    let dir = if task.kind == "project" {
-                        std::path::PathBuf::from(task.work_path.trim())
-                    } else if task.kind == "squad" {
-                        config::work_root()?.join(runner::squad_session_dir(&task.squad_id, &task.agent_id))
-                    } else {
-                        config::work_root()?.join(runner::work_dir_name(&task.kind, &task.task_id))
-                    };
-                    let share_dir = if task.kind == "squad" {
-                        Some(config::work_root()?.join(runner::squad_share_dir(&task.squad_id)))
-                    } else {
-                        None
-                    };
-                    if let Some(share_dir) = share_dir.as_ref() {
-                        if let Err(err) = runner::sync_share(share_dir, &task.share_files) {
-                            let _ = client.finish(&task.task_id, &task.run_id, false, &err);
-                            next_claim = Instant::now() + Duration::from_secs(5);
-                            continue;
-                        }
-                        task.prompt.push_str(&format!(
-                            "\n\n共享资源区：{}\n只能读已有文件，只能新增文件，不能改已写入的内容。",
-                            share_dir.display()
-                        ));
-                    }
-                    let prepared = if task.kind == "project" {
-                        if !dir.is_dir() {
-                            Err("工作路径不存在".to_string())
-                        } else {
-                            crate::mounts::materialize(&client, &task, &dir)
-                        }
-                    } else {
-                        match fs::create_dir_all(&dir) {
-                            Ok(()) => crate::mounts::materialize(&client, &task, &dir),
-                            Err(err) => Err(format!("准备工作目录失败: {err}")),
-                        }
-                    };
-                    let (ok, summary) = match prepared {
-                        Ok(staged) => {
-                            let outcome = if uses_project_acp(&task) || uses_chat_acp(&task) {
-                                run_chat(&config, &client, &task, &dir, &staged)
-                            } else {
-                                runner::execute_in(&task, cli.as_deref(), &dir, &staged)
-                            };
-                            drop(staged);
-                            outcome
-                        }
-                        Err(err) => (false, err),
-                    };
-                    let mut added = Vec::new();
-                    if let Some(share_dir) = share_dir.as_ref() {
-                        let _ = runner::sync_share(share_dir, &task.share_files);
-                        added = runner::collect_new_share(share_dir, &task.share_files).unwrap_or_default();
-                    }
-                    if let Err(err) = client.finish_with_share(&task.task_id, &task.run_id, ok, &summary, &added) {
-                        log(&format!("回写结果失败: {err}"));
-                    } else {
-                        log(if ok { "任务完成" } else { "任务失败" });
-                    }
+                    inflight.fetch_add(1, Ordering::SeqCst);
+                    let worker_config = config.clone();
+                    let worker_pool = Arc::clone(&pool);
+                    let worker_inflight = Arc::clone(&inflight);
+                    thread::spawn(move || {
+                        run_claimed(&worker_config, &worker_pool, task, cli);
+                        worker_inflight.fetch_sub(1, Ordering::SeqCst);
+                    });
                 }
-                Ok(None) => {}
-                Err(err) => log(&format!("认领失败: {err}")),
+                Ok(None) => break,
+                Err(err) => {
+                    log(&format!("认领失败: {err}"));
+                    break;
+                }
             }
-            next_claim = Instant::now() + Duration::from_secs(5);
         }
         thread::sleep(Duration::from_secs(1));
     }
 }
 
-fn uses_project_acp(task: &crate::api::ClaimedTask) -> bool {
-    task.kind == "project" && matches!(task.provider.as_str(), "codebuddy" | "grok")
+fn uses_acp(task: &crate::api::ClaimedTask) -> bool {
+    matches!(task.kind.as_str(), "chat" | "draft" | "project" | "squad")
+        && matches!(task.provider.as_str(), "codebuddy" | "grok")
 }
 
-fn uses_chat_acp(task: &crate::api::ClaimedTask) -> bool {
-    matches!(task.kind.as_str(), "chat" | "draft") && task.provider == "codebuddy"
+fn run_claimed(
+    config: &Config,
+    pool: &crate::acp::Pool,
+    mut task: crate::api::ClaimedTask,
+    cli: Option<std::path::PathBuf>,
+) {
+    let client = Client::new(config.server.clone(), config.token.clone());
+    let dir = if task.kind == "project" {
+        std::path::PathBuf::from(task.work_path.trim())
+    } else if task.kind == "squad" {
+        match config::work_root() {
+            Ok(root) => root.join(runner::squad_session_dir(&task.squad_id, &task.agent_id)),
+            Err(err) => {
+                let _ = client.finish(&task.task_id, &task.run_id, false, &err);
+                return;
+            }
+        }
+    } else {
+        match config::work_root() {
+            Ok(root) => root.join(runner::work_dir_name(&task.kind, &task.task_id)),
+            Err(err) => {
+                let _ = client.finish(&task.task_id, &task.run_id, false, &err);
+                return;
+            }
+        }
+    };
+    let share_dir = if task.kind == "squad" {
+        match config::work_root() {
+            Ok(root) => Some(root.join(runner::squad_share_dir(&task.squad_id))),
+            Err(err) => {
+                let _ = client.finish(&task.task_id, &task.run_id, false, &err);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(share_dir) = share_dir.as_ref() {
+        if let Err(err) = runner::sync_share(share_dir, &task.share_files) {
+            let _ = client.finish(&task.task_id, &task.run_id, false, &err);
+            return;
+        }
+        task.prompt.push_str(&format!(
+            "\n\n共享资源区：{}\n只能读已有文件，只能新增文件，不能改已写入的内容。",
+            share_dir.display()
+        ));
+    }
+    let prepared = if task.kind == "project" {
+        if !dir.is_dir() {
+            Err("工作路径不存在".to_string())
+        } else {
+            crate::mounts::materialize(&client, &task, &dir)
+        }
+    } else {
+        match fs::create_dir_all(&dir) {
+            Ok(()) => crate::mounts::materialize(&client, &task, &dir),
+            Err(err) => Err(format!("准备工作目录失败: {err}")),
+        }
+    };
+    let (ok, summary) = match prepared {
+        Ok(staged) => {
+            let outcome = if uses_acp(&task) {
+                run_chat(config, pool, &client, &task, &dir, &staged)
+            } else {
+                runner::execute_in(&task, cli.as_deref(), &dir, &staged)
+            };
+            drop(staged);
+            outcome
+        }
+        Err(err) => (false, err),
+    };
+    let mut added = Vec::new();
+    if let Some(share_dir) = share_dir.as_ref() {
+        let _ = runner::sync_share(share_dir, &task.share_files);
+        added = runner::collect_new_share(share_dir, &task.share_files).unwrap_or_default();
+    }
+    if let Err(err) = client.finish_with_share(&task.task_id, &task.run_id, ok, &summary, &added) {
+        log(&format!("回写结果失败: {err}"));
+    } else {
+        log(if ok { "任务完成" } else { "任务失败" });
+    }
 }
 
 fn run_chat(
     config: &Config,
+    pool: &crate::acp::Pool,
     client: &Client,
     task: &crate::api::ClaimedTask,
     dir: &std::path::Path,
@@ -198,10 +261,9 @@ fn run_chat(
     let prompt = match task.kind.as_str() {
         "draft" => draft_prompt(&task.agent_description, &task.prompt, workbench_mcp, &paths),
         "project" => project_prompt(&task.agent_description, &task.prompt),
+        "squad" => squad_prompt(&task.agent_description, &task.prompt),
         _ => chat_prompt(&task.agent_description, &task.prompt, workbench_mcp, &paths),
     };
-    let server = config.server.clone();
-    let token = config.token.clone();
     let run_id = task.run_id.clone();
     let mut seq = 0_i64;
     let session = if task.resume {
@@ -209,21 +271,15 @@ fn run_chat(
     } else {
         None
     };
-    match crate::acp::run_chat_turn(
+    match crate::acp::run_chat_turn_on_pool(
+        pool,
         &task.agent_id,
-        &dir,
+        &task.provider,
+        dir,
         session,
         &prompt,
         &images,
         &attach,
-        Box::new({
-            let server = server.clone();
-            let token = token.clone();
-            move |id, session_id, count| {
-                Client::new(server.clone(), token.clone()).record_acp(id, session_id, count)
-            }
-        }),
-        crate::acp::launcher(&task.provider),
         |update| {
             seq += 1;
             let event = chat_event(seq, update);
@@ -237,17 +293,17 @@ fn run_chat(
     }
 }
 
-const CHAT_TOOL_HINT: &str = r#"需要录入、纠正、归类或分派工作项时，本轮先调用 work_item_context 获取实时定义。不传参数获取项目列表，随后用 projectId 查该项目的主题（模块）、标签和可指派智能体。以当前结果为准，把描述和场景作为归类资料。明确指定优先，其次按描述匹配。仅追问有歧义的字段，在归属明确前先不写入。只有用户明确要求分派时才写 agentId；录入本身不代表分派或执行。
+const CHAT_TOOL_HINT: &str = r#"需要录入、纠正或归类工作项时，本轮先调用 work_item_context 获取实时定义。不传参数获取项目列表，随后用 projectId 查该项目的主题（模块）和标签。以当前结果为准，把描述和场景作为归类资料。明确指定优先，其次按描述匹配。仅追问有歧义的字段，在归属明确前先不写入。工作项不指派智能体。
 
 使用同一 MCP 服务的 call 工具写入，路径均以 /api/v1 开头：
-- 新建：POST /projects/{projectId}/tasks，正文含 title、显式 themeId 和 labelIds，按需附 descriptionMd 和 agentId。默认主题也使用查询所得 ID。
-- 查已有工作项：GET /tasks?project_id={projectId}&title={URL 编码的标题或片段}。纠正前确认匹配的是用户所指的原记录，有多个候选先问。用 PATCH /tasks/{taskId} 更新 labelIds 或 agentId；改主题用 POST /tasks/{taskId}/move，正文含 themeId。调整标签保留其他关联。
-- 用户要求长期沿用某个归类规则时，先展示要更新的对象和具体描述，等用户确认后才用 PATCH 保存。项目用 /projects/{id} 的 description，主题用 /themes/{id} 的 description 或 scenarios，标签用 /labels/{id} 的 description，智能体用 /agents/{id} 的 description。单次纠正只更新工作项。
-- 写入后根据工具返回的真实结果回复项目、主题、标签及指派。遇到失败报告实际已保存的记录和失败项。不要输出令牌。
+- 新建：POST /projects/{projectId}/tasks，正文含 title、显式 themeId 和 labelIds，按需附 descriptionMd。默认主题也使用查询所得 ID。
+- 查已有工作项：GET /tasks?project_id={projectId}&title={URL 编码的标题或片段}。纠正前确认匹配的是用户所指的原记录，有多个候选先问。用 PATCH /tasks/{taskId} 更新 labelIds；改主题用 POST /tasks/{taskId}/move，正文含 themeId。调整标签保留其他关联。
+- 用户要求长期沿用某个归类规则时，先展示要更新的对象和具体描述，等用户确认后才用 PATCH 保存。项目用 /projects/{id} 的 description，主题用 /themes/{id} 的 description 或 scenarios，标签用 /labels/{id} 的 description。单次纠正只更新工作项。
+- 写入后根据工具返回的真实结果回复项目、主题和标签。遇到失败报告实际已保存的记录和失败项。不要输出令牌。
 简单需求直接用上面的新建接口录入正式工作项。不要自行创建工作项草稿。只有用户点名 bollu-requirement-create 时，才按该技能创建一张工作项草稿：POST /drafts，正文含 projectId 和 title，按需附 descriptionMd，然后只回复卡片标题。"#;
 
 const DRAFT_TOOL_HINT: &str = r#"只定义用户消息里给出的那一张工作项草稿。用 call 修改，路径以 /api/v1 开头：
-- PATCH /drafts/{草稿 id} 可改 title、descriptionMd、themeId、columnKey、priority、startAt、dueAt、agentId。themeId 用 work_item_context 里已有主题的 id。
+- PATCH /drafts/{草稿 id} 可改 title、descriptionMd、themeId、columnKey、priority、startAt、dueAt。themeId 用 work_item_context 里已有主题的 id。
 - POST /drafts/{草稿 id}/items 新建子项，正文含 title。
 - PATCH /drafts/{草稿 id}/items/{itemId} 改子项。
 - PUT /drafts/{草稿 id}/items/{itemId}/labels 正文含 labelIds。标签只能用已有 id，没有就问，不要新建。
@@ -315,6 +371,19 @@ fn project_prompt(description: &str, user_text: &str) -> String {
         parts.push(duty.to_string());
     }
     parts.push("当前目录是这个项目的工作路径。".to_string());
+    let body = user_text.trim();
+    if !body.is_empty() {
+        parts.push(body.to_string());
+    }
+    parts.join("\n\n")
+}
+
+fn squad_prompt(description: &str, user_text: &str) -> String {
+    let mut parts = Vec::new();
+    let duty = description.trim();
+    if !duty.is_empty() {
+        parts.push(duty.to_string());
+    }
     let body = user_text.trim();
     if !body.is_empty() {
         parts.push(body.to_string());

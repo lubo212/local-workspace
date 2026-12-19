@@ -121,9 +121,6 @@ export default function DraftPage() {
             <button type="button" onClick={() => setHideRuntime(true)}>知道了</button>
           </div>
         ) : null}
-        {detail?.inputLocked && detail.draft.phase === "idle" ? (
-          <p className="draft-lock-note">等这一路定义结束再发送</p>
-        ) : null}
         {detail ? (
           <QaThread
             chat={detail.chat}
@@ -136,7 +133,7 @@ export default function DraftPage() {
             onSkillChange={() => undefined}
             onSend={send}
             busy={busy}
-            unavailable={!detail.runtimeReady || detail.inputLocked}
+            unavailable={!detail.runtimeReady}
           />
         ) : (
           <p className="chat-loading" role="status">加载草稿…</p>
@@ -246,12 +243,6 @@ function ParentEditor({
           void save({ dueAt: event.target.value });
         }} />
       </Field>
-      <Field label="计划指派">
-        <select value={draft.agentId ?? ""} disabled={disabled} onChange={(event) => void save({ agentId: event.target.value })}>
-          <option value="">未指派</option>
-          {detail.agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
-        </select>
-      </Field>
       <div className="draft-items">
         <div className="draft-field-label">子项</div>
         {detail.items.length === 0 ? <p className="draft-strip-empty">还没有子项</p> : null}
@@ -334,12 +325,6 @@ function ItemEditor({
           setDueAt(event.target.value);
           void save({ dueAt: event.target.value });
         }} />
-      </Field>
-      <Field label="计划指派">
-        <select value={item.agentId ?? ""} disabled={disabled} onChange={(event) => void save({ agentId: event.target.value })}>
-          <option value="">未指派</option>
-          {detail.agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
-        </select>
       </Field>
       <button type="button" className="draft-item-add" disabled={disabled} onClick={() => {
         if (!window.confirm(`删除子项「${item.title}」？`)) return;

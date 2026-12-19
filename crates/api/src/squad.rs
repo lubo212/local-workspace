@@ -139,6 +139,7 @@ struct AgentRow {
     name: String,
     description: String,
     archived: bool,
+    pm_schedulable: bool,
 }
 
 fn sql_err(err: rusqlite::Error) -> Fail {
@@ -171,7 +172,7 @@ fn reserved_name(name: &str) -> bool {
 fn load_agent(conn: &Connection, workspace_id: &str, agent_id: &str) -> Result<AgentRow, Fail> {
     let row = conn
         .query_row(
-            "SELECT id, name, description, archived FROM agents WHERE id = ?1 AND workspace_id = ?2",
+            "SELECT id, name, description, archived, pm_schedulable FROM agents WHERE id = ?1 AND workspace_id = ?2",
             params![agent_id, workspace_id],
             |row| {
                 Ok(AgentRow {
@@ -179,6 +180,7 @@ fn load_agent(conn: &Connection, workspace_id: &str, agent_id: &str) -> Result<A
                     name: row.get(1)?,
                     description: row.get(2)?,
                     archived: row.get::<_, i64>(3)? != 0,
+                    pm_schedulable: row.get::<_, i64>(4)? != 0,
                 })
             },
         )
@@ -200,6 +202,14 @@ fn usable_agent(conn: &Connection, workspace_id: &str, agent_id: &str) -> Result
         return Err(Fail::bad(RESERVED_MESSAGE));
     }
     Ok(agent)
+}
+
+fn require_schedulable(agent: &AgentRow) -> Result<(), Fail> {
+    if agent.pm_schedulable {
+        Ok(())
+    } else {
+        Err(Fail::bad(format!("「{}」不允许 PM 调度", agent.name)))
+    }
 }
 
 fn squad_exists(conn: &Connection, workspace_id: &str, squad_id: &str) -> Result<(), Fail> {
@@ -325,13 +335,51 @@ fn squad_session(conn: &Connection, squad_id: &str, agent_id: &str) -> Result<(S
     if let Some(session_id) = existing.filter(|value| !value.trim().is_empty()) {
         return Ok((session_id, true));
     }
-    let session_id = new_id();
+    Ok((String::new(), false))
+}
+
+pub(crate) fn remember_running(
+    conn: &Connection,
+    workspace_id: &str,
+    agent_id: &str,
+    session_id: Option<&str>,
+    connection_count: i64,
+) -> Result<bool, Fail> {
+    let squad_id: Option<String> = conn
+        .query_row(
+            "SELECT r.squad_id
+             FROM squad_turns turn
+             JOIN squad_runs r ON r.id = turn.run_id
+             JOIN squads s ON s.id = r.squad_id
+             WHERE turn.agent_id = ?1
+               AND turn.status = 'running'
+               AND turn.finished_at IS NULL
+               AND s.workspace_id = ?2
+             LIMIT 1",
+            params![agent_id, workspace_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let Some(squad_id) = squad_id else {
+        return Ok(false);
+    };
+    if let Some(session_id) = session_id.map(str::trim).filter(|value| !value.is_empty()) {
+        conn.execute(
+            "INSERT INTO squad_sessions (squad_id, agent_id, session_id, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(squad_id, agent_id) DO UPDATE SET session_id = excluded.session_id",
+            params![squad_id, agent_id, session_id, now_iso()],
+        )
+        .map_err(sql_err)?;
+    }
     conn.execute(
-        "INSERT INTO squad_sessions (squad_id, agent_id, session_id, created_at) VALUES (?1, ?2, ?3, ?4)",
-        params![squad_id, agent_id, session_id, now_iso()],
+        "UPDATE agents SET acp_connection_count = ?1, updated_at = ?2
+         WHERE id = ?3 AND workspace_id = ?4",
+        params![connection_count, now_iso(), agent_id, workspace_id],
     )
     .map_err(sql_err)?;
-    Ok((session_id, false))
+    Ok(true)
 }
 
 fn append_share(
@@ -437,6 +485,7 @@ fn normalize_members(conn: &Connection, workspace_id: &str, members: &[MemberInp
     let mut out = Vec::new();
     for member in members {
         let agent = usable_agent(conn, workspace_id, &member.agent_id)?;
+        require_schedulable(&agent)?;
         if seen.iter().any(|id: &String| id == &agent.id) {
             return Err(Fail::bad("成员重复了"));
         }
@@ -556,6 +605,7 @@ pub fn add_member(
 ) -> Result<SquadDto, Fail> {
     squad_exists(conn, workspace_id, squad_id)?;
     let agent = usable_agent(conn, workspace_id, agent_id)?;
+    require_schedulable(&agent)?;
     let role = optional_text(role, 80, "角色不能超过 80 字")?;
     let exists: bool = conn
         .query_row(
@@ -992,8 +1042,13 @@ fn pm_prompt(conn: &Connection, workspace_id: &str, squad_id: &str, run_id: &str
         } else {
             agent.description.trim().to_string()
         };
+        let schedule = if agent.pm_schedulable {
+            ""
+        } else {
+            " 不可调度"
+        };
         text.push_str(&format!(
-            "- {}{role} 职责：{duty} 技能：{}\n",
+            "- {}{role} 职责：{duty} 技能：{}{schedule}\n",
             member.name,
             skill_names(conn, workspace_id, &member.agent_id)
         ));
@@ -1086,6 +1141,7 @@ fn available_agents(
                AND a.id != ?2
                AND a.name != ?3
                AND a.name != ?4
+               AND a.pm_schedulable = 1
                AND NOT EXISTS (
                  SELECT 1 FROM squad_members m WHERE m.squad_id = ?5 AND m.agent_id = a.id
                )
@@ -1234,10 +1290,15 @@ fn claim_member(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result
                AND s.archived = 0
                AND t.status = 'assigned'
                AND a.archived = 0
+               AND a.acp_connection_count = 0
                AND rt.daemon_id = ?2
                AND NOT EXISTS (
                  SELECT 1 FROM squad_turns turn
                  WHERE turn.agent_id = a.id AND turn.status = 'running' AND turn.finished_at IS NULL
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM chat_runs cr
+                 WHERE cr.agent_id = a.id AND cr.status = 'running' AND cr.finished_at IS NULL
                )
              ORDER BY t.updated_at ASC, t.created_at ASC
              LIMIT 1",
@@ -1332,10 +1393,15 @@ fn claim_pm(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result<Opt
                AND s.archived = 0
                AND s.pm_needed = 1
                AND a.archived = 0
+               AND a.acp_connection_count = 0
                AND rt.daemon_id = ?2
                AND NOT EXISTS (
                  SELECT 1 FROM squad_turns turn
                  WHERE turn.agent_id = a.id AND turn.status = 'running' AND turn.finished_at IS NULL
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM chat_runs cr
+                 WHERE cr.agent_id = a.id AND cr.status = 'running' AND cr.finished_at IS NULL
                )
              ORDER BY r.updated_at ASC, r.created_at ASC
              LIMIT 1",
@@ -1622,11 +1688,29 @@ fn write_chat(conn: &Connection, squad_id: &str, role: &str, body: &str, now: &s
 }
 
 fn set_chat_idle(conn: &Connection, squad_id: &str, now: &str) -> Result<(), Fail> {
-    conn.execute(
-        "UPDATE squads SET chat_phase = 'idle', chat_follow_up = NULL, updated_at = ?1 WHERE id = ?2",
-        params![now, squad_id],
-    )
-    .map_err(sql_err)?;
+    let pending: Option<String> = conn
+        .query_row(
+            "SELECT chat_pending_turns FROM squads WHERE id = ?1",
+            params![squad_id],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    let (next, rest) = crate::chat_queue::pop(pending.as_deref());
+    if let Some(turn) = next {
+        conn.execute(
+            "UPDATE squads
+             SET chat_phase = 'waiting', chat_follow_up = ?1, chat_pending_turns = ?2, pm_needed = 1, updated_at = ?3
+             WHERE id = ?4",
+            params![turn.text, rest, now, squad_id],
+        )
+        .map_err(sql_err)?;
+    } else {
+        conn.execute(
+            "UPDATE squads SET chat_phase = 'idle', chat_follow_up = NULL, chat_pending_turns = NULL, updated_at = ?1 WHERE id = ?2",
+            params![now, squad_id],
+        )
+        .map_err(sql_err)?;
+    }
     Ok(())
 }
 
@@ -1957,7 +2041,7 @@ fn flush_dispatch(open: Option<OpenDispatch>, actions: &mut Vec<Action>) -> Resu
 fn agents_named(conn: &Connection, workspace_id: &str, name: &str) -> Result<Vec<AgentRow>, Fail> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, name, description, archived FROM agents WHERE workspace_id = ?1 AND name = ?2",
+            "SELECT id, name, description, archived, pm_schedulable FROM agents WHERE workspace_id = ?1 AND name = ?2",
         )
         .map_err(sql_err)?;
     let rows = stmt
@@ -1967,6 +2051,7 @@ fn agents_named(conn: &Connection, workspace_id: &str, name: &str) -> Result<Vec
                 name: row.get(1)?,
                 description: row.get(2)?,
                 archived: row.get::<_, i64>(3)? != 0,
+                pm_schedulable: row.get::<_, i64>(4)? != 0,
             })
         })
         .map_err(sql_err)?
@@ -2003,6 +2088,9 @@ fn interpret(conn: &Connection, workspace_id: &str, run_id: &str, summary: &str)
                     Ok(agent) => agent,
                     Err(err) => return Ok(Protocol::Rejected(err.message)),
                 };
+                if let Err(err) = require_schedulable(&agent) {
+                    return Ok(Protocol::Rejected(err.message));
+                }
                 if members.iter().any(|item| item.agent_id == agent.id) {
                     return Ok(Protocol::Rejected(format!("「{name}」已经是成员")));
                 }
@@ -2087,6 +2175,13 @@ fn interpret(conn: &Connection, workspace_id: &str, run_id: &str, summary: &str)
                 }
                 if person.agent_id == squad.pm_agent_id {
                     return Ok(Protocol::Rejected("不能把实现任务派给 PM".to_string()));
+                }
+                let assignee = match load_agent(conn, workspace_id, &person.agent_id) {
+                    Ok(agent) => agent,
+                    Err(err) => return Ok(Protocol::Rejected(err.message)),
+                };
+                if let Err(err) = require_schedulable(&assignee) {
+                    return Ok(Protocol::Rejected(err.message));
                 }
                 task.status = "assigned".to_string();
                 task.assignee_agent_id = Some(person.agent_id.clone());
@@ -2292,11 +2387,35 @@ pub fn chat_send(
     let now = now_iso();
     write_chat(conn, squad_id, "user", content, &now)?;
     ensure_open_run(conn, workspace_id, squad_id)?;
-    conn.execute(
-        "UPDATE squads SET chat_phase = 'waiting', chat_follow_up = ?1, pm_needed = 1, updated_at = ?2 WHERE id = ?3",
-        params![content, now, squad_id],
-    )
-    .map_err(sql_err)?;
+    let phase = chat_phase(conn, squad_id)?;
+    if phase == "idle" {
+        conn.execute(
+            "UPDATE squads SET chat_phase = 'waiting', chat_follow_up = ?1, pm_needed = 1, updated_at = ?2 WHERE id = ?3",
+            params![content, now, squad_id],
+        )
+        .map_err(sql_err)?;
+    } else {
+        let pending: Option<String> = conn
+            .query_row(
+                "SELECT chat_pending_turns FROM squads WHERE id = ?1",
+                params![squad_id],
+                |row| row.get(0),
+            )
+            .map_err(sql_err)?;
+        let queued = crate::chat_queue::push(
+            pending.as_deref(),
+            crate::chat_queue::PendingTurn {
+                text: content.to_string(),
+                skill_id: None,
+                message_id: None,
+            },
+        );
+        conn.execute(
+            "UPDATE squads SET chat_pending_turns = ?1, pm_needed = 1, updated_at = ?2 WHERE id = ?3",
+            params![queued, now, squad_id],
+        )
+        .map_err(sql_err)?;
+    }
     let squad = squad_dto(conn, workspace_id, squad_id)?;
     present_chat(conn, workspace_id, &squad)
 }
@@ -2337,9 +2456,6 @@ fn chat_block(conn: &Connection, workspace_id: &str, squad: &SquadDto) -> Result
     };
     if runtime.status != "online" {
         return Ok(Some("运行时不在线".to_string()));
-    }
-    if chat_phase(conn, &squad.id)? != "idle" {
-        return Ok(Some("请等上一轮回复结束".to_string()));
     }
     Ok(None)
 }
@@ -2408,6 +2524,18 @@ fn present_chat(conn: &Connection, workspace_id: &str, squad: &SquadDto) -> Resu
             messages,
             run: None,
             timeline: None,
+            queued_count: {
+                let pending: Option<String> = conn
+                    .query_row(
+                        "SELECT chat_pending_turns FROM squads WHERE id = ?1",
+                        params![squad.id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(sql_err)?
+                    .flatten();
+                crate::chat_queue::queued_count(pending.as_deref())
+            },
         },
     })
 }
@@ -2598,7 +2726,7 @@ mod tests {
         assert!(member.prompt.contains("不要自行改派"));
         assert_eq!(member.squad_id, squad.id);
         assert!(member.share_files.iter().any(|file| file.path == "说明.md"));
-        assert!(!member.session_id.is_empty());
+        assert!(member.session_id.is_empty());
         assert!(agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().is_none());
         agents::finish(&bench.db.conn, &bench.auth, &member.task_id, &member.run_id, true, "超时已补上").unwrap();
         let again = agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().unwrap();
@@ -2688,7 +2816,7 @@ mod tests {
     }
 
     #[test]
-    fn board_claim_is_unchanged_when_the_squad_is_standing_by() {
+    fn board_work_is_not_claimed_when_the_squad_is_standing_by() {
         let mut bench = bench();
         let squad = squad_with_member(&bench);
         launch(&bench.db.conn, &bench.db.workspace_id, &squad.id, &[]).unwrap();
@@ -2729,10 +2857,18 @@ mod tests {
             },
         )
         .unwrap();
-        let claimed = agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().unwrap();
-        assert_eq!(claimed.kind, "board");
-        assert_eq!(claimed.task_id, task.id);
-        assert_eq!(claimed.title, "看板上的事");
+        assert!(task.agent_id.is_none());
+        assert!(agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().is_none());
+        let column: String = bench
+            .db
+            .conn
+            .query_row(
+                "SELECT c.key FROM tasks t JOIN board_columns c ON c.id = t.column_id WHERE t.id = ?1",
+                params![task.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(column, "todo");
     }
 
     #[test]
@@ -2750,6 +2886,8 @@ mod tests {
         )
         .unwrap();
         let pm = agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().unwrap();
+        agents::record_acp(&bench.db.conn, &bench.db.workspace_id, &bench.pm_id, Some("pm-sess"), 1).unwrap();
+        agents::record_acp(&bench.db.conn, &bench.db.workspace_id, &bench.pm_id, Some("pm-sess"), 0).unwrap();
         agents::finish(
             &bench.db.conn,
             &bench.auth,
@@ -2773,6 +2911,22 @@ mod tests {
         )
         .unwrap();
         let member = agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().unwrap();
+        agents::record_acp(
+            &bench.db.conn,
+            &bench.db.workspace_id,
+            &bench.member_id,
+            Some("member-sess"),
+            1,
+        )
+        .unwrap();
+        agents::record_acp(
+            &bench.db.conn,
+            &bench.db.workspace_id,
+            &bench.member_id,
+            Some("member-sess"),
+            0,
+        )
+        .unwrap();
         agents::finish(
             &bench.db.conn,
             &bench.auth,
@@ -2832,7 +2986,18 @@ mod tests {
         )
         .unwrap();
         let pm = agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().unwrap();
-        let first_session = pm.session_id.clone();
+        assert!(pm.session_id.is_empty());
+        assert!(!pm.resume);
+        agents::record_acp(
+            &bench.db.conn,
+            &bench.db.workspace_id,
+            &bench.pm_id,
+            Some("squad-pm-1"),
+            1,
+        )
+        .unwrap();
+        agents::record_acp(&bench.db.conn, &bench.db.workspace_id, &bench.pm_id, Some("squad-pm-1"), 0).unwrap();
+        let first_session = "squad-pm-1".to_string();
         agents::finish(
             &bench.db.conn,
             &bench.auth,
@@ -2843,7 +3008,24 @@ mod tests {
         )
         .unwrap();
         let member = agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().unwrap();
-        let member_session = member.session_id.clone();
+        assert!(member.session_id.is_empty());
+        agents::record_acp(
+            &bench.db.conn,
+            &bench.db.workspace_id,
+            &bench.member_id,
+            Some("squad-member-1"),
+            1,
+        )
+        .unwrap();
+        agents::record_acp(
+            &bench.db.conn,
+            &bench.db.workspace_id,
+            &bench.member_id,
+            Some("squad-member-1"),
+            0,
+        )
+        .unwrap();
+        let member_session = "squad-member-1".to_string();
         agents::finish_with_share(
             &bench.db.conn,
             &bench.auth,
@@ -2900,7 +3082,7 @@ mod tests {
         .unwrap();
         let other_pm = agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().unwrap();
         assert_eq!(other_pm.squad_id, second.id);
-        assert_ne!(other_pm.session_id, first_session);
+        assert!(other_pm.session_id.is_empty());
         assert!(!other_pm.resume);
         let _ = other;
         let _ = member_session;
@@ -2917,11 +3099,11 @@ mod tests {
             .expect("builtin pm");
         assert!(pm.runtime_id.is_empty());
         assert_eq!(pm.description, PM_AGENT_DESCRIPTION);
-        match agents::patch_agent(&db.conn, workspace, &pm.id, Some("别的名字"), None, None, None) {
+        match agents::patch_agent(&db.conn, workspace, &pm.id, Some("别的名字"), None, None, None, None) {
             Err(err) => assert!(err.message.contains("名字不能改")),
             Ok(_) => panic!("改名应被拒绝"),
         }
-        match agents::patch_agent(&db.conn, workspace, &pm.id, None, None, Some(true), None) {
+        match agents::patch_agent(&db.conn, workspace, &pm.id, None, None, Some(true), None, None) {
             Err(err) => assert!(err.message.contains("不能删除")),
             Ok(_) => panic!("删除应被拒绝"),
         }
@@ -2933,6 +3115,7 @@ mod tests {
             None,
             None,
             Some("只调度，并写清验收标准。"),
+            None,
         )
         .unwrap();
         assert_eq!(updated.description, "只调度，并写清验收标准。");
@@ -3029,6 +3212,9 @@ mod tests {
             },
         )
         .unwrap();
+        assert!(task.squad_id.is_none());
+        set_task_squad(&bench.db.conn, &task.id, Some(&squad.id)).unwrap();
+        let task = store::get_task(&bench.db.conn, &task.id).unwrap().unwrap();
         assert_eq!(task.squad_id.as_deref(), Some(squad.id.as_str()));
         let pm = agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().unwrap();
         assert_eq!(pm.agent_id, bench.pm_id);
@@ -3069,5 +3255,245 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn squad_chat_queues_while_the_pm_is_busy() {
+        let mut bench = bench();
+        let squad = create_squad(
+            &bench.db.conn,
+            &bench.db.workspace_id,
+            "排队小队",
+            "口头交代",
+            &bench.pm_id,
+            &[],
+        )
+        .unwrap();
+        chat_send(&bench.db.conn, &bench.db.workspace_id, &squad.id, "第一句").unwrap();
+        let queued = chat_send(&bench.db.conn, &bench.db.workspace_id, &squad.id, "第二句").unwrap();
+        assert_eq!(queued.chat.queued_count, 1);
+        assert!(!queued.input_locked);
+        let first = agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().unwrap();
+        assert!(first.prompt.contains("第一句"));
+        let during = chat_send(&bench.db.conn, &bench.db.workspace_id, &squad.id, "第三句").unwrap();
+        assert_eq!(during.chat.queued_count, 2);
+        agents::finish(&bench.db.conn, &bench.auth, &first.task_id, &first.run_id, true, "先回第一句").unwrap();
+        let second = agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().unwrap();
+        assert!(second.prompt.contains("第二句"));
+        agents::finish(&bench.db.conn, &bench.auth, &second.task_id, &second.run_id, true, "再回第二句").unwrap();
+        let third = agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().unwrap();
+        assert!(third.prompt.contains("第三句"));
+    }
+
+    #[test]
+    fn busy_member_still_receives_work_and_other_members_run_in_parallel() {
+        let mut bench = bench();
+        let runtime_id: String = bench
+            .db
+            .conn
+            .query_row(
+                "SELECT runtime_id FROM agents WHERE id = ?1",
+                params![bench.member_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let other = agents::create_agent(&bench.db.conn, &bench.db.workspace_id, "阿北", &runtime_id, "写测试")
+            .unwrap();
+        let squad = create_squad(
+            &bench.db.conn,
+            &bench.db.workspace_id,
+            "并行小队",
+            "两个人",
+            &bench.pm_id,
+            &[
+                MemberInput {
+                    agent_id: bench.member_id.clone(),
+                    role: "改后端".to_string(),
+                },
+                MemberInput {
+                    agent_id: other.id.clone(),
+                    role: "写测试".to_string(),
+                },
+            ],
+        )
+        .unwrap();
+        let run = launch(
+            &bench.db.conn,
+            &bench.db.workspace_id,
+            &squad.id,
+            &[
+                TaskInput {
+                    title: "修接口".to_string(),
+                    description: String::new(),
+                },
+                TaskInput {
+                    title: "补测试".to_string(),
+                    description: String::new(),
+                },
+                TaskInput {
+                    title: "再改一处".to_string(),
+                    description: String::new(),
+                },
+            ],
+        )
+        .unwrap();
+        let pm = agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().unwrap();
+        agents::finish(
+            &bench.db.conn,
+            &bench.auth,
+            &pm.task_id,
+            &pm.run_id,
+            true,
+            "派给：阿宁\n任务：修接口\n背景：接口超时\n安排：先补超时\n派给：阿北\n任务：补测试\n背景：接口要测\n安排：补用例\n派给：阿宁\n任务：再改一处\n背景：还有一处\n安排：顺手改",
+        )
+        .unwrap();
+        let after = get_run(&bench.db.conn, &bench.db.workspace_id, &run.id).unwrap();
+        assert_eq!(
+            after.tasks.iter().filter(|task| task.status == "assigned").count(),
+            3
+        );
+        let first = agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().unwrap();
+        assert_eq!(first.kind, "squad");
+        let second = agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().unwrap();
+        assert_eq!(second.kind, "squad");
+        assert_ne!(first.agent_id, second.agent_id);
+        assert!(agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().is_none());
+        let busy_agent = first.agent_id.clone();
+        agents::finish(&bench.db.conn, &bench.auth, &first.task_id, &first.run_id, true, "先做完一件").unwrap();
+        let next = agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().unwrap();
+        assert_eq!(next.agent_id, busy_agent);
+        agents::record_acp(
+            &bench.db.conn,
+            &bench.db.workspace_id,
+            &next.agent_id,
+            Some("member-sess"),
+            1,
+        )
+        .unwrap();
+        let stored: String = bench
+            .db
+            .conn
+            .query_row(
+                "SELECT session_id FROM squad_sessions WHERE squad_id = ?1 AND agent_id = ?2",
+                params![squad.id, next.agent_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "member-sess");
+        let agent_session: Option<String> = bench
+            .db
+            .conn
+            .query_row(
+                "SELECT acp_session_id FROM agents WHERE id = ?1",
+                params![next.agent_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(agent_session.unwrap_or_default().is_empty());
+    }
+
+    #[test]
+    fn unschedulable_agent_cannot_be_recruited_or_dispatched() {
+        let mut bench = bench();
+        agents::patch_agent(
+            &bench.db.conn,
+            &bench.db.workspace_id,
+            &bench.member_id,
+            None,
+            None,
+            None,
+            None,
+            Some(false),
+        )
+        .unwrap();
+        let squad = create_squad(
+            &bench.db.conn,
+            &bench.db.workspace_id,
+            "调度开关",
+            "口头交代",
+            &bench.pm_id,
+            &[],
+        )
+        .unwrap();
+        let err = add_member(
+            &bench.db.conn,
+            &bench.db.workspace_id,
+            &squad.id,
+            &bench.member_id,
+            "",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("不允许 PM 调度"));
+
+        chat_send(&bench.db.conn, &bench.db.workspace_id, &squad.id, "把阿宁拉进来").unwrap();
+        let pm = agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().unwrap();
+        assert!(!pm.prompt.contains("- 阿宁"));
+        agents::finish(
+            &bench.db.conn,
+            &bench.auth,
+            &pm.task_id,
+            &pm.run_id,
+            true,
+            "加入：阿宁",
+        )
+        .unwrap();
+        let after = get_squad(&bench.db.conn, &bench.db.workspace_id, &squad.id).unwrap();
+        assert!(after.members.is_empty());
+        let chat = chat_view(&bench.db.conn, &bench.db.workspace_id, &squad.id).unwrap();
+        assert!(chat.chat.messages.iter().any(|message| message.content.contains("不允许 PM 调度")));
+
+        agents::patch_agent(
+            &bench.db.conn,
+            &bench.db.workspace_id,
+            &bench.member_id,
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+        )
+        .unwrap();
+        add_member(
+            &bench.db.conn,
+            &bench.db.workspace_id,
+            &squad.id,
+            &bench.member_id,
+            "写代码",
+        )
+        .unwrap();
+        agents::patch_agent(
+            &bench.db.conn,
+            &bench.db.workspace_id,
+            &bench.member_id,
+            None,
+            None,
+            None,
+            None,
+            Some(false),
+        )
+        .unwrap();
+        chat_send(&bench.db.conn, &bench.db.workspace_id, &squad.id, "给阿宁派一件事").unwrap();
+        let pm = agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().unwrap();
+        assert!(pm.prompt.contains("不可调度"));
+        agents::finish(
+            &bench.db.conn,
+            &bench.auth,
+            &pm.task_id,
+            &pm.run_id,
+            true,
+            "新建任务：补测试\n派给：阿宁\n任务：补测试\n背景：已有成员\n安排：写测试",
+        )
+        .unwrap();
+        let run = get_run(
+            &bench.db.conn,
+            &bench.db.workspace_id,
+            &get_squad(&bench.db.conn, &bench.db.workspace_id, &squad.id)
+                .unwrap()
+                .open_run
+                .unwrap()
+                .id,
+        )
+        .unwrap();
+        assert!(run.tasks.iter().all(|task| task.status != "assigned"));
     }
 }

@@ -19,7 +19,7 @@ description: 把一条点名的需求收成一张工作项草稿，主聊天只�
 
 先调用 `work_item_context`。不传参数时读取项目列表。
 
-项目明确后，用 `projectId` 读取该项目的主题、标签和可指派智能体。
+项目明确后，用 `projectId` 读取该项目的主题和标签。
 
 需求不清楚时，再用返回的 `workPath` 做只读检索。项目列表不带工作路径。聊天的当前目录也不是项目目录。
 
@@ -32,9 +32,9 @@ description: 把一条点名的需求收成一张工作项草稿，主聊天只�
 用 `call` 写入，路径以 `/api/v1` 开头：
 
 1. `POST /drafts`，正文含 `projectId`、`title` 和 `descriptionMd`。写出调用时写明 `POST /drafts`，不要只写「创建草稿」。
-2. `PATCH /drafts/{草稿 id}` 写入已确定的 `themeId`、`columnKey`、`priority`、`startAt`、`dueAt`。父项不写 `agentId`。
+2. `PATCH /drafts/{草稿 id}` 写入已确定的 `themeId`、`columnKey`、`priority`、`startAt`、`dueAt`。
 3. `POST /drafts/{草稿 id}/items` 建子项，正文含 `title`。
-4. `PATCH /drafts/{草稿 id}/items/{itemId}` 写入子项的 `columnKey`、`priority`、`startAt`、`dueAt` 和 `agentId`。
+4. `PATCH /drafts/{草稿 id}/items/{itemId}` 写入子项的 `columnKey`、`priority`、`startAt`、`dueAt`。
 5. `PUT /drafts/{草稿 id}/items/{itemId}/labels`，正文含已有的 `labelIds`。
 
 状态用 `backlog`、`todo`、`in_progress`、`done`、`cancelled`。优先级用 `none`、`urgent`、`high`、`medium`、`low`。日期用 `YYYY-MM-DD`。

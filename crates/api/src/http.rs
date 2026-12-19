@@ -151,6 +151,7 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
     let daemon = Router::new()
         .route("/api/v1/daemon/register", post(daemon_register))
+        .route("/api/v1/daemon/recover", post(daemon_recover))
         .route("/api/v1/daemon/heartbeat", post(daemon_heartbeat))
         .route("/api/v1/daemon/tasks/claim", post(daemon_claim))
         .route("/api/v1/daemon/tasks/{task_id}/finish", post(daemon_finish))
@@ -472,6 +473,7 @@ struct CreateAgentBody {
     runtime_id: String,
     description: Option<String>,
     instructions: Option<String>,
+    pm_schedulable: Option<bool>,
 }
 
 async fn create_agent(
@@ -493,7 +495,25 @@ async fn create_agent(
         &body.runtime_id,
         body.description.as_deref().or(body.instructions.as_deref()).unwrap_or_default(),
     ) {
-        Ok(agent) => (StatusCode::CREATED, Json(agent)).into_response(),
+        Ok(agent) => {
+            if let Some(pm_schedulable) = body.pm_schedulable {
+                match agents::patch_agent(
+                    &db.conn,
+                    &workspace_id,
+                    &agent.id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(pm_schedulable),
+                ) {
+                    Ok(agent) => (StatusCode::CREATED, Json(agent)).into_response(),
+                    Err(err) => err.into_response(),
+                }
+            } else {
+                (StatusCode::CREATED, Json(agent)).into_response()
+            }
+        }
         Err(err) => err.into_response(),
     }
 }
@@ -506,6 +526,7 @@ struct PatchAgentBody {
     runtime_id: Option<String>,
     archived: Option<bool>,
     description: Option<String>,
+    pm_schedulable: Option<bool>,
 }
 
 async fn patch_agent(
@@ -529,6 +550,7 @@ async fn patch_agent(
         body.runtime_id.as_deref(),
         body.archived,
         body.description.as_deref().or(body.instructions.as_deref()),
+        body.pm_schedulable,
     ) {
         Ok(agent) => Json(agent).into_response(),
         Err(err) => err.into_response(),
@@ -1033,6 +1055,26 @@ struct DaemonIdBody {
     daemon_id: String,
 }
 
+async fn daemon_recover(
+    State(state): State<AppState>,
+    axum::Extension(CurrentDaemon(auth)): axum::Extension<CurrentDaemon>,
+    body: Result<Json<DaemonIdBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    match agents::recover_interrupted(&db.conn, &auth, &body.daemon_id) {
+        Ok(interrupted) => {
+            if interrupted > 0 {
+                state.chat_changed.send_replace(());
+            }
+            Json(json!({ "interrupted": interrupted })).into_response()
+        }
+        Err(err) => err.into_response(),
+    }
+}
+
 async fn daemon_heartbeat(
     State(state): State<AppState>,
     axum::Extension(CurrentDaemon(auth)): axum::Extension<CurrentDaemon>,
@@ -1358,18 +1400,7 @@ async fn work_item_context(
         .ok_or_else(|| crate::Fail::not_found("项目不存在"))?;
     let themes = store::list_themes(&db.conn, &project_id)?;
     let labels = store::list_labels(&db.conn, &db.workspace_id)?;
-    let shared_workspace = agents::shared_workspace(&db.conn)?;
-    let agents: Vec<_> = agents::list_agents(&db.conn, &shared_workspace)?
-        .into_iter()
-        .filter(|agent| {
-            !agent.archived
-                && agent.name != crate::chat::AGENT_NAME
-                && agent.name != crate::drafts::DRAFT_AGENT_NAME
-                && agent.name != crate::squad::PM_AGENT_NAME
-        })
-        .map(|agent| json!({ "id": agent.id, "name": agent.name, "description": agent.description }))
-        .collect();
-    Ok(Json(json!({ "project": project, "themes": themes, "labels": labels, "agents": agents })))
+    Ok(Json(json!({ "project": project, "themes": themes, "labels": labels })))
 }
 
 async fn delete_project(State(state): State<AppState>, AxumPath(project_id): AxumPath<String>) -> Response {
@@ -1732,12 +1763,7 @@ async fn create_comment(
         &body.body_md,
         body.parent_id.as_deref(),
     ) {
-        Ok(comment) => {
-            if let Err(err) = agents::note_agent_follow_up(&db.conn, &task_id, &body.body_md) {
-                return err.into_response();
-            }
-            (StatusCode::CREATED, Json(comment)).into_response()
-        }
+        Ok(comment) => (StatusCode::CREATED, Json(comment)).into_response(),
         Err(err) => err.into_response(),
     }
 }

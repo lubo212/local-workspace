@@ -226,7 +226,7 @@ export default function QaThread({
       if (text) await onSend(text);
     },
   });
-  const blocked = busy || unavailable || running;
+  const blocked = busy || unavailable;
   const text = draft.trim();
   const empty = messages.length === 0;
   const fileRef = useRef<HTMLInputElement>(null);
@@ -399,7 +399,13 @@ export default function QaThread({
                 />
               </form>
               </div>
-              {running ? <p id="qa-send-status" className="qa-send-status" role="status">{UI_COPY.qaBusy}</p> : null}
+              {running || (chat.queuedCount ?? 0) > 0 ? (
+                <p id="qa-send-status" className="qa-send-status" role="status">
+                  {(chat.queuedCount ?? 0) > 0
+                    ? `前面还有 ${chat.queuedCount} 条未执行，${UI_COPY.qaBusy}`
+                    : UI_COPY.qaBusy}
+                </p>
+              ) : null}
             </ThreadPrimitive.ViewportFooter>
           </div>
         </ThreadPrimitive.Viewport>

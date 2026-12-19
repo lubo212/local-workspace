@@ -88,15 +88,13 @@ pub fn ensure_agent(conn: &Connection) -> Result<(), Fail> {
     Ok(())
 }
 
-pub fn remember_acp_session(
+pub fn remember_running(
     conn: &Connection,
     workspace_id: &str,
     agent_id: &str,
     session_id: Option<&str>,
-) -> Result<(), Fail> {
-    let Some(session_id) = session_id.map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(());
-    };
+    connection_count: i64,
+) -> Result<bool, Fail> {
     let name: Option<String> = conn
         .query_row(
             "SELECT name FROM agents WHERE id = ?1 AND workspace_id = ?2",
@@ -106,15 +104,36 @@ pub fn remember_acp_session(
         .optional()
         .map_err(sql_err)?;
     if name.as_deref() != Some(DRAFT_AGENT_NAME) {
-        return Ok(());
+        return Ok(false);
+    }
+    let running: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM work_item_drafts
+                WHERE workspace_id = ?1 AND phase = 'running'
+             )",
+            params![workspace_id],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    if !running {
+        return Ok(false);
+    }
+    if let Some(session_id) = session_id.map(str::trim).filter(|value| !value.is_empty()) {
+        conn.execute(
+            "UPDATE work_item_drafts SET acp_session_id = ?1
+             WHERE workspace_id = ?2 AND phase = 'running'",
+            params![session_id, workspace_id],
+        )
+        .map_err(sql_err)?;
     }
     conn.execute(
-        "UPDATE work_item_drafts SET acp_session_id = ?1
-         WHERE workspace_id = ?2 AND phase = 'running'",
-        params![session_id, workspace_id],
+        "UPDATE agents SET acp_connection_count = ?1, updated_at = ?2
+         WHERE id = ?3 AND workspace_id = ?4",
+        params![connection_count, now_iso(), agent_id, workspace_id],
     )
     .map_err(sql_err)?;
-    Ok(())
+    Ok(true)
 }
 
 #[derive(Serialize)]
@@ -342,10 +361,7 @@ pub fn patch(conn: &Connection, workspace_id: &str, id: &str, body: &Value) -> R
     }
     assert_dates(row.start_at.as_deref(), row.due_at.as_deref())?;
     if body.get("agentId").is_some() {
-        row.agent_id = optional_text(body, "agentId")?.flatten();
-        if let Some(agent_id) = row.agent_id.as_deref() {
-            agents::validate_agent_for_project(conn, &row.project_id, agent_id)?;
-        }
+        row.agent_id = None;
     }
     let now = now_iso();
     conn.execute(
@@ -400,7 +416,7 @@ pub fn patch_item(
     item_id: &str,
     body: &Value,
 ) -> Result<DraftDetail, Fail> {
-    let draft = load_row(conn, workspace_id, draft_id)?;
+    let _draft = load_row(conn, workspace_id, draft_id)?;
     let mut item = load_item(conn, draft_id, item_id)?;
     if let Some(title) = optional_text(body, "title")? {
         item.title = title.ok_or_else(|| Fail::bad("请填写标题"))?;
@@ -431,10 +447,7 @@ pub fn patch_item(
     }
     assert_dates(item.start_at.as_deref(), item.due_at.as_deref())?;
     if body.get("agentId").is_some() {
-        item.agent_id = optional_text(body, "agentId")?.flatten();
-        if let Some(agent_id) = item.agent_id.as_deref() {
-            agents::validate_agent_for_project(conn, &draft.project_id, agent_id)?;
-        }
+        item.agent_id = None;
     }
     conn.execute(
         "UPDATE work_item_draft_items
@@ -519,12 +532,6 @@ pub fn send(conn: &Connection, workspace_id: &str, draft_id: &str, text: &str) -
         return Err(Fail::bad("内容无效"));
     }
     let row = load_row(conn, workspace_id, draft_id)?;
-    if row.phase != "idle" {
-        return Err(Fail::conflict("请等上一轮回复结束后再发送"));
-    }
-    if other_running(conn, workspace_id, draft_id)? {
-        return Err(Fail::conflict("等这一路定义结束再发送"));
-    }
     let (agent_id, ready, message) = runtime_state(conn, workspace_id)?;
     if !ready {
         return Err(Fail::bad(message.unwrap_or_else(|| "工作项草稿还不能发送".to_string())));
@@ -536,13 +543,36 @@ pub fn send(conn: &Connection, workspace_id: &str, draft_id: &str, text: &str) -
         params![auth::new_id(), draft_id, text, now],
     )
     .map_err(sql_err)?;
-    conn.execute(
-        "UPDATE work_item_drafts
-         SET follow_up = ?1, phase = 'waiting', updated_at = ?2
-         WHERE id = ?3",
-        params![text, now, draft_id],
-    )
-    .map_err(sql_err)?;
+    if row.phase == "idle" {
+        conn.execute(
+            "UPDATE work_item_drafts
+             SET follow_up = ?1, phase = 'waiting', updated_at = ?2
+             WHERE id = ?3",
+            params![text, now, draft_id],
+        )
+        .map_err(sql_err)?;
+    } else {
+        let pending: Option<String> = conn
+            .query_row(
+                "SELECT pending_turns FROM work_item_drafts WHERE id = ?1",
+                params![draft_id],
+                |row| row.get(0),
+            )
+            .map_err(sql_err)?;
+        let queued = crate::chat_queue::push(
+            pending.as_deref(),
+            crate::chat_queue::PendingTurn {
+                text: text.to_string(),
+                skill_id: None,
+                message_id: None,
+            },
+        );
+        conn.execute(
+            "UPDATE work_item_drafts SET pending_turns = ?1, updated_at = ?2 WHERE id = ?3",
+            params![queued, now, draft_id],
+        )
+        .map_err(sql_err)?;
+    }
     let _ = agent_id;
     detail(conn, workspace_id, draft_id)
 }
@@ -581,7 +611,7 @@ pub fn promote(conn: &Connection, workspace_id: &str, draft_id: &str) -> Result<
             start_at: row.start_at.as_deref(),
             due_at: row.due_at.as_deref(),
             description_md: Some(&row.description_md),
-            agent_id: row.agent_id.as_deref(),
+            agent_id: None,
             squad_id: None,
             theme_id: Some(&theme_id),
         },
@@ -601,7 +631,7 @@ pub fn promote(conn: &Connection, workspace_id: &str, draft_id: &str) -> Result<
                 start_at: item.start_at.as_deref(),
                 due_at: item.due_at.as_deref(),
                 description_md: Some(&item.description_md),
-                agent_id: item.agent_id.as_deref(),
+                agent_id: None,
                 squad_id: None,
                 theme_id: None,
             },
@@ -652,6 +682,9 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
     else {
         return Ok(None);
     };
+    if agents::agent_is_busy(conn, &agent_id)? {
+        return Ok(None);
+    }
     let user_text = follow_up.unwrap_or_default();
     let user_text = user_text.trim();
     if user_text.is_empty() {
@@ -765,23 +798,31 @@ pub fn finish_if_draft(
         )
     }
     .map_err(sql_err)?;
-    let follow_up: Option<String> = tx
+    let pending: Option<String> = tx
         .query_row(
-            "SELECT follow_up FROM work_item_drafts WHERE id = ?1",
+            "SELECT pending_turns FROM work_item_drafts WHERE id = ?1",
             params![task_id],
             |row| row.get(0),
         )
         .map_err(sql_err)?;
-    let phase = if follow_up.as_deref().map(str::trim).is_some_and(|value| !value.is_empty()) {
-        "waiting"
+    let (next, rest) = crate::chat_queue::pop(pending.as_deref());
+    if let Some(turn) = next {
+        tx.execute(
+            "UPDATE work_item_drafts
+             SET phase = 'waiting', follow_up = ?1, pending_turns = ?2, updated_at = ?3
+             WHERE id = ?4",
+            params![turn.text, rest, now, task_id],
+        )
+        .map_err(sql_err)?;
     } else {
-        "idle"
-    };
-    tx.execute(
-        "UPDATE work_item_drafts SET phase = ?1, updated_at = ?2 WHERE id = ?3",
-        params![phase, now, task_id],
-    )
-    .map_err(sql_err)?;
+        tx.execute(
+            "UPDATE work_item_drafts
+             SET phase = 'idle', follow_up = NULL, pending_turns = NULL, updated_at = ?1
+             WHERE id = ?2",
+            params![now, task_id],
+        )
+        .map_err(sql_err)?;
+    }
     tx.commit().map_err(sql_err)?;
     Ok(true)
 }
@@ -855,7 +896,7 @@ fn assemble(conn: &Connection, workspace_id: &str, row: &DraftRow) -> Result<Dra
         agents,
         runtime_ready,
         runtime_message,
-        input_locked: row.phase != "idle" || other_running(conn, workspace_id, &row.id)?,
+        input_locked: false,
     })
 }
 
@@ -979,6 +1020,15 @@ fn conversation(
         .map_err(sql_err)?;
     let messages = mapped.collect::<Result<Vec<_>, _>>().map_err(sql_err)?;
     let timeline = run.as_ref().and_then(|run| events.get(&run.id)).cloned();
+    let pending: Option<String> = conn
+        .query_row(
+            "SELECT pending_turns FROM work_item_drafts WHERE id = ?1",
+            params![draft_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?
+        .flatten();
     Ok(ChatView {
         id: draft_id.to_string(),
         phase: phase.to_string(),
@@ -991,6 +1041,7 @@ fn conversation(
         messages,
         run,
         timeline,
+        queued_count: crate::chat_queue::queued_count(pending.as_deref()),
     })
 }
 
@@ -1019,18 +1070,6 @@ fn runtime_state(conn: &Connection, workspace_id: &str) -> Result<(Option<String
     } else {
         Ok((Some(id), false, Some("运行时不在线".to_string())))
     }
-}
-
-fn other_running(conn: &Connection, workspace_id: &str, draft_id: &str) -> Result<bool, Fail> {
-    conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM work_item_drafts
-            WHERE workspace_id = ?1 AND phase = 'running' AND id != ?2
-         )",
-        params![workspace_id, draft_id],
-        |row| row.get(0),
-    )
-    .map_err(sql_err)
 }
 
 fn delete_draft(conn: &Connection, draft_id: &str) -> Result<(), Fail> {
@@ -1210,11 +1249,11 @@ mod tests {
             .find(|agent| agent.name == DRAFT_AGENT_NAME)
             .expect("forced agent");
         assert!(forced.runtime_id.is_empty());
-        match agents::patch_agent(conn, workspace, &forced.id, Some("别的名字"), None, None, None) {
+        match agents::patch_agent(conn, workspace, &forced.id, Some("别的名字"), None, None, None, None) {
             Err(err) => assert!(err.message.contains("不能改")),
             Ok(_) => panic!("名字应被拒绝"),
         }
-        match agents::patch_agent(conn, workspace, &forced.id, None, None, Some(true), None) {
+        match agents::patch_agent(conn, workspace, &forced.id, None, None, Some(true), None, None) {
             Err(err) => assert!(err.message.contains("不能删除")),
             Ok(_) => panic!("删除应被拒绝"),
         }
@@ -1310,5 +1349,74 @@ mod tests {
             Err(err) => assert_eq!(err.status, 404),
             Ok(_) => panic!("草稿应已删除"),
         }
+    }
+
+    #[test]
+    fn draft_queues_the_next_message_until_the_current_reply_finishes() {
+        let mut db = temp_db();
+        let workspace = db.workspace_id.clone();
+        let uid: String = db
+            .conn
+            .query_row("SELECT id FROM users WHERE account = 'demo'", [], |row| row.get(0))
+            .unwrap();
+        let (_token, token_id) = auth::issue_daemon_token(&db.conn, &uid).unwrap();
+        let auth = agents::DaemonAuth {
+            token_id,
+            user_id: uid,
+            workspace_id: workspace.clone(),
+        };
+        let runtimes = agents::register(
+            &db.conn,
+            &auth,
+            "machine-1",
+            "本机",
+            &[agents::RuntimeInput {
+                provider: "codebuddy",
+                name: "codebuddy",
+                version: "1",
+            }],
+        )
+        .unwrap();
+        let forced = agents::list_agents(&db.conn, &workspace)
+            .unwrap()
+            .into_iter()
+            .find(|agent| agent.name == DRAFT_AGENT_NAME)
+            .unwrap();
+        agents::patch_agent(
+            &db.conn,
+            &workspace,
+            &forced.id,
+            None,
+            Some(&runtimes[0].id),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let project_id: String = db
+            .conn
+            .query_row("SELECT id FROM projects WHERE name = 'Alpha'", [], |row| row.get(0))
+            .unwrap();
+        let created = create(
+            &db.conn,
+            &workspace,
+            &serde_json::json!({ "projectId": project_id, "title": "排队草稿" }),
+        )
+        .unwrap();
+        send(&db.conn, &workspace, &created.draft.id, "第一句").unwrap();
+        let queued = send(&db.conn, &workspace, &created.draft.id, "第二句").unwrap();
+        assert_eq!(queued.chat.queued_count, 1);
+        assert!(!queued.input_locked);
+        let first = agents::claim(&mut db.conn, &auth, "machine-1").unwrap().unwrap();
+        assert_eq!(first.kind, "draft");
+        assert!(first.prompt.contains("第一句"));
+        assert!(agents::claim(&mut db.conn, &auth, "machine-1").unwrap().is_none());
+        agents::finish(&db.conn, &auth, &first.task_id, &first.run_id, true, "先回第一句").unwrap();
+        let second = agents::claim(&mut db.conn, &auth, "machine-1").unwrap().unwrap();
+        assert!(second.prompt.contains("第二句"));
+        agents::finish(&db.conn, &auth, &second.task_id, &second.run_id, true, "再回第二句").unwrap();
+        let done = detail(&db.conn, &workspace, &created.draft.id).unwrap();
+        assert_eq!(done.draft.phase, "idle");
+        assert_eq!(done.chat.queued_count, 0);
     }
 }

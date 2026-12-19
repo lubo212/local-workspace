@@ -64,9 +64,11 @@ pub fn open(raw_path: &str) -> Result<Db, Fail> {
         .map_err(|err| Fail::internal(err.to_string()))?;
     let workspace_id = seed_if_empty(&conn)?;
     crate::drafts::ensure_schema(&conn)?;
+    ensure_chat_queue_schema(&conn)?;
     crate::drafts::ensure_agent(&conn)?;
     crate::squad::ensure_pm_agent(&conn)?;
     crate::store::backfill_themes(&conn)?;
+    clear_work_item_agents(&conn)?;
     auth::upgrade_stub_passwords(&conn)?;
     auth::ensure_api_credentials(&conn)?;
     auth::purge_expired_sessions(&conn)?;
@@ -350,7 +352,8 @@ fn ensure_agent_schema(conn: &Connection) -> Result<(), Fail> {
             updated_at TEXT NOT NULL,
             archived INTEGER NOT NULL DEFAULT 0,
             acp_session_id TEXT,
-            acp_connection_count INTEGER NOT NULL DEFAULT 0
+            acp_connection_count INTEGER NOT NULL DEFAULT 0,
+            pm_schedulable INTEGER NOT NULL DEFAULT 1
         );
         CREATE INDEX IF NOT EXISTS agents_workspace_archived_idx ON agents(workspace_id, archived);
         CREATE TABLE IF NOT EXISTS task_runs (
@@ -436,6 +439,13 @@ fn ensure_agent_schema(conn: &Connection) -> Result<(), Fail> {
     if table_exists(conn, "agents")? && !column_exists(conn, "agents", "acp_connection_count")? {
         conn.execute(
             "ALTER TABLE agents ADD COLUMN acp_connection_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
+    }
+    if table_exists(conn, "agents")? && !column_exists(conn, "agents", "pm_schedulable")? {
+        conn.execute(
+            "ALTER TABLE agents ADD COLUMN pm_schedulable INTEGER NOT NULL DEFAULT 1",
             [],
         )
         .map_err(|err| Fail::internal(format!("智能体迁移失败: {err}")))?;
@@ -822,5 +832,44 @@ fn insert_task(
         ],
     )
     .map_err(|err| Fail::internal(err.to_string()))?;
+    Ok(())
+}
+
+fn ensure_chat_queue_schema(conn: &Connection) -> Result<(), Fail> {
+    let columns = [
+        ("chat_sessions", "pending_turns"),
+        ("chat_sessions", "follow_up_message_id"),
+        ("work_item_drafts", "pending_turns"),
+        ("projects", "chat_pending_turns"),
+        ("squads", "chat_pending_turns"),
+    ];
+    for (table, column) in columns {
+        if table_exists(conn, table)? && !column_exists(conn, table, column)? {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"), [])
+                .map_err(|err| Fail::internal(format!("聊天排队迁移失败: {err}")))?;
+        }
+    }
+    Ok(())
+}
+
+fn clear_work_item_agents(conn: &Connection) -> Result<(), Fail> {
+    if table_exists(conn, "tasks")? && column_exists(conn, "tasks", "agent_id")? {
+        conn.execute("UPDATE tasks SET agent_id = NULL WHERE agent_id IS NOT NULL", [])
+            .map_err(|err| Fail::internal(format!("工作项解绑失败: {err}")))?;
+    }
+    if table_exists(conn, "work_item_drafts")? && column_exists(conn, "work_item_drafts", "agent_id")? {
+        conn.execute(
+            "UPDATE work_item_drafts SET agent_id = NULL WHERE agent_id IS NOT NULL",
+            [],
+        )
+        .map_err(|err| Fail::internal(format!("草稿解绑失败: {err}")))?;
+    }
+    if table_exists(conn, "work_item_draft_items")? && column_exists(conn, "work_item_draft_items", "agent_id")? {
+        conn.execute(
+            "UPDATE work_item_draft_items SET agent_id = NULL WHERE agent_id IS NOT NULL",
+            [],
+        )
+        .map_err(|err| Fail::internal(format!("草稿子项解绑失败: {err}")))?;
+    }
     Ok(())
 }

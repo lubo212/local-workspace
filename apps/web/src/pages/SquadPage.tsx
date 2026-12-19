@@ -114,7 +114,7 @@ export function SquadPage() {
           onSkillChange={setSkill}
           onSend={send}
           busy={busy}
-          unavailable={busy || detail.inputLocked}
+          unavailable={detail.inputLocked}
         />
       ) : (
         <p className="chat-loading" role="status">加载聊天…</p>

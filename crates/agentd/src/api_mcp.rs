@@ -68,7 +68,7 @@ fn call_tool() -> Value {
 fn context_tool() -> Value {
     json!({
         "name": CONTEXT_TOOL,
-        "description": "查询工作项归类依据，每次录入、纠正或分派前读取。不传 projectId 时列出项目及描述；传项目 ID 时读取该项目主题、适用场景、标签和可指派智能体。用返回的 ID 写入。",
+        "description": "查询工作项归类依据，每次录入、纠正或分派前读取。不传 projectId 时列出项目及描述；传项目 ID 时读取该项目主题、适用场景和标签。用返回的 ID 写入。",
         "inputSchema": {
             "type": "object",
             "properties": {

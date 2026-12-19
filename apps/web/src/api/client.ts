@@ -379,6 +379,7 @@ export const api = {
     name: string;
     description?: string;
     runtimeId: string;
+    pmSchedulable?: boolean;
   }) =>
     request<AgentDto>("/api/v1/agents", {
       method: "POST",
@@ -391,6 +392,7 @@ export const api = {
       description?: string;
       runtimeId?: string;
       archived?: boolean;
+      pmSchedulable?: boolean;
     },
   ) =>
     request<AgentDto>(`/api/v1/agents/${agentId}`, {

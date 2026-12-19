@@ -73,6 +73,8 @@ pub struct ChatView {
     pub run: Option<ChatRunDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeline: Option<Vec<ChatEventDto>>,
+    #[serde(default)]
+    pub queued_count: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -215,6 +217,15 @@ pub fn view(conn: &Connection) -> Result<ChatView, Fail> {
         }
     }
     let timeline = run.as_ref().and_then(|run| events.get(&run.id)).cloned();
+    let pending: Option<String> = conn
+        .query_row(
+            "SELECT pending_turns FROM chat_sessions WHERE id = ?1",
+            params![SESSION_ID],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?
+        .flatten();
     Ok(ChatView {
         id: SESSION_ID.to_string(),
         phase,
@@ -227,6 +238,7 @@ pub fn view(conn: &Connection) -> Result<ChatView, Fail> {
         messages,
         run,
         timeline,
+        queued_count: crate::chat_queue::queued_count(pending.as_deref()),
     })
 }
 
@@ -342,16 +354,13 @@ pub fn send_with(
     let prepared = prepare_files(files)?;
     let tx = conn.unchecked_transaction().map_err(sql_err)?;
     ensure_session(&tx)?;
-    let phase: String = tx
+    let (phase, pending_turns): (String, Option<String>) = tx
         .query_row(
-            "SELECT phase FROM chat_sessions WHERE id = ?1",
+            "SELECT phase, pending_turns FROM chat_sessions WHERE id = ?1",
             params![SESSION_ID],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(sql_err)?;
-    if phase != "idle" {
-        return Err(Fail::conflict("请等上一轮回复结束后再发送"));
-    }
     let agent = bind_named_agent(&tx)?.ok_or_else(|| Fail::bad("还没有名为「聊天框」的智能体"))?;
     if agent.runtime_status != "online" {
         return Err(Fail::bad("运行时不在线"));
@@ -377,13 +386,35 @@ pub fn send_with(
         )
         .map_err(sql_err)?;
     }
-    tx.execute(
-        "UPDATE chat_sessions
-         SET follow_up = ?1, phase = 'waiting', focus_skill_id = ?2, updated_at = ?3
-         WHERE id = ?4",
-        params![body, focus.as_ref().map(|(id, _)| id.as_str()), now, SESSION_ID],
-    )
-    .map_err(sql_err)?;
+    if phase == "idle" {
+        tx.execute(
+            "UPDATE chat_sessions
+             SET follow_up = ?1, phase = 'waiting', focus_skill_id = ?2, follow_up_message_id = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![
+                body,
+                focus.as_ref().map(|(id, _)| id.as_str()),
+                message_id,
+                now,
+                SESSION_ID
+            ],
+        )
+        .map_err(sql_err)?;
+    } else {
+        let queued = crate::chat_queue::push(
+            pending_turns.as_deref(),
+            crate::chat_queue::PendingTurn {
+                text: body.to_string(),
+                skill_id: focus.as_ref().map(|(id, _)| id.clone()),
+                message_id: Some(message_id),
+            },
+        );
+        tx.execute(
+            "UPDATE chat_sessions SET pending_turns = ?1, updated_at = ?2 WHERE id = ?3",
+            params![queued, now, SESSION_ID],
+        )
+        .map_err(sql_err)?;
+    }
     let next = view(&tx)?;
     tx.commit().map_err(sql_err)?;
     pending.keep = true;
@@ -551,9 +582,9 @@ pub(crate) fn focus_prompt(conn: &Connection, agent_id: &str, skill_id: Option<&
 
 pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result<Option<ClaimedTask>, Fail> {
     ensure_session(conn)?;
-    let row: Option<(Option<String>, Option<String>, String, String, String, String)> = conn
+    let row: Option<(Option<String>, Option<String>, Option<String>, String, String, String, String)> = conn
         .query_row(
-            "SELECT s.follow_up, s.focus_skill_id, a.id, a.description, r.provider, r.id
+            "SELECT s.follow_up, s.focus_skill_id, s.follow_up_message_id, a.id, a.description, r.provider, r.id
              FROM chat_sessions s
              JOIN agents a ON a.id = s.agent_id
              JOIN runtimes r ON r.id = a.runtime_id
@@ -563,15 +594,33 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
                AND a.archived = 0
                AND r.daemon_id = ?3",
             params![SESSION_ID, AGENT_NAME, daemon_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
         )
         .optional()
         .map_err(sql_err)?;
-    let Some((follow_up, focus_skill_id, agent_id, agent_description, provider, runtime_id)) = row else {
+    let Some((follow_up, focus_skill_id, follow_up_message_id, agent_id, agent_description, provider, runtime_id)) =
+        row
+    else {
         return Ok(None);
     };
+    if agents::agent_is_busy(conn, &agent_id)? {
+        return Ok(None);
+    }
     let user_text = follow_up.unwrap_or_default().trim().to_string();
-    let attachments = latest_user_attachments(conn)?;
+    let attachments = match follow_up_message_id.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        Some(message_id) => attachments_for_message(conn, message_id)?,
+        None => latest_user_attachments(conn)?,
+    };
     if user_text.is_empty() && attachments.is_empty() {
         conn.execute(
             "UPDATE chat_sessions
@@ -605,7 +654,7 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
     .map_err(sql_err)?;
     conn.execute(
         "UPDATE chat_sessions
-         SET follow_up = NULL, phase = 'running', focus_skill_id = NULL, updated_at = ?1
+         SET follow_up = NULL, phase = 'running', focus_skill_id = NULL, follow_up_message_id = NULL, updated_at = ?1
          WHERE id = ?2",
         params![now, SESSION_ID],
     )
@@ -695,23 +744,33 @@ pub fn finish_if_chat(
         )
         .map_err(sql_err)?;
     }
-    let follow_up: Option<String> = conn
+    let pending: Option<String> = conn
         .query_row(
-            "SELECT follow_up FROM chat_sessions WHERE id = ?1",
+            "SELECT pending_turns FROM chat_sessions WHERE id = ?1",
             params![SESSION_ID],
             |row| row.get(0),
         )
         .map_err(sql_err)?;
-    let phase = if follow_up.as_deref().map(str::trim).is_some_and(|value| !value.is_empty()) {
-        "waiting"
+    let (next, rest) = crate::chat_queue::pop(pending.as_deref());
+    if let Some(turn) = next {
+        conn.execute(
+            "UPDATE chat_sessions
+             SET phase = 'waiting', follow_up = ?1, focus_skill_id = ?2, follow_up_message_id = ?3,
+                 pending_turns = ?4, updated_at = ?5
+             WHERE id = ?6",
+            params![turn.text, turn.skill_id, turn.message_id, rest, now, SESSION_ID],
+        )
+        .map_err(sql_err)?;
     } else {
-        "idle"
-    };
-    conn.execute(
-        "UPDATE chat_sessions SET phase = ?1, updated_at = ?2 WHERE id = ?3",
-        params![phase, now, SESSION_ID],
-    )
-    .map_err(sql_err)?;
+        conn.execute(
+            "UPDATE chat_sessions
+             SET phase = 'idle', follow_up = NULL, focus_skill_id = NULL, follow_up_message_id = NULL,
+                 pending_turns = NULL, updated_at = ?1
+             WHERE id = ?2",
+            params![now, SESSION_ID],
+        )
+        .map_err(sql_err)?;
+    }
     tx.commit().map_err(sql_err)?;
     Ok(true)
 }
@@ -972,6 +1031,11 @@ fn load_attachments(conn: &Connection) -> Result<std::collections::HashMap<Strin
     Ok(grouped)
 }
 
+fn attachments_for_message(conn: &Connection, message_id: &str) -> Result<Vec<ChatAttachmentDto>, Fail> {
+    let grouped = load_attachments(conn)?;
+    Ok(grouped.get(message_id).cloned().unwrap_or_default())
+}
+
 fn latest_user_attachments(conn: &Connection) -> Result<Vec<ChatAttachmentDto>, Fail> {
     let message_id: Option<String> = conn
         .query_row(
@@ -1089,7 +1153,8 @@ mod tests {
         .unwrap();
 
         let sent = send(conn, "第一句").unwrap();
-        assert_eq!(send(conn, "等待时发送").unwrap_err().code, "conflict");
+        let queued = send(conn, "等待时发送").unwrap();
+        assert_eq!(queued.queued_count, 1);
         let claimed = agents::claim(conn, &auth, "machine-1").unwrap().unwrap();
         assert_eq!(claimed.kind, "chat");
         assert_eq!(claimed.agent_description, AGENT_DESCRIPTION);
@@ -1115,19 +1180,28 @@ mod tests {
         let agent_id = created.agent.as_ref().unwrap().id.clone();
         agents::record_acp(conn, &db.workspace_id, &agent_id, Some("sess-chat"), 0).unwrap();
 
-        assert_eq!(send(conn, "运行时发送").unwrap_err().code, "conflict");
-        assert_eq!(view(conn).unwrap().messages.len(), 1);
-        let board_claim = agents::claim(conn, &auth, "machine-1").unwrap().unwrap();
-        assert_eq!(board_claim.kind, "board");
-        assert_eq!(board_claim.task_id, board.id);
+        let running = send(conn, "运行时发送").unwrap();
+        assert_eq!(running.queued_count, 2);
+        assert_eq!(view(conn).unwrap().messages.len(), 3);
+        assert!(agents::claim(conn, &auth, "machine-1").unwrap().is_none());
+        let _ = board.id;
 
         agents::finish(conn, &auth, &claimed.task_id, &claimed.run_id, true, "回答第一句").unwrap();
         assert!(auth::resolve_access(conn, Some(&credential)).unwrap().is_some());
+        let next = agents::claim(conn, &auth, "machine-1").unwrap().unwrap();
+        assert_eq!(next.kind, "chat");
+        assert!(next.resume);
+        assert_eq!(next.session_id, "sess-chat");
+        assert_eq!(next.prompt, "等待时发送");
+        agents::finish(conn, &auth, &next.task_id, &next.run_id, true, "回答等待").unwrap();
         send(conn, "第二句").unwrap();
         let next = agents::claim(conn, &auth, "machine-1").unwrap().unwrap();
         assert_eq!(next.kind, "chat");
         assert!(next.resume);
         assert_eq!(next.session_id, "sess-chat");
+        assert_eq!(next.prompt, "运行时发送");
+        agents::finish(conn, &auth, &next.task_id, &next.run_id, true, "回答运行中").unwrap();
+        let next = agents::claim(conn, &auth, "machine-1").unwrap().unwrap();
         assert_eq!(next.prompt, "第二句");
         assert_eq!(next.api_credential.as_deref(), Some(credential.as_str()));
         agents::finish(conn, &auth, &next.task_id, &next.run_id, true, "").unwrap();
@@ -1135,8 +1209,8 @@ mod tests {
         let done = view(conn).unwrap();
         assert_eq!(done.id, SESSION_ID);
         assert_eq!(done.phase, "idle");
-        assert_eq!(done.messages.len(), 4);
-        assert_eq!(done.messages[3].content, EMPTY_REPLY);
+        assert_eq!(done.messages.len(), 8);
+        assert_eq!(done.messages[7].content, EMPTY_REPLY);
         let tasks_after: i64 = conn.query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0)).unwrap();
         assert_eq!(tasks_after, tasks_before + 1);
         let column: String = conn
@@ -1146,7 +1220,8 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(column, "in_progress");
+        assert_eq!(column, "todo");
+        assert!(agents::claim(conn, &auth, "machine-1").unwrap().is_none());
     }
 
     #[test]
