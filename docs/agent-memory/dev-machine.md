@@ -47,6 +47,9 @@ ssh root@bollu-any7.devcloud.woa.com -p 36000
 |------|------|
 | `/root/working/workerspace` | 程序（`goosefs-api` 和页面） |
 | `/root/working/sqlite/workbench.sqlite` | SQLite。部署只同盘改名迁入，不删除 |
+| `/agentdrive/Anydev/bollu/workspace` | 以后新开的工作空间和沙盒都放在这个根路径下 |
+| `/agentdrive/Anydev/bollu/workspace/.goosefs-agent/work` | 聊天、草稿、小队和单独 ACP 的工作目录 |
+| `~/.goosefs-agent` | 守护进程登录配置、进程号、日志和状态 |
 | `workbench-dev.service` | systemd 单元，端口 `8787` |
 
 `DEPLOY_RESET_DB=1` 在这个脚本里会直接退出，不会清库。库还在程序目录、且目标目录没有主库时才迁移；两边都已有主库时中止。

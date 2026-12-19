@@ -16,6 +16,7 @@
 - **本机智能体**：运行时、智能体、守护进程分开。第一版只执行本机 `codebuddy`。概念和命令见 [docs/agent-memory/preferences.md](docs/agent-memory/preferences.md)。不要把令牌或密码写进仓库。
 - **部署保库**：VPS 重新部署默认保留 `/var/lib/goosefs/workbench.sqlite`，只有显式 `DEPLOY_RESET_DB=1` 才清库。开发机脚本 `scripts/deploy-local.sh` 不删除 sqlite，见到 `DEPLOY_RESET_DB=1` 直接退出。
 - **开发机**：`bollu-any7.devcloud.woa.com:36000`，用户 `root`，密钥免密已验证。本机工作台程序在 `/root/working/workerspace`，库在 `/root/working/sqlite`。公网数据机仍是 VPS `124.222.242.120`。
+- **沙盒根路径**：以后新开的聊天、草稿、小队、ACP 和同类工作空间、沙盒，都放在 `/agentdrive/Anydev/bollu/workspace` 下面。项目工作路径、SQLite 和部署目录保持原处。
 - **交付**：用户说做完就连续做完，不必逐步确认；大改在用户没说做完时先讨论。宣称完成前必须走过上线硬卡。引入新概念时先解释概念，再给选项。文档留在本仓库，不推 Notion。
 
 ## 文件

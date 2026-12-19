@@ -8,6 +8,13 @@ fn default_max_acp() -> usize {
     8
 }
 
+/// 开发机上新开的工作空间和沙盒都放在这个根路径下。项目工作路径、SQLite 和部署目录不在这里。
+pub const AGENT_DRIVE_ROOT: &str = "/agentdrive/Anydev/bollu/workspace";
+
+pub fn default_work_root() -> PathBuf {
+    PathBuf::from(AGENT_DRIVE_ROOT).join(".goosefs-agent").join("work")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub server: String,
@@ -16,6 +23,8 @@ pub struct Config {
     pub daemon_id: String,
     #[serde(default = "default_max_acp", rename = "maxAcp")]
     pub max_acp: usize,
+    #[serde(default, rename = "workRoot")]
+    pub work_root: Option<String>,
 }
 
 impl Config {
@@ -46,7 +55,23 @@ pub fn status_path() -> Result<PathBuf, String> {
 }
 
 pub fn work_root() -> Result<PathBuf, String> {
-    Ok(home_dir()?.join("work"))
+    if let Ok(config) = load() {
+        if let Some(root) = config
+            .work_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Ok(PathBuf::from(root));
+        }
+    }
+    Ok(default_work_root())
+}
+
+pub fn ensure_work_root() -> Result<PathBuf, String> {
+    let dir = work_root()?;
+    fs::create_dir_all(&dir).map_err(|err| format!("创建 {} 失败: {err}", dir.display()))?;
+    Ok(dir)
 }
 
 pub fn ensure_dir() -> Result<PathBuf, String> {
@@ -101,6 +126,21 @@ pub fn trim_server(raw: &str) -> Result<String, String> {
         return Err("服务器地址要以 http:// 或 https:// 开头".into());
     }
     Ok(server)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_workspaces_default_under_the_agent_drive() {
+        let root = default_work_root();
+        assert!(root.starts_with(AGENT_DRIVE_ROOT));
+        assert_eq!(
+            root,
+            PathBuf::from("/agentdrive/Anydev/bollu/workspace/.goosefs-agent/work")
+        );
+    }
 }
 
 pub fn device_name() -> String {

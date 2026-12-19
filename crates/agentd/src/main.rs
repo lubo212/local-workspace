@@ -84,6 +84,7 @@ fn cmd_login(args: impl Iterator<Item = String>) -> Result<(), String> {
         token,
         daemon_id,
         max_acp: existing.as_ref().map(|row| row.acp_limit()).unwrap_or(8),
+        work_root: existing.as_ref().and_then(|row| row.work_root.clone()),
     })?;
     println!("已登录 {server}，配置写在 ~/.goosefs-agent/config.json");
     Ok(())
@@ -100,6 +101,7 @@ fn cmd_start(args: impl Iterator<Item = String>) -> Result<(), String> {
     }
     let config = config::load()?;
     config::ensure_dir()?;
+    config::ensure_work_root()?;
     if foreground {
         fs::write(config::pid_path()?, std::process::id().to_string()).map_err(|err| err.to_string())?;
         let result = daemon::run(config);

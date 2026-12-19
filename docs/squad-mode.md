@@ -110,7 +110,7 @@ PM 提示包含：小队说明、名册、每名成员的职责和已挂技能�
 
 成员提示包含：小队名、小队说明、任务标题、描述、背景、PM 的安排。并写明先读共享区，做完把结果写在回复里，不要自行改派。前置不够时写「缺前置：缺什么」。
 
-工作目录：`~/.goosefs-agent/work/squad-<小队 id>-<智能体 id>`。共享区：`~/.goosefs-agent/work/squad-share-<小队 id>`。不使用项目工作路径。认领带回共享文件，守护进程落到磁盘并设为只读；被改过的旧文件按库里的内容恢复。执行后只上传新文件。
+工作目录：`/agentdrive/Anydev/bollu/workspace/.goosefs-agent/work/squad-<小队 id>-<智能体 id>`。共享区：`/agentdrive/Anydev/bollu/workspace/.goosefs-agent/work/squad-share-<小队 id>`。不使用项目工作路径。认领带回共享文件，守护进程落到磁盘并设为只读；被改过的旧文件按库里的内容恢复。执行后只上传新文件。
 
 ## PM 怎么派出和验收
 
