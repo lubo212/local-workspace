@@ -89,6 +89,8 @@ export const TaskDtoSchema = z.object({
   childCount: z.number().int().optional(),
   agentId: z.string().nullable(),
   agentName: z.string().nullable(),
+  squadId: z.string().nullable().optional(),
+  squadName: z.string().nullable().optional(),
 });
 export type TaskDto = z.infer<typeof TaskDtoSchema>;
 
@@ -135,6 +137,7 @@ export const CreateTaskBodySchema = z.object({
   dueAt: z.string().nullable().optional(),
   descriptionMd: z.string().optional(),
   agentId: z.string().nullable().optional(),
+  squadId: z.string().nullable().optional(),
   themeId: z.string().optional(),
 });
 export type CreateTaskBody = z.infer<typeof CreateTaskBodySchema>;
@@ -149,6 +152,7 @@ export const PatchTaskBodySchema = z.object({
   labelIds: z.array(z.string()).optional(),
   parentId: z.string().nullable().optional(),
   agentId: z.string().nullable().optional(),
+  squadId: z.string().nullable().optional(),
 });
 export type PatchTaskBody = z.infer<typeof PatchTaskBodySchema>;
 
@@ -264,6 +268,75 @@ export const AgentMountsSchema = z.object({
 export type AgentMounts = z.infer<typeof AgentMountsSchema>;
 export type AgentDto = z.infer<typeof AgentDtoSchema>;
 
+export const SquadMemberDtoSchema = z.object({
+  agentId: z.string(),
+  name: z.string(),
+  role: z.string(),
+});
+export type SquadMemberDto = z.infer<typeof SquadMemberDtoSchema>;
+
+export const SquadRunBriefSchema = z.object({
+  id: z.string(),
+  status: z.string(),
+});
+export type SquadRunBrief = z.infer<typeof SquadRunBriefSchema>;
+
+export const SquadShareFileSchema = z.object({
+  path: z.string(),
+  body: z.string(),
+});
+export type SquadShareFile = z.infer<typeof SquadShareFileSchema>;
+
+export const SquadDtoSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string(),
+  pmAgentId: z.string(),
+  pmName: z.string(),
+  archived: z.boolean(),
+  members: z.array(SquadMemberDtoSchema),
+  openRun: SquadRunBriefSchema.nullable(),
+  shareFiles: z.array(SquadShareFileSchema),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type SquadDto = z.infer<typeof SquadDtoSchema>;
+
+export const SquadTaskDtoSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  description: z.string(),
+  status: z.string(),
+  assigneeAgentId: z.string().nullable(),
+  assigneeName: z.string().nullable(),
+  arrangement: z.string(),
+  background: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type SquadTaskDto = z.infer<typeof SquadTaskDtoSchema>;
+
+export const SquadMessageDtoSchema = z.object({
+  id: z.string(),
+  taskId: z.string().nullable(),
+  authorAgentId: z.string().nullable(),
+  authorName: z.string().nullable(),
+  body: z.string(),
+  createdAt: z.string(),
+});
+export type SquadMessageDto = z.infer<typeof SquadMessageDtoSchema>;
+
+export const SquadRunDtoSchema = z.object({
+  id: z.string(),
+  squadId: z.string(),
+  status: z.string(),
+  tasks: z.array(SquadTaskDtoSchema),
+  messages: z.array(SquadMessageDtoSchema),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type SquadRunDto = z.infer<typeof SquadRunDtoSchema>;
+
 export const ChatEventDtoSchema = z.object({
   seq: z.number(),
   kind: z.enum(["thinking", "text", "tool_use", "tool_result", "error"]),
@@ -320,6 +393,17 @@ export const ProjectChatViewSchema = z.object({
   chat: ChatViewSchema,
 });
 export type ProjectChatView = z.infer<typeof ProjectChatViewSchema>;
+
+export const SquadChatViewSchema = z.object({
+  squadId: z.string(),
+  squadName: z.string(),
+  agentName: z.string(),
+  phase: z.enum(["idle", "waiting", "running"]),
+  inputLocked: z.boolean(),
+  lockMessage: z.string().nullable().optional(),
+  chat: ChatViewSchema,
+});
+export type SquadChatView = z.infer<typeof SquadChatViewSchema>;
 
 export const TaskRunDtoSchema = z.object({
   id: z.string(),

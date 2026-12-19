@@ -9,6 +9,8 @@ import { ProjectCalendarPage } from "./pages/ProjectCalendarPage";
 import { JournalPage } from "./pages/JournalPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { AgentsPage } from "./pages/AgentsPage";
+import { SquadPage } from "./pages/SquadPage";
+import { SquadsPage } from "./pages/SquadsPage";
 import { CatalogDetailPage, CatalogPage } from "./pages/CatalogPage";
 import { LoginPage } from "./pages/LoginPage";
 import { TaskDeepLinkPage } from "./pages/TaskDeepLinkPage";
@@ -75,6 +77,8 @@ export function App() {
                 />
                 <Route path="/tasks/:taskId" element={<TaskDeepLinkPage />} />
                 <Route path="/agents" element={<AgentsPage />} />
+                <Route path="/squads" element={<SquadsPage />} />
+                <Route path="/squads/:squadId" element={<SquadPage />} />
                 <Route path="/chat" element={
                   <Suspense fallback={<p className="chat-notice" role="status">加载聊天…</p>}>
                     <ChatPage />

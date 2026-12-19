@@ -9,6 +9,7 @@ mod catalog_assets;
 mod chat;
 mod drafts;
 mod project_chat;
+mod squad;
 pub mod db;
 mod error;
 pub mod http;

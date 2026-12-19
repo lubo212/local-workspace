@@ -97,6 +97,19 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
         )
         .route("/api/v1/agents", get(list_agents).post(create_agent))
         .route("/api/v1/agents/{agent_id}", patch(patch_agent))
+        .route("/api/v1/squads", get(list_squads).post(create_squad))
+        .route("/api/v1/squads/{squad_id}", get(get_squad).patch(patch_squad))
+        .route("/api/v1/squads/{squad_id}/members", post(add_squad_member))
+        .route(
+            "/api/v1/squads/{squad_id}/members/{agent_id}",
+            delete(remove_squad_member),
+        )
+        .route("/api/v1/squads/{squad_id}/runs", post(launch_squad))
+        .route("/api/v1/squads/{squad_id}/chat", get(get_squad_chat))
+        .route("/api/v1/squads/{squad_id}/chat/messages", post(send_squad_chat))
+        .route("/api/v1/squad-runs/{run_id}", get(get_squad_run))
+        .route("/api/v1/squad-runs/{run_id}/tasks", post(add_squad_task))
+        .route("/api/v1/squad-runs/{run_id}/stop", post(stop_squad_run))
         .route(
             "/api/v1/agents/{agent_id}/mounts",
             get(get_agent_mounts).put(put_agent_mounts),
@@ -522,6 +535,278 @@ async fn patch_agent(
     }
 }
 
+fn shared_workspace_id(conn: &rusqlite::Connection) -> Result<String, crate::Fail> {
+    agents::shared_workspace(conn)
+}
+
+async fn list_squads(State(state): State<AppState>) -> Response {
+    let db = state.db.lock().expect("db");
+    let workspace_id = match shared_workspace_id(&db.conn) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    match crate::squad::list_squads(&db.conn, &workspace_id) {
+        Ok(rows) => Json(json!({ "squads": rows })).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn get_squad(State(state): State<AppState>, AxumPath(squad_id): AxumPath<String>) -> Response {
+    let db = state.db.lock().expect("db");
+    let workspace_id = match shared_workspace_id(&db.conn) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    match crate::squad::get_squad(&db.conn, &workspace_id, &squad_id) {
+        Ok(squad) => Json(squad).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SquadMemberBody {
+    agent_id: String,
+    role: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateSquadBody {
+    name: String,
+    description: Option<String>,
+    pm_agent_id: String,
+    members: Option<Vec<SquadMemberBody>>,
+}
+
+async fn create_squad(
+    State(state): State<AppState>,
+    body: Result<Json<CreateSquadBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    let workspace_id = match shared_workspace_id(&db.conn) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    let members = body
+        .members
+        .unwrap_or_default()
+        .into_iter()
+        .map(|member| crate::squad::MemberInput {
+            agent_id: member.agent_id,
+            role: member.role.unwrap_or_default(),
+        })
+        .collect::<Vec<_>>();
+    match crate::squad::create_squad(
+        &db.conn,
+        &workspace_id,
+        &body.name,
+        body.description.as_deref().unwrap_or(""),
+        &body.pm_agent_id,
+        &members,
+    ) {
+        Ok(squad) => (StatusCode::CREATED, Json(squad)).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PatchSquadBody {
+    name: Option<String>,
+    description: Option<String>,
+    pm_agent_id: Option<String>,
+    archived: Option<bool>,
+}
+
+async fn patch_squad(
+    State(state): State<AppState>,
+    AxumPath(squad_id): AxumPath<String>,
+    body: Result<Json<PatchSquadBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    let workspace_id = match shared_workspace_id(&db.conn) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    match crate::squad::patch_squad(
+        &db.conn,
+        &workspace_id,
+        &squad_id,
+        body.name.as_deref(),
+        body.description.as_deref(),
+        body.pm_agent_id.as_deref(),
+        body.archived,
+    ) {
+        Ok(squad) => Json(squad).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn add_squad_member(
+    State(state): State<AppState>,
+    AxumPath(squad_id): AxumPath<String>,
+    body: Result<Json<SquadMemberBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    let workspace_id = match shared_workspace_id(&db.conn) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    match crate::squad::add_member(
+        &db.conn,
+        &workspace_id,
+        &squad_id,
+        &body.agent_id,
+        body.role.as_deref().unwrap_or(""),
+    ) {
+        Ok(squad) => (StatusCode::CREATED, Json(squad)).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn remove_squad_member(
+    State(state): State<AppState>,
+    AxumPath((squad_id, agent_id)): AxumPath<(String, String)>,
+) -> Response {
+    let db = state.db.lock().expect("db");
+    let workspace_id = match shared_workspace_id(&db.conn) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    match crate::squad::remove_member(&db.conn, &workspace_id, &squad_id, &agent_id) {
+        Ok(squad) => Json(squad).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SquadTaskBody {
+    title: String,
+    description: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LaunchSquadBody {
+    tasks: Option<Vec<SquadTaskBody>>,
+}
+
+async fn launch_squad(
+    State(state): State<AppState>,
+    AxumPath(squad_id): AxumPath<String>,
+    body: Result<Json<LaunchSquadBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    let workspace_id = match shared_workspace_id(&db.conn) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    let tasks = body
+        .tasks
+        .unwrap_or_default()
+        .into_iter()
+        .map(|task| crate::squad::TaskInput {
+            title: task.title,
+            description: task.description.unwrap_or_default(),
+        })
+        .collect::<Vec<_>>();
+    match crate::squad::launch(&db.conn, &workspace_id, &squad_id, &tasks) {
+        Ok(run) => (StatusCode::CREATED, Json(run)).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn get_squad_chat(State(state): State<AppState>, AxumPath(squad_id): AxumPath<String>) -> Response {
+    let db = state.db.lock().expect("db");
+    match crate::squad::chat_view(&db.conn, &db.workspace_id, &squad_id) {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SendSquadChatBody {
+    content: String,
+}
+
+async fn send_squad_chat(
+    State(state): State<AppState>,
+    AxumPath(squad_id): AxumPath<String>,
+    body: Result<Json<SendSquadChatBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    match crate::squad::chat_send(&db.conn, &db.workspace_id, &squad_id, &body.content) {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn get_squad_run(State(state): State<AppState>, AxumPath(run_id): AxumPath<String>) -> Response {
+    let db = state.db.lock().expect("db");
+    let workspace_id = match shared_workspace_id(&db.conn) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    match crate::squad::get_run(&db.conn, &workspace_id, &run_id) {
+        Ok(run) => Json(run).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn add_squad_task(
+    State(state): State<AppState>,
+    AxumPath(run_id): AxumPath<String>,
+    body: Result<Json<SquadTaskBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    let workspace_id = match shared_workspace_id(&db.conn) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    match crate::squad::add_task(
+        &db.conn,
+        &workspace_id,
+        &run_id,
+        &body.title,
+        body.description.as_deref().unwrap_or(""),
+    ) {
+        Ok(run) => (StatusCode::CREATED, Json(run)).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn stop_squad_run(State(state): State<AppState>, AxumPath(run_id): AxumPath<String>) -> Response {
+    let db = state.db.lock().expect("db");
+    let workspace_id = match shared_workspace_id(&db.conn) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    match crate::squad::stop_run(&db.conn, &workspace_id, &run_id) {
+        Ok(run) => Json(run).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ChatAgentBody {
@@ -791,6 +1076,8 @@ struct FinishBody {
     ok: bool,
     #[serde(default)]
     summary: String,
+    #[serde(default)]
+    share_files: Vec<crate::squad::ShareFile>,
 }
 
 #[derive(Deserialize)]
@@ -894,7 +1181,15 @@ async fn daemon_finish(
         return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
     };
     let db = state.db.lock().expect("db");
-    match agents::finish(&db.conn, &auth, &task_id, &body.run_id, body.ok, &body.summary) {
+    match agents::finish_with_share(
+        &db.conn,
+        &auth,
+        &task_id,
+        &body.run_id,
+        body.ok,
+        &body.summary,
+        &body.share_files,
+    ) {
         Ok(()) => {
             if task_id == crate::chat::SESSION_ID {
                 state.chat_changed.send_replace(());
@@ -1070,6 +1365,7 @@ async fn work_item_context(
             !agent.archived
                 && agent.name != crate::chat::AGENT_NAME
                 && agent.name != crate::drafts::DRAFT_AGENT_NAME
+                && agent.name != crate::squad::PM_AGENT_NAME
         })
         .map(|agent| json!({ "id": agent.id, "name": agent.name, "description": agent.description }))
         .collect();
@@ -1175,6 +1471,7 @@ struct CreateTaskBody {
     due_at: Option<String>,
     description_md: Option<String>,
     agent_id: Option<String>,
+    squad_id: Option<String>,
     theme_id: Option<String>,
 }
 
@@ -1218,6 +1515,7 @@ async fn create_task(
             due_at: body.due_at.as_deref(),
             description_md: body.description_md.as_deref(),
             agent_id: body.agent_id.as_deref(),
+            squad_id: body.squad_id.as_deref(),
             theme_id: body.theme_id.as_deref(),
         },
     ) {
@@ -1287,6 +1585,8 @@ struct PatchTaskBody {
     parent_id: Option<Option<String>>,
     #[serde(default)]
     agent_id: Option<Option<String>>,
+    #[serde(default)]
+    squad_id: Option<Option<String>>,
 }
 
 async fn patch_task(
@@ -1316,6 +1616,7 @@ async fn patch_task(
             label_ids: labels.as_deref(),
             parent_id: body.parent_id.as_ref().map(|value| value.as_deref()),
             agent_id: body.agent_id.as_ref().map(|value| value.as_deref()),
+            squad_id: body.squad_id.as_ref().map(|value| value.as_deref()),
         },
     ) {
         Ok(task) => match tx.commit() {

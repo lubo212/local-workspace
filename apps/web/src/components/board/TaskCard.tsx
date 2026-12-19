@@ -116,9 +116,9 @@ export function TaskCard({
             {label.name}
           </span>
         ))}
-        {task.agentName ? (
+        {task.squadName || task.agentName ? (
           <span className="task-meta-chip" title="交给">
-            {task.agentName}
+            {task.squadName ? `小队 · ${task.squadName}` : task.agentName}
           </span>
         ) : null}
         {childProgress && childProgress.total > 0 ? (

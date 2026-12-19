@@ -14,6 +14,7 @@ import { MainHeader } from "../layout/MainHeader";
 
 const QA_AGENT_NAME = "聊天框";
 const DRAFT_AGENT_NAME = "工作项草稿";
+const PM_AGENT_NAME = "PM";
 
 type Draft = {
   mode: "create" | "edit";
@@ -126,7 +127,7 @@ export function AgentsPage() {
       return;
     }
     const runtimeChosen = Boolean(draft.runtimeId) && runtimes.some((runtime) => runtime.id === draft.runtimeId);
-    const maySkipRuntime = draft.savedName === DRAFT_AGENT_NAME && !draft.runtimeId;
+    const maySkipRuntime = (draft.savedName === DRAFT_AGENT_NAME || draft.savedName === PM_AGENT_NAME) && !draft.runtimeId;
     if (!maySkipRuntime && !runtimeChosen) {
       setDrawerError("请选择运行时");
       return;
@@ -363,6 +364,9 @@ function AgentCard({
           {agent.name === DRAFT_AGENT_NAME ? (
             <StatusBadge size="sm" color="zinc" label="草稿" />
           ) : null}
+          {agent.name === PM_AGENT_NAME ? (
+            <StatusBadge size="sm" color="zinc" label="小队" />
+          ) : null}
         </span>
         {agent.description.trim() ? (
           <span className="agent-card-instructions">{agent.description}</span>
@@ -401,7 +405,7 @@ function AgentCard({
           aria-hidden
         />
         {!agent.runtimeId ? (
-          <span>未指定运行时</span>
+          <span>{agent.name === PM_AGENT_NAME ? "待指定" : "未指定运行时"}</span>
         ) : runtime ? (
           <>
             <span className="agent-card-device">{runtime.deviceName}</span>
@@ -437,7 +441,8 @@ function AgentDrawer({
   onMountsSaved: () => void;
 }) {
   const isCreate = draft.mode === "create";
-  const locked = !isCreate && (draft.savedName === QA_AGENT_NAME || draft.savedName === DRAFT_AGENT_NAME);
+  const locked = !isCreate && (draft.savedName === QA_AGENT_NAME || draft.savedName === DRAFT_AGENT_NAME || draft.savedName === PM_AGENT_NAME);
+  const nameLocked = !isCreate && (draft.savedName === DRAFT_AGENT_NAME || draft.savedName === PM_AGENT_NAME);
   const heading = isCreate
     ? "新建智能体"
     : draft.name.trim() || draft.savedName || "智能体";
@@ -484,14 +489,16 @@ function AgentDrawer({
           placeholder="名字"
           error={Boolean(error && !draft.name.trim())}
           aria-invalid={Boolean(error && !draft.name.trim())}
-          disabled={busy || (!isCreate && draft.savedName === DRAFT_AGENT_NAME)}
+          disabled={busy || nameLocked}
           onChange={(event) => onChange({ name: event.target.value })}
         />
         {locked ? (
           <p className="agent-locked-note">
-            {draft.savedName === DRAFT_AGENT_NAME
-              ? "工作项草稿使用这个智能体，不能删除，也不能改名。"
-              : "答疑使用这个智能体，不能删除。"}
+            {draft.savedName === PM_AGENT_NAME
+              ? "小队使用这个智能体，不能删除，也不能改名。运行时可以指定。"
+              : draft.savedName === DRAFT_AGENT_NAME
+                ? "工作项草稿使用这个智能体，不能删除，也不能改名。"
+                : "答疑使用这个智能体，不能删除。"}
           </p>
         ) : null}
         {!isCreate ? (

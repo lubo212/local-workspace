@@ -62,6 +62,8 @@ pub struct TaskDto {
     pub child_count: i64,
     pub agent_id: Option<String>,
     pub agent_name: Option<String>,
+    pub squad_id: Option<String>,
+    pub squad_name: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -131,6 +133,7 @@ struct TaskRow {
     created_at: String,
     updated_at: String,
     agent_id: Option<String>,
+    squad_id: Option<String>,
 }
 
 fn sql_err(err: rusqlite::Error) -> Fail {
@@ -142,11 +145,16 @@ fn map_task(
     label_ids: Vec<String>,
     child_count: i64,
     agent_names: &std::collections::HashMap<String, String>,
+    squad_names: &std::collections::HashMap<String, String>,
 ) -> TaskDto {
     let agent_name = row
         .agent_id
         .as_ref()
         .and_then(|id| agent_names.get(id).cloned());
+    let squad_name = row
+        .squad_id
+        .as_ref()
+        .and_then(|id| squad_names.get(id).cloned());
     TaskDto {
         id: row.id.clone(),
         project_id: row.project_id.clone(),
@@ -167,7 +175,21 @@ fn map_task(
         child_count,
         agent_id: row.agent_id.clone(),
         agent_name,
+        squad_id: row.squad_id.clone(),
+        squad_name,
     }
+}
+
+fn squad_names(conn: &Connection) -> Result<std::collections::HashMap<String, String>, Fail> {
+    let mut stmt = conn
+        .prepare("SELECT id, name FROM squads")
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .map_err(sql_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql_err)?;
+    Ok(rows.into_iter().collect())
 }
 
 fn read_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRow> {
@@ -189,10 +211,11 @@ fn read_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRow> {
         updated_at: row.get(14)?,
         agent_id: row.get(15)?,
         theme_id: row.get::<_, Option<String>>(16)?.unwrap_or_default(),
+        squad_id: row.get(17)?,
     })
 }
 
-const TASK_COLS: &str = "id, project_id, parent_id, column_id, title, description_md, priority, start_at, due_at, task_type, depth, sort_order, completed_at, created_at, updated_at, agent_id, theme_id";
+const TASK_COLS: &str = "id, project_id, parent_id, column_id, title, description_md, priority, start_at, due_at, task_type, depth, sort_order, completed_at, created_at, updated_at, agent_id, theme_id, squad_id";
 
 fn get_task_row(conn: &Connection, task_id: &str) -> Result<Option<TaskRow>, Fail> {
     conn.query_row(
@@ -238,11 +261,13 @@ fn to_task_dto(conn: &Connection, task_id: &str) -> Result<Option<TaskDto>, Fail
         )
         .map_err(sql_err)?;
     let names = crate::agents::agent_names(conn)?;
+    let squads = squad_names(conn)?;
     Ok(Some(map_task(
         &row,
         labels.get(task_id).cloned().unwrap_or_default(),
         child_count,
         &names,
+        &squads,
     )))
 }
 
@@ -797,6 +822,7 @@ fn tasks_to_dtos(conn: &Connection, rows: &[TaskRow]) -> Result<Vec<TaskDto>, Fa
     let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
     let labels = label_map(conn, &ids)?;
     let names = crate::agents::agent_names(conn)?;
+    let squads = squad_names(conn)?;
     let mut child_count: HashMap<String, i64> = HashMap::new();
     for row in rows {
         if let Some(parent) = &row.parent_id {
@@ -811,6 +837,7 @@ fn tasks_to_dtos(conn: &Connection, rows: &[TaskRow]) -> Result<Vec<TaskDto>, Fa
                 labels.get(&row.id).cloned().unwrap_or_default(),
                 child_count.get(&row.id).copied().unwrap_or(0),
                 &names,
+                &squads,
             )
         })
         .collect())
@@ -914,6 +941,7 @@ pub struct CreateTask<'a> {
     pub due_at: Option<&'a str>,
     pub description_md: Option<&'a str>,
     pub agent_id: Option<&'a str>,
+    pub squad_id: Option<&'a str>,
     pub theme_id: Option<&'a str>,
 }
 
@@ -991,6 +1019,9 @@ pub fn create_task(
     record_activity(conn, &task_id, "created", None, None, Some(title), None)?;
     if let Some(agent_id) = assigned {
         crate::agents::set_task_agent(conn, &task_id, Some(agent_id))?;
+    }
+    if let Some(squad_id) = body.squad_id.map(str::trim).filter(|value| !value.is_empty()) {
+        crate::squad::set_task_squad(conn, &task_id, Some(squad_id))?;
     }
     to_task_dto(conn, &task_id)?.ok_or_else(|| Fail::internal("创建后读取失败"))
 }
@@ -1217,6 +1248,7 @@ pub struct PatchTask<'a> {
     pub label_ids: Option<&'a [String]>,
     pub parent_id: Option<Option<&'a str>>,
     pub agent_id: Option<Option<&'a str>>,
+    pub squad_id: Option<Option<&'a str>>,
 }
 
 pub fn patch_task(conn: &Connection, task_id: &str, body: PatchTask<'_>) -> Result<TaskDto, Fail> {
@@ -1333,6 +1365,12 @@ pub fn patch_task(conn: &Connection, task_id: &str, body: PatchTask<'_>) -> Resu
     .map_err(sql_err)?;
     if let Some(agent_id) = body.agent_id {
         crate::agents::set_task_agent(conn, task_id, agent_id)?;
+        if agent_id.is_some() {
+            crate::squad::set_task_squad(conn, task_id, None)?;
+        }
+    }
+    if let Some(squad_id) = body.squad_id {
+        crate::squad::set_task_squad(conn, task_id, squad_id)?;
     }
     if let Some(label_ids) = body.label_ids {
         let prev = label_map(conn, &[task_id.to_string()])?
@@ -1492,9 +1530,18 @@ pub fn list_calendar(conn: &Connection, project_id: &str, from: &str, to: &str) 
     let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
     let labels = label_map(conn, &ids)?;
     let names = crate::agents::agent_names(conn)?;
+    let squads = squad_names(conn)?;
     Ok(rows
         .iter()
-        .map(|row| map_task(row, labels.get(&row.id).cloned().unwrap_or_default(), 0, &names))
+        .map(|row| {
+            map_task(
+                row,
+                labels.get(&row.id).cloned().unwrap_or_default(),
+                0,
+                &names,
+                &squads,
+            )
+        })
         .collect())
 }
 

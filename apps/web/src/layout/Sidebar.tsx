@@ -1,4 +1,4 @@
-import { BookOpen, Bot, FileText, FolderKanban, LayoutDashboard, Library, LogOut, MessageCircle, Plug, Settings, Tags } from "lucide-react";
+import { BookOpen, Bot, FileText, FolderKanban, LayoutDashboard, Library, LogOut, MessageCircle, Plug, Settings, Tags, Users } from "lucide-react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { Navigation } from "@shadeui/ui";
 import { UI_COPY } from "@goosefs/types";
@@ -14,6 +14,7 @@ function activeNavId(pathname: string, projectIds: string[]): string {
   if (projectId) return `project-${projectId}`;
   if (pathname.startsWith("/journal")) return "journal";
   if (pathname.startsWith("/agents")) return "agents";
+  if (pathname.startsWith("/squads")) return "squads";
   if (pathname === "/chat/drafts" || pathname.startsWith("/chat/drafts/")) return "drafts";
   if (pathname === "/chat" || pathname.startsWith("/chat/")) return "chat";
   if (pathname === "/skills" || pathname.startsWith("/skills/")) return "skills";
@@ -84,6 +85,12 @@ export function Sidebar() {
               label: UI_COPY.agents,
               icon: <Bot {...iconProps} />,
               onClick: go("/agents"),
+            },
+            {
+              id: "squads",
+              label: UI_COPY.squads,
+              icon: <Users {...iconProps} />,
+              onClick: go("/squads"),
             },
             {
               id: "chat",

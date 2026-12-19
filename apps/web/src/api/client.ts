@@ -21,6 +21,9 @@ import type {
   LabelDto,
   AgentDto,
   AgentMounts,
+  SquadDto,
+  SquadChatView,
+  SquadRunDto,
   ChatView,
   DraftCard,
   DraftDetail,
@@ -404,6 +407,52 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(body),
     }),
+  squads: () => request<{ squads: SquadDto[] }>("/api/v1/squads").then((r) => r.squads),
+  squad: (id: string) => request<SquadDto>(`/api/v1/squads/${id}`),
+  createSquad: (body: {
+    name: string;
+    description?: string;
+    pmAgentId: string;
+    members?: { agentId: string; role?: string }[];
+  }) =>
+    request<SquadDto>("/api/v1/squads", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  patchSquad: (
+    id: string,
+    body: { name?: string; description?: string; pmAgentId?: string; archived?: boolean },
+  ) =>
+    request<SquadDto>(`/api/v1/squads/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  addSquadMember: (id: string, body: { agentId: string; role?: string }) =>
+    request<SquadDto>(`/api/v1/squads/${id}/members`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  removeSquadMember: (id: string, agentId: string) =>
+    request<SquadDto>(`/api/v1/squads/${id}/members/${agentId}`, { method: "DELETE" }),
+  squadChat: (id: string) => request<SquadChatView>(`/api/v1/squads/${id}/chat`),
+  sendSquadChat: (id: string, content: string) =>
+    request<SquadChatView>(`/api/v1/squads/${id}/chat/messages`, {
+      method: "POST",
+      body: JSON.stringify({ content }),
+    }),
+  launchSquad: (id: string, tasks: { title: string; description?: string }[]) =>
+    request<SquadRunDto>(`/api/v1/squads/${id}/runs`, {
+      method: "POST",
+      body: JSON.stringify({ tasks }),
+    }),
+  squadRun: (id: string) => request<SquadRunDto>(`/api/v1/squad-runs/${id}`),
+  addSquadTask: (id: string, body: { title: string; description?: string }) =>
+    request<SquadRunDto>(`/api/v1/squad-runs/${id}/tasks`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  stopSquadRun: (id: string) =>
+    request<SquadRunDto>(`/api/v1/squad-runs/${id}/stop`, { method: "POST" }),
   issueDaemonToken: () =>
     request<DaemonTokenIssued>("/api/v1/auth/daemon-token", { method: "POST" }),
   daemonTokens: () =>

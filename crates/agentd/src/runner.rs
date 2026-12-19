@@ -92,6 +92,114 @@ pub(crate) fn work_dir_name(kind: &str, task_id: &str) -> String {
     }
 }
 
+pub(crate) fn squad_session_dir(squad_id: &str, agent_id: &str) -> String {
+    format!("squad-{squad_id}-{agent_id}")
+}
+
+pub(crate) fn squad_share_dir(squad_id: &str) -> String {
+    format!("squad-share-{squad_id}")
+}
+
+pub(crate) fn sync_share(dir: &Path, files: &[crate::api::ShareFile]) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|err| format!("创建共享区失败: {err}"))?;
+    for file in files {
+        let path = safe_share_path(dir, &file.path)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| format!("创建共享区失败: {err}"))?;
+        }
+        let current = fs::read_to_string(&path).unwrap_or_default();
+        if current != file.body {
+            write_readonly(&path, &file.body)?;
+        } else {
+            set_readonly(&path)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn collect_new_share(
+    dir: &Path,
+    known: &[crate::api::ShareFile],
+) -> Result<Vec<crate::api::ShareFile>, String> {
+    let mut known_paths = std::collections::HashSet::new();
+    for file in known {
+        known_paths.insert(file.path.replace('\\', "/"));
+    }
+    let mut out = Vec::new();
+    collect_share_walk(dir, dir, &known_paths, &mut out)?;
+    out.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(out)
+}
+
+fn collect_share_walk(
+    root: &Path,
+    dir: &Path,
+    known: &std::collections::HashSet<String>,
+    out: &mut Vec<crate::api::ShareFile>,
+) -> Result<(), String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("读取共享区失败: {err}"))?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            collect_share_walk(root, &path, known, out)?;
+            continue;
+        }
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|err| format!("共享文件路径无效: {err}"))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if known.contains(&relative) || relative == "说明.md" || relative == "记录" || relative.starts_with("记录/") {
+            continue;
+        }
+        let body = fs::read_to_string(&path).map_err(|err| format!("读取共享文件失败: {err}"))?;
+        out.push(crate::api::ShareFile { path: relative, body });
+    }
+    Ok(())
+}
+
+fn safe_share_path(root: &Path, relative: &str) -> Result<std::path::PathBuf, String> {
+    let relative = relative.trim().replace('\\', "/");
+    if relative.is_empty() || relative.starts_with('/') || relative.contains("..") {
+        return Err("共享文件路径无效".into());
+    }
+    Ok(root.join(relative))
+}
+
+fn write_readonly(path: &Path, body: &str) -> Result<(), String> {
+    if path.exists() {
+        set_writable(path)?;
+    }
+    fs::write(path, body).map_err(|err| format!("写入共享文件失败: {err}"))?;
+    set_readonly(path)
+}
+
+fn set_readonly(path: &Path) -> Result<(), String> {
+    let mut permissions = fs::metadata(path)
+        .map_err(|err| format!("读取共享文件失败: {err}"))?
+        .permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(path, permissions).map_err(|err| format!("锁定共享文件失败: {err}"))
+}
+
+fn set_writable(path: &Path) -> Result<(), String> {
+    let mut permissions = fs::metadata(path)
+        .map_err(|err| format!("读取共享文件失败: {err}"))?
+        .permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    fs::set_permissions(path, permissions).map_err(|err| format!("解锁共享文件失败: {err}"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -120,6 +228,28 @@ mod tests {
         assert_eq!(super::work_dir_name("chat", "qa-chat-session"), "chat-qa-chat-session");
         assert_eq!(super::work_dir_name("board", "task-1"), "task-1");
         assert_eq!(super::work_dir_name("", "task-1"), "task-1");
+        assert_eq!(super::squad_session_dir("s1", "a1"), "squad-s1-a1");
+        assert_eq!(super::squad_share_dir("s1"), "squad-share-s1");
+    }
+
+    #[test]
+    fn share_dir_restores_old_files_and_collects_only_new_ones() {
+        let dir = std::env::temp_dir().join(format!("goosefs-share-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let known = vec![crate::api::ShareFile {
+            path: "说明.md".into(),
+            body: "原文".into(),
+        }];
+        super::sync_share(&dir, &known).unwrap();
+        std::fs::write(dir.join("说明.md"), "被改了").ok();
+        super::sync_share(&dir, &known).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("说明.md")).unwrap(), "原文");
+        std::fs::write(dir.join("笔记.md"), "新内容").unwrap();
+        let added = super::collect_new_share(&dir, &known).unwrap();
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].path, "笔记.md");
+        assert_eq!(added[0].body, "新内容");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

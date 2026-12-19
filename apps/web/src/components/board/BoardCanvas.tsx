@@ -70,6 +70,7 @@ function emptyDraft(columnId: string): TaskDraft {
     columnId,
     labelIds: [],
     agentId: null,
+    squadId: null,
   };
 }
 
@@ -329,6 +330,7 @@ export function BoardCanvas({ board, onBoardChange, aggregate, focusThemeId }: P
       columnId?: string;
       labelIds?: string[];
       agentId?: string | null;
+      squadId?: string | null;
     },
   ) => {
     try {
@@ -357,6 +359,7 @@ export function BoardCanvas({ board, onBoardChange, aggregate, focusThemeId }: P
       dueAt: draft.dueAt,
       labelIds: draft.labelIds,
       agentId: draft.agentId,
+      squadId: draft.squadId,
       themeId,
     });
     upsertTask(created);

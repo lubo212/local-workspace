@@ -55,6 +55,7 @@ pub fn open(raw_path: &str) -> Result<Db, Fail> {
     ensure_schema(&conn)?;
     ensure_agent_schema(&conn)?;
     ensure_theme_schema(&conn)?;
+    ensure_squad_schema(&conn)?;
     ensure_routing_fields(&conn)?;
     crate::catalog::ensure_schema(&conn)?;
     crate::catalog_assets::ensure_schema(&conn)?;
@@ -64,6 +65,7 @@ pub fn open(raw_path: &str) -> Result<Db, Fail> {
     let workspace_id = seed_if_empty(&conn)?;
     crate::drafts::ensure_schema(&conn)?;
     crate::drafts::ensure_agent(&conn)?;
+    crate::squad::ensure_pm_agent(&conn)?;
     crate::store::backfill_themes(&conn)?;
     auth::upgrade_stub_passwords(&conn)?;
     auth::ensure_api_credentials(&conn)?;
@@ -507,11 +509,132 @@ fn ensure_theme_schema(conn: &Connection) -> Result<(), Fail> {
         conn.execute("ALTER TABLE tasks ADD COLUMN theme_id TEXT", [])
             .map_err(|err| Fail::internal(format!("主题迁移失败: {err}")))?;
     }
+    if table_exists(conn, "tasks")? && !column_exists(conn, "tasks", "squad_id")? {
+        conn.execute("ALTER TABLE tasks ADD COLUMN squad_id TEXT", [])
+            .map_err(|err| Fail::internal(format!("主题迁移失败: {err}")))?;
+    }
     if table_exists(conn, "tasks")? {
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS tasks_project_theme_idx ON tasks(project_id, theme_id);",
         )
         .map_err(|err| Fail::internal(format!("主题迁移失败: {err}")))?;
+    }
+    Ok(())
+}
+
+/// 已有库不会重跑 drizzle。小队表每次启动补齐，规则不写在这里。
+fn ensure_squad_schema(conn: &Connection) -> Result<(), Fail> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS squads (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            pm_agent_id TEXT NOT NULL,
+            archived INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS squads_workspace_idx ON squads(workspace_id, updated_at);
+        CREATE TABLE IF NOT EXISTS squad_members (
+            squad_id TEXT NOT NULL,
+            agent_id TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (squad_id, agent_id)
+        );
+        CREATE TABLE IF NOT EXISTS squad_runs (
+            id TEXT PRIMARY KEY,
+            squad_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS squad_runs_squad_idx ON squad_runs(squad_id, status);
+        CREATE TABLE IF NOT EXISTS squad_tasks (
+            id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL,
+            assignee_agent_id TEXT,
+            session_id TEXT,
+            arrangement TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS squad_tasks_run_idx ON squad_tasks(run_id, status);
+        CREATE TABLE IF NOT EXISTS squad_messages (
+            id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            task_id TEXT,
+            author_agent_id TEXT,
+            body TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS squad_messages_run_idx ON squad_messages(run_id, created_at);
+        CREATE TABLE IF NOT EXISTS squad_turns (
+            id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            task_id TEXT,
+            agent_id TEXT NOT NULL,
+            runtime_id TEXT NOT NULL,
+            daemon_token_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            status TEXT NOT NULL,
+            error TEXT,
+            started_at TEXT NOT NULL,
+            finished_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS squad_turns_agent_idx ON squad_turns(agent_id, status);
+        CREATE TABLE IF NOT EXISTS squad_sessions (
+            squad_id TEXT NOT NULL,
+            agent_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (squad_id, agent_id)
+        );
+        CREATE TABLE IF NOT EXISTS squad_share_files (
+            id TEXT PRIMARY KEY,
+            squad_id TEXT NOT NULL,
+            run_id TEXT,
+            path TEXT NOT NULL,
+            body TEXT NOT NULL,
+            author_agent_id TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE (squad_id, path)
+        );
+        CREATE INDEX IF NOT EXISTS squad_share_squad_idx ON squad_share_files(squad_id, created_at);",
+    )
+    .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
+    if table_exists(conn, "squad_tasks")? && !column_exists(conn, "squad_tasks", "background")? {
+        conn.execute(
+            "ALTER TABLE squad_tasks ADD COLUMN background TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
+    }
+    if table_exists(conn, "squad_tasks")? && !column_exists(conn, "squad_tasks", "board_task_id")? {
+        conn.execute("ALTER TABLE squad_tasks ADD COLUMN board_task_id TEXT", [])
+            .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
+    }
+    if table_exists(conn, "squads")? && !column_exists(conn, "squads", "chat_phase")? {
+        conn.execute(
+            "ALTER TABLE squads ADD COLUMN chat_phase TEXT NOT NULL DEFAULT 'idle'",
+            [],
+        )
+        .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
+    }
+    if table_exists(conn, "squads")? && !column_exists(conn, "squads", "chat_follow_up")? {
+        conn.execute("ALTER TABLE squads ADD COLUMN chat_follow_up TEXT", [])
+            .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
+    }
+    if table_exists(conn, "squads")? && !column_exists(conn, "squads", "pm_needed")? {
+        conn.execute(
+            "ALTER TABLE squads ADD COLUMN pm_needed INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
     }
     Ok(())
 }

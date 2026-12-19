@@ -7,6 +7,7 @@ import {
   type BoardColumnDto,
   type BoardColumnKey,
   type AgentDto,
+  type SquadDto,
   type LabelDto,
   type TaskDto,
   type TaskPriority,
@@ -27,6 +28,7 @@ export type TaskDraft = {
   columnId: string;
   labelIds: string[];
   agentId: string | null;
+  squadId: string | null;
 };
 
 type Props = {
@@ -53,6 +55,7 @@ type Props = {
       columnId?: string;
       labelIds?: string[];
       agentId?: string | null;
+      squadId?: string | null;
     },
   ) => Promise<void>;
   onDelete?: () => Promise<void>;
@@ -103,6 +106,7 @@ export function TaskDetailDrawer({
   const [dateInvalid, setDateInvalid] = useState(false);
   const [collabRefresh, setCollabRefresh] = useState(0);
   const [agents, setAgents] = useState<AgentDto[]>([]);
+  const [squads, setSquads] = useState<SquadDto[]>([]);
   const hydratedKeyRef = useRef<string | null>(null);
   const titleInputId = useId();
   const startDateId = useId();
@@ -119,6 +123,14 @@ export function TaskDetailDrawer({
       })
       .catch(() => {
         if (!cancelled) setAgents([]);
+      });
+    api
+      .squads()
+      .then((rows) => {
+        if (!cancelled) setSquads(rows.filter((squad) => !squad.archived));
+      })
+      .catch(() => {
+        if (!cancelled) setSquads([]);
       });
     return () => {
       cancelled = true;
@@ -164,8 +176,10 @@ export function TaskDetailDrawer({
   const priority = isCreate ? draft!.priority : task!.priority;
   const labelIds = isCreate ? draft!.labelIds : task!.labelIds;
   const agentId = isCreate ? (draft!.agentId ?? "") : (task!.agentId ?? "");
+  const squadId = isCreate ? (draft!.squadId ?? "") : (task!.squadId ?? "");
+  const assignValue = squadId ? `squad:${squadId}` : agentId;
   const assignOptions = agents.filter(
-    (agent) => agent.name !== "工作项草稿" && (!agent.archived || agent.id === agentId),
+    (agent) => agent.name !== "工作项草稿" && agent.name !== "PM" && (!agent.archived || agent.id === agentId),
   );
   const column = columns.find((c) => c.id === columnId);
   const canSubmit = title.trim().length > 0;
@@ -476,13 +490,15 @@ export function TaskDetailDrawer({
           <label className="prop-row">
             <span>{UI_COPY.assignTo}</span>
             <select
-              value={agentId}
+              value={assignValue}
               onChange={(e) => {
-                const next = e.target.value || null;
+                const raw = e.target.value;
+                const nextSquad = raw.startsWith("squad:") ? raw.slice("squad:".length) : null;
+                const nextAgent = nextSquad ? null : raw || null;
                 if (isCreate) {
-                  onDraftChange({ agentId: next });
+                  onDraftChange({ agentId: nextAgent, squadId: nextSquad });
                 } else if (task) {
-                  void patchAndRefresh(task.id, { agentId: next });
+                  void patchAndRefresh(task.id, { agentId: nextAgent, squadId: nextSquad });
                 }
               }}
             >
@@ -491,6 +507,11 @@ export function TaskDetailDrawer({
                 <option key={agent.id} value={agent.id}>
                   {agent.name}
                   {agent.archived ? "（已归档）" : ""}
+                </option>
+              ))}
+              {squads.map((squad) => (
+                <option key={squad.id} value={`squad:${squad.id}`}>
+                  小队 · {squad.name}
                 </option>
               ))}
             </select>

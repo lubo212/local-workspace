@@ -582,6 +582,7 @@ pub fn promote(conn: &Connection, workspace_id: &str, draft_id: &str) -> Result<
             due_at: row.due_at.as_deref(),
             description_md: Some(&row.description_md),
             agent_id: row.agent_id.as_deref(),
+            squad_id: None,
             theme_id: Some(&theme_id),
         },
     )?;
@@ -601,6 +602,7 @@ pub fn promote(conn: &Connection, workspace_id: &str, draft_id: &str) -> Result<
                 due_at: item.due_at.as_deref(),
                 description_md: Some(&item.description_md),
                 agent_id: item.agent_id.as_deref(),
+                squad_id: None,
                 theme_id: None,
             },
         )?;
@@ -698,6 +700,8 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         skills: mounted.skills,
         mcp_servers: mounted.mcp_servers,
         work_path: String::new(),
+        squad_id: String::new(),
+        share_files: Vec::new(),
     }))
 }
 

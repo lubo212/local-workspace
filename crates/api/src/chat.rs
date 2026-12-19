@@ -635,6 +635,8 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         skills: mounted.skills,
         mcp_servers: mounted.mcp_servers,
         work_path: String::new(),
+        squad_id: String::new(),
+        share_files: Vec::new(),
     }))
 }
 
@@ -1080,6 +1082,7 @@ mod tests {
                 due_at: None,
                 description_md: None,
                 agent_id: Some(&created.agent.as_ref().unwrap().id),
+                squad_id: None,
                 theme_id: None,
             },
         )

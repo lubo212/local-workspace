@@ -32,7 +32,7 @@ export function ProjectsPage() {
   }, []);
 
   const chatAgents = agents.filter(
-    (agent) => !agent.archived && agent.name !== "聊天框" && agent.name !== "工作项草稿",
+    (agent) => !agent.archived && agent.name !== "聊天框" && agent.name !== "工作项草稿" && agent.name !== "PM",
   );
 
   const onAgent = async (projectId: string, agentId: string) => {

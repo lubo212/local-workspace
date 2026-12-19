@@ -35,6 +35,17 @@ pub struct ClaimedTask {
     pub mcp_servers: Vec<ClaimedMount>,
     #[serde(default)]
     pub work_path: String,
+    #[serde(default)]
+    pub squad_id: String,
+    #[serde(default)]
+    pub share_files: Vec<ShareFile>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareFile {
+    pub path: String,
+    pub body: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -305,7 +316,22 @@ impl Client {
     }
 
     pub fn finish(&self, task_id: &str, run_id: &str, ok: bool, summary: &str) -> Result<(), String> {
+        self.finish_with_share(task_id, run_id, ok, summary, &[])
+    }
+
+    pub fn finish_with_share(
+        &self,
+        task_id: &str,
+        run_id: &str,
+        ok: bool,
+        summary: &str,
+        share_files: &[ShareFile],
+    ) -> Result<(), String> {
         let summary: String = summary.chars().take(8000).collect();
+        let files: Vec<Value> = share_files
+            .iter()
+            .map(|file| json!({ "path": file.path, "body": file.body }))
+            .collect();
         self.agent
             .post(&format!(
                 "{}/api/v1/daemon/tasks/{task_id}/finish",
@@ -316,6 +342,7 @@ impl Client {
                 "runId": run_id,
                 "ok": ok,
                 "summary": summary,
+                "shareFiles": files,
             }))
             .map_err(explain)?;
         Ok(())

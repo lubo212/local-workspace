@@ -78,6 +78,10 @@ pub struct ClaimedTask {
     pub mcp_servers: Vec<ClaimedMount>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub work_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub squad_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub share_files: Vec<crate::squad::ShareFile>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -279,7 +283,7 @@ pub fn create_agent(
 ) -> Result<AgentDto, Fail> {
     let description = agent_description(description)?;
     let name = trim_required(name, "名字", 80)?;
-    if name == crate::drafts::DRAFT_AGENT_NAME {
+    if name == crate::drafts::DRAFT_AGENT_NAME || name == crate::squad::PM_AGENT_NAME {
         return Err(Fail::bad("这个名字留给工作台"));
     }
     if !runtime_in_workspace(conn, workspace_id, runtime_id)? {
@@ -321,7 +325,13 @@ pub fn patch_agent(
         .into_iter()
         .find(|agent| agent.id == agent_id)
         .ok_or_else(|| Fail::not_found("智能体不存在"))?;
+    if name.as_deref().map(str::trim) == Some(crate::squad::PM_AGENT_NAME)
+        && current.name != crate::squad::PM_AGENT_NAME
+    {
+        return Err(Fail::bad("这个名字留给工作台"));
+    }
     let locked_name = current.name == crate::drafts::DRAFT_AGENT_NAME;
+    let pm_locked = current.name == crate::squad::PM_AGENT_NAME;
     let name = if let Some(name) = name {
         trim_required(name, "名字", 80)?
     } else {
@@ -343,6 +353,14 @@ pub fn patch_agent(
         }
         if archived {
             return Err(Fail::bad("工作项草稿不能删除"));
+        }
+    }
+    if pm_locked {
+        if name != crate::squad::PM_AGENT_NAME {
+            return Err(Fail::bad("PM 的名字不能改"));
+        }
+        if archived {
+            return Err(Fail::bad("PM 不能删除"));
         }
     }
     let now = now_iso();
@@ -784,7 +802,7 @@ pub fn validate_agent_for_project(conn: &Connection, project_id: &str, agent_id:
     if archived != 0 {
         return Err(Fail::bad("智能体不存在或已归档"));
     }
-    if name == crate::drafts::DRAFT_AGENT_NAME {
+    if name == crate::drafts::DRAFT_AGENT_NAME || name == crate::squad::PM_AGENT_NAME {
         return Err(Fail::bad("这个智能体不能被指派"));
     }
     Ok(())
@@ -885,6 +903,10 @@ pub fn claim(conn: &mut Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         tx.commit().map_err(sql_err)?;
         return Ok(Some(claimed));
     }
+    if let Some(claimed) = crate::squad::try_claim(&tx, auth, &daemon_id)? {
+        tx.commit().map_err(sql_err)?;
+        return Ok(Some(claimed));
+    }
     let candidate: Option<ClaimCandidate> = tx
         .query_row(
             "SELECT t.id, t.title, t.description_md, a.id, a.description, r.provider, r.id, t.column_id, c.key, c.workspace_id, p.work_path
@@ -897,6 +919,7 @@ pub fn claim(conn: &mut Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
                AND t.agent_id IS NOT NULL
                AND a.archived = 0
                AND a.name != '工作项草稿'
+               AND a.name != 'PM'
                AND r.daemon_id = ?1
                AND (
                  c.key = 'todo'
@@ -1064,6 +1087,8 @@ pub fn claim(conn: &mut Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         skills: mounted.skills,
         mcp_servers: mounted.mcp_servers,
         work_path: String::new(),
+        squad_id: String::new(),
+        share_files: Vec::new(),
     };
     tx.commit().map_err(sql_err)?;
     Ok(Some(claimed))
@@ -1083,6 +1108,7 @@ fn owner(conn: &Connection, user_id: &str) -> Result<AuthUser, Fail> {
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn finish(
     conn: &Connection,
     auth: &DaemonAuth,
@@ -1091,6 +1117,21 @@ pub fn finish(
     ok: bool,
     summary: &str,
 ) -> Result<(), Fail> {
+    finish_with_share(conn, auth, task_id, run_id, ok, summary, &[])
+}
+
+pub fn finish_with_share(
+    conn: &Connection,
+    auth: &DaemonAuth,
+    task_id: &str,
+    run_id: &str,
+    ok: bool,
+    summary: &str,
+    share_files: &[crate::squad::ShareFile],
+) -> Result<(), Fail> {
+    if crate::squad::finish_if_squad(conn, auth, task_id, run_id, ok, summary, share_files)? {
+        return Ok(());
+    }
     if crate::chat::finish_if_chat(conn, auth, task_id, run_id, ok, summary)? {
         return Ok(());
     }
@@ -1423,6 +1464,7 @@ mod tests {
                     due_at: None,
                     description_md: Some("描述"),
                     agent_id: Some(&agent.id),
+                    squad_id: None,
                     theme_id: None,
                 },
             )
@@ -1504,6 +1546,7 @@ mod tests {
                 due_at: None,
                 description_md: Some("先写草稿"),
                 agent_id: Some(&agent.id),
+                squad_id: None,
                 theme_id: None,
             },
         )
@@ -1625,6 +1668,7 @@ mod tests {
                 due_at: None,
                 description_md: None,
                 agent_id: Some(&agent.id),
+                squad_id: None,
                 theme_id: None,
             },
         )
@@ -1803,6 +1847,7 @@ mod tests {
                 due_at: None,
                 description_md: Some("描述"),
                 agent_id: Some(&agent.id),
+                squad_id: None,
                 theme_id: None,
             },
         )

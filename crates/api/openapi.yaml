@@ -663,6 +663,86 @@
         "responses": { "201": { "description": "已创建" } }
       }
     },
+    "/api/v1/squads": {
+      "get": {
+        "tags": ["小队"],
+        "summary": "小队名册",
+        "responses": { "200": { "description": "含成员和未结束的运行" } }
+      },
+      "post": {
+        "tags": ["小队"],
+        "summary": "新建小队。必须有 PM，不能选聊天框或工作项草稿",
+        "responses": { "201": { "description": "已创建" }, "400": { "description": "名称、PM 或成员无效" } }
+      }
+    },
+    "/api/v1/squads/{squad_id}": {
+      "get": {
+        "tags": ["小队"],
+        "summary": "小队详情",
+        "responses": { "200": { "description": "名册和共享资源区" }, "404": { "description": "小队不存在" } }
+      },
+      "patch": {
+        "tags": ["小队"],
+        "summary": "改名册。有未结束运行时不能归档",
+        "responses": { "200": { "description": "已更新" }, "400": { "description": "校验失败" } }
+      }
+    },
+    "/api/v1/squads/{squad_id}/members": {
+      "post": {
+        "tags": ["小队"],
+        "summary": "增加成员",
+        "responses": { "201": { "description": "名册" }, "400": { "description": "成员无效或已在小队里" } }
+      }
+    },
+    "/api/v1/squads/{squad_id}/members/{agent_id}": {
+      "delete": {
+        "tags": ["小队"],
+        "summary": "移出成员",
+        "responses": { "200": { "description": "名册" }, "404": { "description": "成员不在小队里" } }
+      }
+    },
+    "/api/v1/squads/{squad_id}/chat": {
+      "get": {
+        "tags": ["小队"],
+        "summary": "小队和 PM 的聊天",
+        "responses": { "200": { "description": "聊天" }, "404": { "description": "小队不存在" } }
+      }
+    },
+    "/api/v1/squads/{squad_id}/chat/messages": {
+      "post": {
+        "tags": ["小队"],
+        "summary": "对人说一句，叫醒 PM",
+        "responses": { "200": { "description": "聊天" }, "400": { "description": "空内容、运行时未指定或不在线" } }
+      }
+    },
+    "/api/v1/squads/{squad_id}/runs": {
+      "post": {
+        "tags": ["小队"],
+        "summary": "拉起一次运行。tasks 为空则待命，不产生执行回合",
+        "responses": { "201": { "description": "运行" }, "400": { "description": "已归档、重复拉起、空标题或重名任务" } }
+      }
+    },
+    "/api/v1/squad-runs/{run_id}": {
+      "get": {
+        "tags": ["小队"],
+        "summary": "运行里的任务、背景、缺前置状态和消息",
+        "responses": { "200": { "description": "运行" }, "404": { "description": "运行不存在" } }
+      }
+    },
+    "/api/v1/squad-runs/{run_id}/tasks": {
+      "post": {
+        "tags": ["小队"],
+        "summary": "向待命或进行中的运行追加任务，并叫醒 PM",
+        "responses": { "201": { "description": "运行" }, "400": { "description": "空标题、重名，或运行已结束" } }
+      }
+    },
+    "/api/v1/squad-runs/{run_id}/stop": {
+      "post": {
+        "tags": ["小队"],
+        "summary": "停掉这次运行。名册还在，可以再拉起",
+        "responses": { "200": { "description": "已停止" }, "400": { "description": "运行已经结束" } }
+      }
+    },
     "/api/v1/skills": { "$ref": "#/components/pathItems/CatalogCollection" },
     "/api/v1/skills/{id}": { "$ref": "#/components/pathItems/CatalogItem" },
     "/api/v1/mcp-servers": { "$ref": "#/components/pathItems/CatalogCollection" },

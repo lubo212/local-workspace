@@ -78,7 +78,7 @@ pub fn run(config: Config) -> Result<(), String> {
         }
         if Instant::now() >= next_claim {
             match client.claim(&config.daemon_id) {
-                Ok(Some(task)) => {
+                Ok(Some(mut task)) => {
                     log(&format!("领到任务 {}", task.task_id));
                     let cli = known
                         .iter()
@@ -86,9 +86,27 @@ pub fn run(config: Config) -> Result<(), String> {
                         .map(|item| item.path.clone());
                     let dir = if task.kind == "project" {
                         std::path::PathBuf::from(task.work_path.trim())
+                    } else if task.kind == "squad" {
+                        config::work_root()?.join(runner::squad_session_dir(&task.squad_id, &task.agent_id))
                     } else {
                         config::work_root()?.join(runner::work_dir_name(&task.kind, &task.task_id))
                     };
+                    let share_dir = if task.kind == "squad" {
+                        Some(config::work_root()?.join(runner::squad_share_dir(&task.squad_id)))
+                    } else {
+                        None
+                    };
+                    if let Some(share_dir) = share_dir.as_ref() {
+                        if let Err(err) = runner::sync_share(share_dir, &task.share_files) {
+                            let _ = client.finish(&task.task_id, &task.run_id, false, &err);
+                            next_claim = Instant::now() + Duration::from_secs(5);
+                            continue;
+                        }
+                        task.prompt.push_str(&format!(
+                            "\n\n共享资源区：{}\n只能读已有文件，只能新增文件，不能改已写入的内容。",
+                            share_dir.display()
+                        ));
+                    }
                     let prepared = if task.kind == "project" {
                         if !dir.is_dir() {
                             Err("工作路径不存在".to_string())
@@ -113,7 +131,12 @@ pub fn run(config: Config) -> Result<(), String> {
                         }
                         Err(err) => (false, err),
                     };
-                    if let Err(err) = client.finish(&task.task_id, &task.run_id, ok, &summary) {
+                    let mut added = Vec::new();
+                    if let Some(share_dir) = share_dir.as_ref() {
+                        let _ = runner::sync_share(share_dir, &task.share_files);
+                        added = runner::collect_new_share(share_dir, &task.share_files).unwrap_or_default();
+                    }
+                    if let Err(err) = client.finish_with_share(&task.task_id, &task.run_id, ok, &summary, &added) {
                         log(&format!("回写结果失败: {err}"));
                     } else {
                         log(if ok { "任务完成" } else { "任务失败" });

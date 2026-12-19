@@ -10,7 +10,11 @@ use crate::error::Fail;
 use crate::store;
 use crate::time::now_iso;
 
-const RESERVED: &[&str] = &[chat::AGENT_NAME, crate::drafts::DRAFT_AGENT_NAME];
+const RESERVED: &[&str] = &[
+    chat::AGENT_NAME,
+    crate::drafts::DRAFT_AGENT_NAME,
+    crate::squad::PM_AGENT_NAME,
+];
 
 pub fn session_id(project_id: &str) -> String {
     format!("project-{project_id}")
@@ -107,7 +111,7 @@ pub fn set_agent(
             return Err(Fail::bad("这个智能体已删除"));
         }
         if RESERVED.contains(&name.as_str()) {
-            return Err(Fail::bad("聊天框和工作项草稿不能挂到项目上"));
+            return Err(Fail::bad("聊天框、工作项草稿和 PM 不能挂到项目上"));
         }
     }
     tx.execute(
@@ -207,6 +211,7 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
                AND a.archived = 0
                AND a.name != ?2
                AND a.name != ?3
+               AND a.name != 'PM'
                AND a.acp_connection_count = 0
                AND r.daemon_id = ?4
                AND r.status = 'online'
@@ -285,6 +290,8 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         skills: mounted.skills,
         mcp_servers: mounted.mcp_servers,
         work_path,
+        squad_id: String::new(),
+        share_files: Vec::new(),
     }))
 }
 
@@ -416,7 +423,7 @@ fn block_reason(conn: &Connection, workspace_id: &str, bound: &Bound) -> Result<
         return Ok(Some("这个智能体已删除".to_string()));
     }
     if bound.agent_name.as_deref().is_some_and(|name| RESERVED.contains(&name)) {
-        return Ok(Some("聊天框和工作项草稿不能挂到项目上".to_string()));
+        return Ok(Some("聊天框、工作项草稿和 PM 不能挂到项目上".to_string()));
     }
     let runtime = agents::list_runtimes(conn, workspace_id)?
         .into_iter()
