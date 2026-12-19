@@ -743,6 +743,18 @@
         "responses": { "200": { "description": "已停止" }, "400": { "description": "运行已经结束" } }
       }
     },
+    "/api/v1/squad-layer/mounts": {
+      "get": {
+        "tags": ["小队"],
+        "summary": "小队层共享的 Skill 和 MCP 挂载",
+        "responses": { "200": { "description": "与智能体挂载相同：skills 和 mcpServers" } }
+      },
+      "put": {
+        "tags": ["小队"],
+        "summary": "替换小队层共享挂载。Skill 要有 SKILL.md，MCP 要有配置，每类最多 32 个",
+        "responses": { "200": { "description": "已保存" }, "400": { "description": "编号无效、未就绪或超过上限" } }
+      }
+    },
     "/api/v1/skills": { "$ref": "#/components/pathItems/CatalogCollection" },
     "/api/v1/skills/{id}": { "$ref": "#/components/pathItems/CatalogItem" },
     "/api/v1/mcp-servers": { "$ref": "#/components/pathItems/CatalogCollection" },

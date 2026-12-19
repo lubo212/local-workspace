@@ -21,6 +21,8 @@ import type {
   LabelDto,
   AgentDto,
   AgentMounts,
+  SaveMountsBody,
+  SquadLayerMounts,
   SquadDto,
   SquadChatView,
   SquadRunDto,
@@ -403,9 +405,16 @@ export const api = {
     request<AgentMounts>(`/api/v1/agents/${agentId}/mounts`),
   saveAgentMounts: (
     agentId: string,
-    body: { skillIds: string[]; mcpServerIds: string[] },
+    body: SaveMountsBody,
   ) =>
     request<AgentMounts>(`/api/v1/agents/${agentId}/mounts`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  squadLayerMounts: () =>
+    request<SquadLayerMounts>("/api/v1/squad-layer/mounts"),
+  saveSquadLayerMounts: (body: SaveMountsBody) =>
+    request<SquadLayerMounts>("/api/v1/squad-layer/mounts", {
       method: "PUT",
       body: JSON.stringify(body),
     }),

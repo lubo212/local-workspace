@@ -35,6 +35,8 @@ pnpm --filter @goosefs/web build   # 可选；只看页面时用 dev
 cargo run --manifest-path crates/api/Cargo.toml
 # → http://localhost:8787/api/v1/health
 # DATABASE_PATH 默认 tmp/workbench.sqlite
+# 聊天附件默认 SHARE_ROOT/chat-attachments/<会话 id>/<附件 id>
+# SHARE_ROOT 默认 /agentdrive/Anydev/bollu/share；ATTACHMENT_ROOT 可直接指定附件根
 
 # 终端 2
 pnpm --filter @goosefs/web dev

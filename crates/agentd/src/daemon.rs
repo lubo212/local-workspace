@@ -319,6 +319,8 @@ fn stage_attachments(client: &Client, task: &crate::api::ClaimedTask, dir: &Path
     fs::create_dir_all(&folder).map_err(|err| format!("准备附件目录失败: {err}"))?;
     let mut staged = Vec::new();
     for item in &task.attachments {
+        // 权威文件在 API 机器的 share/chat-attachments/<会话 id>/<附件 id>。
+        // 守护进程不直接读那棵目录，只按附件编号向 API 取回。
         let bytes = client.download_chat_attachment(&item.id)?;
         let file_name = format!("{}-{}", item.id, safe_file_name(&item.name));
         let path = folder.join(&file_name);

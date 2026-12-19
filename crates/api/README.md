@@ -12,4 +12,7 @@ cargo run --manifest-path crates/api/Cargo.toml
 # DATABASE_PATH 默认 tmp/workbench.sqlite
 # PORT 默认 8787
 # WEB_DIST 指向 apps/web/dist 时同时托管页面
+# 聊天附件默认写到 SHARE_ROOT/chat-attachments/<会话 id>/<附件 id>
+# SHARE_ROOT 默认 /agentdrive/Anydev/bollu/share；也可用 ATTACHMENT_ROOT 直接指定附件根
+# 主聊天会话 id 是 qa-chat-session。API 看不见 share 树时才退回 DATABASE_PATH 旁边的 chat-attachments
 ```

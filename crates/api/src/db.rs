@@ -15,6 +15,7 @@ pub struct Db {
     pub conn: Connection,
     pub workspace_id: String,
     pub(crate) path: PathBuf,
+    pub attachment_root: PathBuf,
 }
 
 pub fn repo_root() -> PathBuf {
@@ -67,12 +68,15 @@ pub fn open(raw_path: &str) -> Result<Db, Fail> {
     ensure_chat_queue_schema(&conn)?;
     crate::drafts::ensure_agent(&conn)?;
     crate::squad::ensure_pm_agent(&conn)?;
+    crate::agents::lock_required_agents(&conn)?;
     crate::store::backfill_themes(&conn)?;
     clear_work_item_agents(&conn)?;
     auth::upgrade_stub_passwords(&conn)?;
     auth::ensure_api_credentials(&conn)?;
     auth::purge_expired_sessions(&conn)?;
-    Ok(Db { conn, workspace_id, path })
+    let attachment_root = crate::chat::attachment_dir(&path);
+    crate::chat::migrate_legacy_attachments(&conn, &path, &attachment_root)?;
+    Ok(Db { conn, workspace_id, path, attachment_root })
 }
 
 fn table_exists(conn: &Connection, name: &str) -> Result<bool, Fail> {

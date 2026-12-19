@@ -269,6 +269,15 @@ export const AgentMountsSchema = z.object({
 export type AgentMounts = z.infer<typeof AgentMountsSchema>;
 export type AgentDto = z.infer<typeof AgentDtoSchema>;
 
+/** 小队层共享挂载，形状与智能体挂载相同。 */
+export const SquadLayerMountsSchema = AgentMountsSchema;
+export type SquadLayerMounts = AgentMounts;
+export const SaveMountsBodySchema = z.object({
+  skillIds: z.array(z.string()),
+  mcpServerIds: z.array(z.string()),
+});
+export type SaveMountsBody = z.infer<typeof SaveMountsBodySchema>;
+
 export const SquadMemberDtoSchema = z.object({
   agentId: z.string(),
   name: z.string(),

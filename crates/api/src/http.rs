@@ -114,6 +114,10 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
             "/api/v1/agents/{agent_id}/mounts",
             get(get_agent_mounts).put(put_agent_mounts),
         )
+        .route(
+            "/api/v1/squad-layer/mounts",
+            get(get_squad_layer_mounts).put(put_squad_layer_mounts),
+        )
         .merge(catalog_routes("/api/v1/skills", Catalog::Skills))
         .merge(catalog_routes("/api/v1/mcp-servers", Catalog::McpServers))
         .route(
@@ -422,6 +426,41 @@ async fn put_agent_mounts(
         &db.conn,
         &workspace_id,
         &agent_id,
+        &body.skill_ids,
+        &body.mcp_server_ids,
+    ) {
+        Ok(rows) => Json(rows).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn get_squad_layer_mounts(State(state): State<AppState>) -> Response {
+    let db = state.db.lock().expect("db");
+    let workspace_id = match agents::shared_workspace(&db.conn) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    match agents::squad_layer_mounts(&db.conn, &workspace_id) {
+        Ok(rows) => Json(rows).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn put_squad_layer_mounts(
+    State(state): State<AppState>,
+    body: Result<Json<MountsBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let db = state.db.lock().expect("db");
+    let workspace_id = match agents::shared_workspace(&db.conn) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    match agents::replace_squad_layer_mounts(
+        &db.conn,
+        &workspace_id,
         &body.skill_ids,
         &body.mcp_server_ids,
     ) {
@@ -939,7 +978,7 @@ async fn send_chat_message(State(state): State<AppState>, request: Request) -> R
         Err(response) => return response,
     };
     let db = state.db.lock().expect("db");
-    let dir = crate::chat::attachment_dir(&db.path);
+    let dir = db.attachment_root.clone();
     let plain = files.is_empty() && skill_id.as_deref().map(str::trim).unwrap_or("").is_empty();
     let saved = if plain {
         crate::chat::send(&db.conn, &text)
@@ -991,8 +1030,9 @@ async fn parse_chat_multipart(
 
 async fn get_chat_attachment(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
     let db = state.db.lock().expect("db");
-    let dir = crate::chat::attachment_dir(&db.path);
-    match crate::chat::read_attachment(&db.conn, &dir, &id) {
+    let dir = db.attachment_root.clone();
+    let legacy = crate::chat::legacy_attachment_dir(&db.path);
+    match crate::chat::read_attachment_with_legacy(&db.conn, &dir, &legacy, &id) {
         Ok((mime, name, bytes)) => attachment_response(mime, name, bytes),
         Err(err) => err.into_response(),
     }
@@ -2351,7 +2391,9 @@ mod tests {
     fn test_app() -> Router {
         let path = std::env::temp_dir().join(format!("goosefs-api-{}.sqlite", uuid::Uuid::new_v4()));
         let _ = std::fs::remove_file(&path);
-        let db = crate::db::open(path.to_str().unwrap()).expect("open");
+        let mut db = crate::db::open(path.to_str().unwrap()).expect("open");
+        db.attachment_root =
+            std::env::temp_dir().join(format!("goosefs-http-attach-{}", uuid::Uuid::new_v4()));
         router(db, None)
     }
 
@@ -2734,5 +2776,84 @@ mod tests {
             .unwrap()
             .iter()
             .any(|task| task["id"] == task_id));
+    }
+
+    #[tokio::test]
+    async fn squad_layer_mounts_round_trip() {
+        let app = test_app();
+        let token = login_token(&app).await;
+        let request = |method: &str, path: &str, body: Value| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+        };
+        let empty = body_json(request("GET", "/api/v1/squad-layer/mounts", Value::Null).await.unwrap()).await;
+        assert_eq!(empty["skills"].as_array().unwrap().len(), 0);
+        assert_eq!(empty["mcpServers"].as_array().unwrap().len(), 0);
+
+        let skill = body_json(
+            request("POST", "/api/v1/skills", json!({ "name": "小队技能" }))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let skill_id = skill["id"].as_str().unwrap();
+        let missing = request(
+            "PUT",
+            "/api/v1/squad-layer/mounts",
+            json!({ "skillIds": [skill_id], "mcpServerIds": [] }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+        assert!(body_json(missing).await["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("SKILL.md"));
+
+        let saved_files = request(
+            "PUT",
+            &format!("/api/v1/skills/{skill_id}/files"),
+            json!({ "files": [{ "path": "SKILL.md", "content": "共享正文" }] }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved_files.status(), StatusCode::NO_CONTENT);
+
+        let server = body_json(
+            request("POST", "/api/v1/mcp-servers", json!({ "name": "小队 MCP" }))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let server_id = server["id"].as_str().unwrap();
+        let configured = request(
+            "PUT",
+            &format!("/api/v1/mcp-servers/{server_id}/configuration"),
+            json!({ "type": "stdio", "command": "/bin/goosefs-agent", "args": ["api-mcp"] }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(configured.status(), StatusCode::OK);
+
+        let saved = request(
+            "PUT",
+            "/api/v1/squad-layer/mounts",
+            json!({ "skillIds": [skill_id], "mcpServerIds": [server_id] }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.status(), StatusCode::OK);
+        let saved = body_json(saved).await;
+        assert_eq!(saved["skills"][0]["id"], skill_id);
+        assert_eq!(saved["mcpServers"][0]["name"], "小队 MCP");
+        let loaded = body_json(request("GET", "/api/v1/squad-layer/mounts", Value::Null).await.unwrap()).await;
+        assert_eq!(loaded, saved);
     }
 }

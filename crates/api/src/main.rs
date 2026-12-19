@@ -28,6 +28,7 @@ async fn main() {
         eprintln!("打开数据库失败: {}", err.message);
         std::process::exit(1);
     });
+    println!("附件目录: {}", db.attachment_root.display());
     if let Err(err) = http::serve(db, web_dist, port).await {
         eprintln!("服务退出: {err}");
         std::process::exit(1);

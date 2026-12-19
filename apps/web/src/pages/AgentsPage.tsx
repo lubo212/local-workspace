@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Bot, ChevronDown, Trash2, X } from "lucide-react";
 import {
   Alert,
@@ -8,7 +8,14 @@ import {
   StatusBadge,
   TextArea,
 } from "@shadeui/ui";
-import { UI_COPY, type AgentDto, type CatalogEntry, type RuntimeDto } from "@goosefs/types";
+import {
+  UI_COPY,
+  type AgentDto,
+  type AgentMounts,
+  type CatalogEntry,
+  type RuntimeDto,
+  type SaveMountsBody,
+} from "@goosefs/types";
 import { api } from "../api/client";
 import { MainHeader } from "../layout/MainHeader";
 
@@ -56,6 +63,29 @@ function preferredRuntimeId(runtimes: RuntimeDto[]): string {
   );
 }
 
+function isRequiredAgent(name: string): boolean {
+  return name === DRAFT_AGENT_NAME || name === QA_AGENT_NAME;
+}
+
+function groupActiveAgents(agents: AgentDto[]): {
+  required: AgentDto[];
+  free: AgentDto[];
+  squad: AgentDto[];
+} {
+  const required = [DRAFT_AGENT_NAME, QA_AGENT_NAME]
+    .map((name) => agents.find((agent) => agent.name === name))
+    .filter((agent): agent is AgentDto => Boolean(agent));
+  const rest = agents.filter((agent) => !isRequiredAgent(agent.name));
+  const pm = rest.filter((agent) => agent.name === PM_AGENT_NAME);
+  const squadOthers = rest.filter(
+    (agent) => agent.name !== PM_AGENT_NAME && agent.pmSchedulable,
+  );
+  const free = rest.filter(
+    (agent) => agent.name !== PM_AGENT_NAME && !agent.pmSchedulable,
+  );
+  return { required, free, squad: [...pm, ...squadOthers] };
+}
+
 export function AgentsPage() {
   const [runtimes, setRuntimes] = useState<RuntimeDto[]>([]);
   const [agents, setAgents] = useState<AgentDto[]>([]);
@@ -65,6 +95,9 @@ export function AgentsPage() {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [drawerError, setDrawerError] = useState<string | null>(null);
   const [archivedOpen, setArchivedOpen] = useState(false);
+  const [squadMountsOpen, setSquadMountsOpen] = useState(false);
+  const [squadMounts, setSquadMounts] = useState<AgentMounts | null>(null);
+  const [squadMountsError, setSquadMountsError] = useState<string | null>(null);
   const origin = window.location.origin;
 
   const reload = async () => {
@@ -74,6 +107,14 @@ export function AgentsPage() {
     ]);
     setRuntimes(nextRuntimes);
     setAgents(nextAgents);
+    try {
+      const nextMounts = await api.squadLayerMounts();
+      setSquadMounts(nextMounts);
+      setSquadMountsError(null);
+    } catch (err) {
+      setSquadMounts(null);
+      setSquadMountsError(err instanceof Error ? err.message : "加载共享挂载失败");
+    }
   };
 
   useEffect(() => {
@@ -93,6 +134,7 @@ export function AgentsPage() {
   }, []);
 
   const openCreate = () => {
+    setSquadMountsOpen(false);
     setDrawerError(null);
     setDraft({
       mode: "create",
@@ -108,6 +150,7 @@ export function AgentsPage() {
   };
 
   const openEdit = (agent: AgentDto) => {
+    setSquadMountsOpen(false);
     setDrawerError(null);
     setDraft({
       mode: "edit",
@@ -149,7 +192,7 @@ export function AgentsPage() {
         await api.patchAgent(draft.agentId, {
           name,
           description: draft.description.trim(),
-          pmSchedulable: draft.pmSchedulable,
+          ...(isRequiredAgent(draft.savedName) ? {} : { pmSchedulable: draft.pmSchedulable }),
           ...(draft.runtimeId ? { runtimeId: draft.runtimeId } : {}),
         });
       }
@@ -163,7 +206,13 @@ export function AgentsPage() {
   };
 
   const onDelete = async () => {
-    if (!draft?.agentId || draft.savedName === QA_AGENT_NAME || draft.savedName === DRAFT_AGENT_NAME) return;
+    if (
+      !draft?.agentId ||
+      isRequiredAgent(draft.savedName) ||
+      draft.savedName === PM_AGENT_NAME
+    ) {
+      return;
+    }
     const named = `删除「${draft.savedName}」后不会再被项目聊天或小队使用，也不会再开始新的回复。已经做过的工作和评论还在。正在跑的这一次让它跑完。可以恢复。`;
     if (!window.confirm(named)) return;
     setBusy(true);
@@ -194,7 +243,13 @@ export function AgentsPage() {
 
   const active = agents.filter((agent) => !agent.archived);
   const archived = agents.filter((agent) => agent.archived);
+  const layers = groupActiveAgents(active);
   const runtimeById = new Map(runtimes.map((runtime) => [runtime.id, runtime]));
+  const sharedMountsLabel = squadMounts
+    ? `共享 Skill ${squadMounts.skills.length} · MCP ${squadMounts.mcpServers.length}`
+    : squadMountsError
+      ? "共享挂载暂不可用"
+      : "共享 Skill · MCP";
 
   return (
     <>
@@ -263,21 +318,53 @@ export function AgentsPage() {
                     </span>
                   ))}
                 </div>
-                {active.length === 0 ? (
-                  <p className="page-lead">还没有智能体</p>
-                ) : (
-                  <ul className="agent-cards">
-                    {active.map((agent) => (
-                      <li key={agent.id}>
-                        <AgentCard
-                          agent={agent}
-                          runtime={runtimeById.get(agent.runtimeId)}
-                          onOpen={() => openEdit(agent)}
-                        />
-                      </li>
-                    ))}
-                  </ul>
-                )}
+                {squadMountsError ? (
+                  <Alert
+                    status="error"
+                    variant="outline"
+                    size="sm"
+                    title={squadMountsError}
+                    showClose={false}
+                  />
+                ) : null}
+                <AgentLayer
+                  title="必需 Agent"
+                  hint="工作台自带，不能删除"
+                  empty="还没有必需智能体"
+                  agents={layers.required}
+                  runtimeById={runtimeById}
+                  onOpen={openEdit}
+                />
+                <AgentLayer
+                  title="自由 Agent"
+                  hint="不给小队调度"
+                  empty="还没有自由智能体"
+                  agents={layers.free}
+                  runtimeById={runtimeById}
+                  onOpen={openEdit}
+                />
+                <AgentLayer
+                  title="小队 Agent"
+                  hint={sharedMountsLabel}
+                  empty="还没有小队智能体"
+                  agents={layers.squad}
+                  runtimeById={runtimeById}
+                  onOpen={openEdit}
+                  action={
+                    <BezelButton
+                      type="button"
+                      color="slate"
+                      size="sm"
+                      label="共享 Skill / MCP"
+                      disabled={busy}
+                      onClick={() => {
+                        setDraft(null);
+                        setDrawerError(null);
+                        setSquadMountsOpen(true);
+                      }}
+                    />
+                  }
+                />
                 {archived.length > 0 ? (
                   <section className="agent-archived">
                     <button
@@ -334,8 +421,63 @@ export function AgentsPage() {
             onMountsSaved={() => void reload()}
           />
         ) : null}
+        {squadMountsOpen ? (
+          <SquadLayerMountsDrawer
+            busy={busy}
+            onClose={() => {
+              if (busy) return;
+              setSquadMountsOpen(false);
+            }}
+            onSaved={() => void reload()}
+          />
+        ) : null}
       </div>
     </>
+  );
+}
+
+function AgentLayer({
+  title,
+  hint,
+  empty,
+  agents,
+  runtimeById,
+  onOpen,
+  action,
+}: {
+  title: string;
+  hint: string;
+  empty: string;
+  agents: AgentDto[];
+  runtimeById: Map<string, RuntimeDto>;
+  onOpen: (agent: AgentDto) => void;
+  action?: ReactNode;
+}) {
+  return (
+    <section className="agent-layer" aria-label={title}>
+      <div className="agent-layer-head">
+        <div className="agent-layer-copy">
+          <h2 className="agent-layer-title">{title}</h2>
+          <p className="agent-layer-hint">{hint}</p>
+        </div>
+        {action}
+      </div>
+      {agents.length === 0 ? (
+        <p className="agent-layer-empty">{empty}</p>
+      ) : (
+        <ul className="agent-cards">
+          {agents.map((agent) => (
+            <li key={agent.id}>
+              <AgentCard
+                agent={agent}
+                runtime={runtimeById.get(agent.runtimeId)}
+                onOpen={() => onOpen(agent)}
+              />
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }
 
@@ -380,7 +522,7 @@ function AgentCard({
         <span className="agent-card-mounts">
           Skill {agent.skillCount} · MCP {agent.mcpCount}
         </span>
-        {!agent.pmSchedulable ? (
+        {!agent.pmSchedulable && !isRequiredAgent(agent.name) ? (
           <span className="agent-card-mounts">不允许 PM 调度</span>
         ) : null}
       </span>
@@ -449,8 +591,9 @@ function AgentDrawer({
   onMountsSaved: () => void;
 }) {
   const isCreate = draft.mode === "create";
-  const locked = !isCreate && (draft.savedName === QA_AGENT_NAME || draft.savedName === DRAFT_AGENT_NAME || draft.savedName === PM_AGENT_NAME);
-  const nameLocked = !isCreate && (draft.savedName === DRAFT_AGENT_NAME || draft.savedName === PM_AGENT_NAME);
+  const required = !isCreate && isRequiredAgent(draft.savedName);
+  const locked = required || (!isCreate && draft.savedName === PM_AGENT_NAME);
+  const nameLocked = !isCreate && (required || draft.savedName === PM_AGENT_NAME);
   const heading = isCreate
     ? "新建智能体"
     : draft.name.trim() || draft.savedName || "智能体";
@@ -506,7 +649,7 @@ function AgentDrawer({
               ? "小队使用这个智能体，不能删除，也不能改名。运行时可以指定。"
               : draft.savedName === DRAFT_AGENT_NAME
                 ? "工作项草稿使用这个智能体，不能删除，也不能改名。"
-                : "答疑使用这个智能体，不能删除。"}
+                : "答疑使用这个智能体，不能删除，也不能改名。"}
           </p>
         ) : null}
         {!isCreate ? (
@@ -528,19 +671,21 @@ function AgentDrawer({
           onChange={(event) => onChange({ description: event.target.value })}
         />
         <p className="work-item-context-hint">AI 分派任务时会参考这段描述，智能体执行任务时也会收到它。</p>
-        <div className="agent-config-field">
-          <span className="agent-field-label">配置</span>
-          <label className="agent-config-check">
-            <input
-              type="checkbox"
-              checked={draft.pmSchedulable}
-              disabled={busy}
-              onChange={(event) => onChange({ pmSchedulable: event.target.checked })}
-            />
-            <span>允许 PM 调度</span>
-          </label>
-          <p className="work-item-context-hint">勾选后，小队 PM 可以拉这个智能体并派活。不勾选则不会出现在可拉名单里，也不能再派新任务。</p>
-        </div>
+        {required ? null : (
+          <div className="agent-config-field">
+            <span className="agent-field-label">配置</span>
+            <label className="agent-config-check">
+              <input
+                type="checkbox"
+                checked={draft.pmSchedulable}
+                disabled={busy}
+                onChange={(event) => onChange({ pmSchedulable: event.target.checked })}
+              />
+              <span>允许 PM 调度</span>
+            </label>
+            <p className="work-item-context-hint">勾选后，小队 PM 可以拉这个智能体并派活。不勾选则不会出现在可拉名单里，也不能再派新任务。</p>
+          </div>
+        )}
         <div className="agent-runtime-field">
           <span className="agent-field-label" id="agent-runtime-label">
             运行时
@@ -580,7 +725,11 @@ function AgentDrawer({
           </div>
         </div>
         {!isCreate && draft.agentId ? (
-          <MountSection agentId={draft.agentId} busy={busy} onSaved={onMountsSaved} />
+          <MountSection
+            target={{ kind: "agent", agentId: draft.agentId }}
+            busy={busy}
+            onSaved={onMountsSaved}
+          />
         ) : null}
       </div>
       <footer className="task-drawer-footer">
@@ -600,12 +749,69 @@ function AgentDrawer({
   );
 }
 
+type MountTarget =
+  | { kind: "agent"; agentId: string }
+  | { kind: "squad-layer" };
+
+function mountSourceKey(target: MountTarget): string {
+  return target.kind === "agent" ? `agent:${target.agentId}` : "squad-layer";
+}
+
+function loadMounts(target: MountTarget): Promise<AgentMounts> {
+  return target.kind === "agent"
+    ? api.agentMounts(target.agentId)
+    : api.squadLayerMounts();
+}
+
+function saveMounts(target: MountTarget, body: SaveMountsBody): Promise<AgentMounts> {
+  return target.kind === "agent"
+    ? api.saveAgentMounts(target.agentId, body)
+    : api.saveSquadLayerMounts(body);
+}
+
+function SquadLayerMountsDrawer({
+  busy,
+  onClose,
+  onSaved,
+}: {
+  busy: boolean;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  return (
+    <aside className="task-drawer" aria-label="共享 Skill / MCP">
+      <header className="task-drawer-header">
+        <h2 className="task-drawer-heading">共享 Skill / MCP</h2>
+        <div className="task-drawer-header-actions">
+          <LinkButton
+            type="button"
+            color="slate"
+            size="sm"
+            iconOnly
+            showLeftIcon
+            leftIcon={<X size={16} />}
+            aria-label="关闭"
+            disabled={busy}
+            onClick={onClose}
+          />
+        </div>
+      </header>
+      <div className="task-drawer-body">
+        <p className="work-item-context-hint">
+          这些能力挂在小队这一层，小队里的智能体默认都能用。每个智能体自己的挂载仍在详情里改。
+        </p>
+        <MountSection target={{ kind: "squad-layer" }} busy={busy} onSaved={onSaved} />
+      </div>
+    </aside>
+  );
+}
+
 function MountSection({
-  agentId,
+  target,
   busy,
   onSaved,
 }: {
-  agentId: string;
+  target: MountTarget;
   busy: boolean;
   onSaved: () => void;
 }) {
@@ -616,6 +822,7 @@ function MountSection({
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const sourceKey = mountSourceKey(target);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -623,7 +830,7 @@ function MountSection({
     Promise.all([
       api.skills.list(controller.signal),
       api.mcp.list(controller.signal),
-      api.agentMounts(agentId),
+      loadMounts(target),
     ])
       .then(([nextSkills, nextServers, mounts]) => {
         if (cancelled) return;
@@ -640,7 +847,7 @@ function MountSection({
       cancelled = true;
       controller.abort();
     };
-  }, [agentId]);
+  }, [sourceKey]);
 
   const toggle = (current: string[], id: string, setCurrent: (next: string[]) => void) => {
     setSaved(false);
@@ -651,7 +858,7 @@ function MountSection({
     setSaving(true);
     setError(null);
     try {
-      await api.saveAgentMounts(agentId, { skillIds, mcpServerIds: mcpIds });
+      await saveMounts(target, { skillIds, mcpServerIds: mcpIds });
       setSaved(true);
       onSaved();
     } catch (err) {

@@ -294,10 +294,11 @@ pub fn create_agent(
     }
     let id = auth::new_id();
     let now = now_iso();
+    let pm_schedulable = !is_required_agent(&name);
     conn.execute(
-        "INSERT INTO agents (id, workspace_id, name, runtime_id, created_at, updated_at, archived, description)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0, ?6)",
-        params![id, workspace_id, name, runtime_id, now, description],
+        "INSERT INTO agents (id, workspace_id, name, runtime_id, created_at, updated_at, archived, description, pm_schedulable)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0, ?6, ?7)",
+        params![id, workspace_id, name, runtime_id, now, description, if pm_schedulable { 1 } else { 0 }],
     )
     .map_err(sql_err)?;
     Ok(AgentDto {
@@ -310,10 +311,33 @@ pub fn create_agent(
         acp_connection_count: 0,
         skill_count: 0,
         mcp_count: 0,
-        pm_schedulable: true,
+        pm_schedulable,
         created_at: now.clone(),
         updated_at: now,
     })
+}
+
+fn is_required_agent(name: &str) -> bool {
+    name == crate::drafts::DRAFT_AGENT_NAME || name == crate::chat::AGENT_NAME
+}
+
+/// 工作项草稿和聊天框不能删除，也不能被 PM 调度。启动时把存量行锁回去。
+pub fn lock_required_agents(conn: &Connection) -> Result<(), Fail> {
+    let workspace_id = shared_workspace(conn)?;
+    conn.execute(
+        "UPDATE agents
+         SET archived = 0, pm_schedulable = 0, updated_at = ?1
+         WHERE workspace_id = ?2 AND name IN (?3, ?4)
+           AND (archived != 0 OR pm_schedulable != 0)",
+        params![
+            now_iso(),
+            workspace_id,
+            crate::drafts::DRAFT_AGENT_NAME,
+            crate::chat::AGENT_NAME
+        ],
+    )
+    .map_err(sql_err)?;
+    Ok(())
 }
 
 pub fn patch_agent(
@@ -330,13 +354,20 @@ pub fn patch_agent(
         .into_iter()
         .find(|agent| agent.id == agent_id)
         .ok_or_else(|| Fail::not_found("智能体不存在"))?;
-    if name.as_deref().map(str::trim) == Some(crate::squad::PM_AGENT_NAME)
-        && current.name != crate::squad::PM_AGENT_NAME
-    {
-        return Err(Fail::bad("这个名字留给工作台"));
+    if let Some(next) = name.as_deref().map(str::trim) {
+        if next != current.name
+            && (next == crate::squad::PM_AGENT_NAME
+                || next == crate::drafts::DRAFT_AGENT_NAME
+                || next == crate::chat::AGENT_NAME)
+        {
+            return Err(Fail::bad("这个名字留给工作台"));
+        }
     }
-    let locked_name = current.name == crate::drafts::DRAFT_AGENT_NAME;
-    let pm_locked = current.name == crate::squad::PM_AGENT_NAME;
+    let current_name = current.name.clone();
+    let locked_name = current_name == crate::drafts::DRAFT_AGENT_NAME;
+    let chat_locked = current_name == crate::chat::AGENT_NAME;
+    let required = is_required_agent(&current_name);
+    let pm_locked = current_name == crate::squad::PM_AGENT_NAME;
     let name = if let Some(name) = name {
         trim_required(name, "名字", 80)?
     } else {
@@ -352,13 +383,32 @@ pub fn patch_agent(
     };
     let description = agent_description(description.unwrap_or(&current.description))?;
     let archived = archived.unwrap_or(current.archived);
-    let pm_schedulable = pm_schedulable.unwrap_or(current.pm_schedulable);
+    if required {
+        if let Some(flag) = pm_schedulable {
+            if flag != current.pm_schedulable {
+                return Err(Fail::bad(format!("{current_name}不能改允许 PM 调度")));
+            }
+        }
+    }
+    let pm_schedulable = if required {
+        false
+    } else {
+        pm_schedulable.unwrap_or(current.pm_schedulable)
+    };
     if locked_name {
         if name != crate::drafts::DRAFT_AGENT_NAME {
             return Err(Fail::bad("工作项草稿的名字不能改"));
         }
         if archived {
             return Err(Fail::bad("工作项草稿不能删除"));
+        }
+    }
+    if chat_locked {
+        if name != crate::chat::AGENT_NAME {
+            return Err(Fail::bad("聊天框的名字不能改"));
+        }
+        if archived {
+            return Err(Fail::bad("聊天框不能删除"));
         }
     }
     if pm_locked {
@@ -414,6 +464,16 @@ pub fn ensure_mount_schema(conn: &Connection) -> Result<(), Fail> {
             agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
             server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
             PRIMARY KEY (agent_id, server_id)
+        );
+        CREATE TABLE IF NOT EXISTS workspace_squad_skills (
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            skill_id TEXT NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+            PRIMARY KEY (workspace_id, skill_id)
+        );
+        CREATE TABLE IF NOT EXISTS workspace_squad_mcp_servers (
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+            PRIMARY KEY (workspace_id, server_id)
         );",
     )
     .map_err(|err| Fail::internal(format!("挂载迁移失败: {err}")))
@@ -432,6 +492,108 @@ pub fn replace_mounts(
     mcp_ids: &[String],
 ) -> Result<AgentMounts, Fail> {
     require_agent(conn, workspace_id, agent_id)?;
+    let (skill_ids, mcp_ids) = validate_mount_targets(conn, workspace_id, skill_ids, mcp_ids)?;
+    let tx = conn.unchecked_transaction().map_err(sql_err)?;
+    tx.execute("DELETE FROM agent_skills WHERE agent_id = ?1", params![agent_id])
+        .map_err(sql_err)?;
+    tx.execute("DELETE FROM agent_mcp_servers WHERE agent_id = ?1", params![agent_id])
+        .map_err(sql_err)?;
+    for id in &skill_ids {
+        tx.execute(
+            "INSERT INTO agent_skills (agent_id, skill_id) VALUES (?1, ?2)",
+            params![agent_id, id],
+        )
+        .map_err(sql_err)?;
+    }
+    for id in &mcp_ids {
+        tx.execute(
+            "INSERT INTO agent_mcp_servers (agent_id, server_id) VALUES (?1, ?2)",
+            params![agent_id, id],
+        )
+        .map_err(sql_err)?;
+    }
+    let saved = load_mounts(&tx, agent_id)?;
+    tx.commit().map_err(sql_err)?;
+    Ok(saved)
+}
+
+pub fn squad_layer_mounts(conn: &Connection, workspace_id: &str) -> Result<AgentMounts, Fail> {
+    load_squad_layer_mounts(conn, workspace_id)
+}
+
+pub fn replace_squad_layer_mounts(
+    conn: &Connection,
+    workspace_id: &str,
+    skill_ids: &[String],
+    mcp_ids: &[String],
+) -> Result<AgentMounts, Fail> {
+    let (skill_ids, mcp_ids) = validate_mount_targets(conn, workspace_id, skill_ids, mcp_ids)?;
+    let tx = conn.unchecked_transaction().map_err(sql_err)?;
+    tx.execute(
+        "DELETE FROM workspace_squad_skills WHERE workspace_id = ?1",
+        params![workspace_id],
+    )
+    .map_err(sql_err)?;
+    tx.execute(
+        "DELETE FROM workspace_squad_mcp_servers WHERE workspace_id = ?1",
+        params![workspace_id],
+    )
+    .map_err(sql_err)?;
+    for id in &skill_ids {
+        tx.execute(
+            "INSERT INTO workspace_squad_skills (workspace_id, skill_id) VALUES (?1, ?2)",
+            params![workspace_id, id],
+        )
+        .map_err(sql_err)?;
+    }
+    for id in &mcp_ids {
+        tx.execute(
+            "INSERT INTO workspace_squad_mcp_servers (workspace_id, server_id) VALUES (?1, ?2)",
+            params![workspace_id, id],
+        )
+        .map_err(sql_err)?;
+    }
+    let saved = load_squad_layer_mounts(&tx, workspace_id)?;
+    tx.commit().map_err(sql_err)?;
+    Ok(saved)
+}
+
+pub fn merged_squad_mounts(
+    conn: &Connection,
+    workspace_id: &str,
+    agent_id: &str,
+) -> Result<AgentMounts, Fail> {
+    let personal = mounts(conn, workspace_id, agent_id)?;
+    let shared = squad_layer_mounts(conn, workspace_id)?;
+    Ok(AgentMounts {
+        skills: merge_mounts(personal.skills, shared.skills),
+        mcp_servers: merge_mounts(personal.mcp_servers, shared.mcp_servers),
+    })
+}
+
+fn merge_mounts(personal: Vec<ClaimedMount>, shared: Vec<ClaimedMount>) -> Vec<ClaimedMount> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in personal.into_iter().chain(shared) {
+        if seen.insert(item.id.clone()) {
+            out.push(item);
+        }
+    }
+    out.sort_by(|left, right| {
+        left.name
+            .to_lowercase()
+            .cmp(&right.name.to_lowercase())
+            .then(left.id.cmp(&right.id))
+    });
+    out
+}
+
+fn validate_mount_targets(
+    conn: &Connection,
+    workspace_id: &str,
+    skill_ids: &[String],
+    mcp_ids: &[String],
+) -> Result<(Vec<String>, Vec<String>), Fail> {
     let skill_ids = unique_ids(skill_ids, "Skill")?;
     let mcp_ids = unique_ids(mcp_ids, "MCP")?;
     for id in &skill_ids {
@@ -465,28 +627,7 @@ pub fn replace_mounts(
             _ => return Err(Fail::bad(format!("「{name}」还没有配置"))),
         }
     }
-    let tx = conn.unchecked_transaction().map_err(sql_err)?;
-    tx.execute("DELETE FROM agent_skills WHERE agent_id = ?1", params![agent_id])
-        .map_err(sql_err)?;
-    tx.execute("DELETE FROM agent_mcp_servers WHERE agent_id = ?1", params![agent_id])
-        .map_err(sql_err)?;
-    for id in &skill_ids {
-        tx.execute(
-            "INSERT INTO agent_skills (agent_id, skill_id) VALUES (?1, ?2)",
-            params![agent_id, id],
-        )
-        .map_err(sql_err)?;
-    }
-    for id in &mcp_ids {
-        tx.execute(
-            "INSERT INTO agent_mcp_servers (agent_id, server_id) VALUES (?1, ?2)",
-            params![agent_id, id],
-        )
-        .map_err(sql_err)?;
-    }
-    let saved = load_mounts(&tx, agent_id)?;
-    tx.commit().map_err(sql_err)?;
-    Ok(saved)
+    Ok((skill_ids, mcp_ids))
 }
 
 fn require_agent(conn: &Connection, workspace_id: &str, agent_id: &str) -> Result<(), Fail> {
@@ -555,10 +696,31 @@ fn load_mounts(conn: &Connection, agent_id: &str) -> Result<AgentMounts, Fail> {
     })
 }
 
-fn mount_rows(conn: &Connection, sql: &str, agent_id: &str) -> Result<Vec<ClaimedMount>, Fail> {
+fn load_squad_layer_mounts(conn: &Connection, workspace_id: &str) -> Result<AgentMounts, Fail> {
+    Ok(AgentMounts {
+        skills: mount_rows(
+            conn,
+            "SELECT s.id, s.name FROM workspace_squad_skills m
+             JOIN skills s ON s.id = m.skill_id
+             WHERE m.workspace_id = ?1
+             ORDER BY s.name COLLATE NOCASE, s.id",
+            workspace_id,
+        )?,
+        mcp_servers: mount_rows(
+            conn,
+            "SELECT s.id, s.name FROM workspace_squad_mcp_servers m
+             JOIN mcp_servers s ON s.id = m.server_id
+             WHERE m.workspace_id = ?1
+             ORDER BY s.name COLLATE NOCASE, s.id",
+            workspace_id,
+        )?,
+    })
+}
+
+fn mount_rows(conn: &Connection, sql: &str, key: &str) -> Result<Vec<ClaimedMount>, Fail> {
     let mut stmt = conn.prepare(sql).map_err(sql_err)?;
     let rows = stmt
-        .query_map(params![agent_id], |row| {
+        .query_map(params![key], |row| {
             Ok(ClaimedMount {
                 id: row.get(0)?,
                 name: row.get(1)?,
@@ -576,15 +738,8 @@ pub fn claimed_skill_files(
     run_id: &str,
     skill_id: &str,
 ) -> Result<crate::catalog_assets::SkillFiles, Fail> {
-    let agent_id = running_agent(conn, auth, run_id)?;
-    let mounted: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_skills WHERE agent_id = ?1 AND skill_id = ?2)",
-            params![agent_id, skill_id],
-            |row| row.get(0),
-        )
-        .map_err(sql_err)?;
-    if !mounted {
+    let claim = running_claim(conn, auth, run_id)?;
+    if !skill_allowed(conn, auth, &claim, skill_id)? {
         return Err(Fail::not_found("这场认领里没有这个 Skill"));
     }
     crate::catalog_assets::stored_skill_files(conn, skill_id)
@@ -596,21 +751,19 @@ pub fn claimed_mcp_config(
     run_id: &str,
     server_id: &str,
 ) -> Result<crate::catalog_assets::McpConfig, Fail> {
-    let agent_id = running_agent(conn, auth, run_id)?;
-    let mounted: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_mcp_servers WHERE agent_id = ?1 AND server_id = ?2)",
-            params![agent_id, server_id],
-            |row| row.get(0),
-        )
-        .map_err(sql_err)?;
-    if !mounted {
+    let claim = running_claim(conn, auth, run_id)?;
+    if !mcp_allowed(conn, auth, &claim, server_id)? {
         return Err(Fail::not_found("这场认领里没有这个 MCP"));
     }
     crate::catalog_assets::stored_mcp_config(conn, server_id)
 }
 
-fn running_agent(conn: &Connection, auth: &DaemonAuth, run_id: &str) -> Result<String, Fail> {
+struct RunningClaim {
+    agent_id: String,
+    squad: bool,
+}
+
+fn running_claim(conn: &Connection, auth: &DaemonAuth, run_id: &str) -> Result<RunningClaim, Fail> {
     let from_board: Option<String> = conn
         .query_row(
             "SELECT agent_id FROM task_runs
@@ -621,17 +774,105 @@ fn running_agent(conn: &Connection, auth: &DaemonAuth, run_id: &str) -> Result<S
         .optional()
         .map_err(sql_err)?;
     if let Some(agent_id) = from_board {
-        return Ok(agent_id);
+        return Ok(RunningClaim {
+            agent_id,
+            squad: false,
+        });
+    }
+    let from_chat: Option<String> = conn
+        .query_row(
+            "SELECT agent_id FROM chat_runs
+             WHERE id = ?1 AND daemon_token_id = ?2 AND status = 'running' AND finished_at IS NULL",
+            params![run_id, auth.token_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    if let Some(agent_id) = from_chat {
+        return Ok(RunningClaim {
+            agent_id,
+            squad: false,
+        });
+    }
+    let from_squad: Option<String> = conn
+        .query_row(
+            "SELECT turn.agent_id
+             FROM squad_turns turn
+             JOIN squad_runs r ON r.id = turn.run_id
+             JOIN squads s ON s.id = r.squad_id
+             WHERE turn.id = ?1 AND turn.daemon_token_id = ?2 AND s.workspace_id = ?3
+               AND turn.status = 'running' AND turn.finished_at IS NULL",
+            params![run_id, auth.token_id, auth.workspace_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    from_squad
+        .map(|agent_id| RunningClaim {
+            agent_id,
+            squad: true,
+        })
+        .ok_or_else(|| Fail::not_found("这场认领不存在"))
+}
+
+fn skill_allowed(
+    conn: &Connection,
+    auth: &DaemonAuth,
+    claim: &RunningClaim,
+    skill_id: &str,
+) -> Result<bool, Fail> {
+    let personal: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_skills WHERE agent_id = ?1 AND skill_id = ?2)",
+            params![claim.agent_id, skill_id],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    if personal {
+        return Ok(true);
+    }
+    if !claim.squad {
+        return Ok(false);
     }
     conn.query_row(
-        "SELECT agent_id FROM chat_runs
-         WHERE id = ?1 AND daemon_token_id = ?2 AND status = 'running' AND finished_at IS NULL",
-        params![run_id, auth.token_id],
+        "SELECT EXISTS(
+            SELECT 1 FROM workspace_squad_skills
+            WHERE workspace_id = ?1 AND skill_id = ?2
+         )",
+        params![auth.workspace_id, skill_id],
         |row| row.get(0),
     )
-    .optional()
-    .map_err(sql_err)?
-    .ok_or_else(|| Fail::not_found("这场认领不存在"))
+    .map_err(sql_err)
+}
+
+fn mcp_allowed(
+    conn: &Connection,
+    auth: &DaemonAuth,
+    claim: &RunningClaim,
+    server_id: &str,
+) -> Result<bool, Fail> {
+    let personal: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_mcp_servers WHERE agent_id = ?1 AND server_id = ?2)",
+            params![claim.agent_id, server_id],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    if personal {
+        return Ok(true);
+    }
+    if !claim.squad {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM workspace_squad_mcp_servers
+            WHERE workspace_id = ?1 AND server_id = ?2
+         )",
+        params![auth.workspace_id, server_id],
+        |row| row.get(0),
+    )
+    .map_err(sql_err)
 }
 
 fn valid_acp_session_id(value: &str) -> bool {
@@ -1951,5 +2192,136 @@ mod tests {
             .find(|row| row.id == agent.id)
             .unwrap();
         assert!(!listed.pm_schedulable);
+    }
+
+    fn ready_skill(conn: &Connection, workspace_id: &str, name: &str, body: &str) -> String {
+        let entry_body: crate::catalog::EntryBody =
+            serde_json::from_str(&format!(r#"{{"name":"{name}"}}"#)).unwrap();
+        let skill = crate::catalog::create(conn, crate::catalog::Catalog::Skills, workspace_id, &entry_body).unwrap();
+        conn.execute(
+            "INSERT INTO skill_files (skill_id, path, content) VALUES (?1, 'SKILL.md', ?2)",
+            params![skill.id, body],
+        )
+        .unwrap();
+        skill.id
+    }
+
+    fn ready_mcp(conn: &Connection, workspace_id: &str, name: &str) -> String {
+        let entry_body: crate::catalog::EntryBody =
+            serde_json::from_str(&format!(r#"{{"name":"{name}"}}"#)).unwrap();
+        let server =
+            crate::catalog::create(conn, crate::catalog::Catalog::McpServers, workspace_id, &entry_body).unwrap();
+        conn.execute(
+            "INSERT INTO mcp_server_configurations (server_id, transport, body) VALUES (?1, 'stdio', ?2)",
+            params![
+                server.id,
+                r#"{"type":"stdio","command":"/bin/goosefs-agent","args":["api-mcp"]}"#
+            ],
+        )
+        .unwrap();
+        server.id
+    }
+
+    #[test]
+    fn required_agents_cannot_be_archived_or_change_pm_schedulable() {
+        let db = temp_db();
+        let conn = &db.conn;
+        let uid = user_id(conn);
+        let (_token, token_id) = auth::issue_daemon_token(conn, &uid).unwrap();
+        let auth = DaemonAuth {
+            token_id,
+            user_id: uid,
+            workspace_id: db.workspace_id.clone(),
+        };
+        register(
+            conn,
+            &auth,
+            "machine-1",
+            "本机",
+            &[RuntimeInput {
+                provider: "codebuddy",
+                name: "codebuddy",
+                version: "1",
+            }],
+        )
+        .unwrap();
+        let runtime_id: String = conn
+            .query_row(
+                "SELECT id FROM runtimes WHERE provider = 'codebuddy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let draft = list_agents(conn, &db.workspace_id)
+            .unwrap()
+            .into_iter()
+            .find(|agent| agent.name == crate::drafts::DRAFT_AGENT_NAME)
+            .unwrap();
+        assert!(!draft.pm_schedulable);
+        match patch_agent(conn, &db.workspace_id, &draft.id, None, None, Some(true), None, None) {
+            Err(err) => assert_eq!(err.message, "工作项草稿不能删除"),
+            Ok(_) => panic!("工作项草稿删除应被拒绝"),
+        }
+        match patch_agent(conn, &db.workspace_id, &draft.id, None, None, None, None, Some(true)) {
+            Err(err) => assert_eq!(err.message, "工作项草稿不能改允许 PM 调度"),
+            Ok(_) => panic!("工作项草稿不能改允许 PM 调度"),
+        }
+
+        let chat = create_agent(conn, &db.workspace_id, crate::chat::AGENT_NAME, &runtime_id, "调度").unwrap();
+        assert!(!chat.pm_schedulable);
+        match patch_agent(conn, &db.workspace_id, &chat.id, None, None, Some(true), None, None) {
+            Err(err) => assert_eq!(err.message, "聊天框不能删除"),
+            Ok(_) => panic!("聊天框删除应被拒绝"),
+        }
+        match patch_agent(conn, &db.workspace_id, &chat.id, None, None, None, None, Some(true)) {
+            Err(err) => assert_eq!(err.message, "聊天框不能改允许 PM 调度"),
+            Ok(_) => panic!("聊天框不能改允许 PM 调度"),
+        }
+        match patch_agent(
+            conn,
+            &db.workspace_id,
+            &chat.id,
+            Some("聊天框改名"),
+            None,
+            None,
+            None,
+            None,
+        ) {
+            Err(err) => assert_eq!(err.message, "聊天框的名字不能改"),
+            Ok(_) => panic!("聊天框不能改名"),
+        }
+        let kept = patch_agent(conn, &db.workspace_id, &chat.id, None, None, None, Some("继续调度"), None).unwrap();
+        assert!(!kept.archived);
+        assert!(!kept.pm_schedulable);
+        assert_eq!(kept.description, "继续调度");
+    }
+
+    #[test]
+    fn squad_layer_mounts_save_and_load() {
+        let db = temp_db();
+        let conn = &db.conn;
+        let skill_id = ready_skill(conn, &db.workspace_id, "小队技能", "SECRET-SQUAD-SKILL");
+        let server_id = ready_mcp(conn, &db.workspace_id, "小队 MCP");
+        let bare_skill: crate::catalog::EntryBody = serde_json::from_str(r#"{"name":"空技能"}"#).unwrap();
+        let bare = crate::catalog::create(conn, crate::catalog::Catalog::Skills, &db.workspace_id, &bare_skill).unwrap();
+        let err = replace_squad_layer_mounts(conn, &db.workspace_id, &[bare.id], &[]).unwrap_err();
+        assert!(err.message.contains("SKILL.md"));
+        let saved = replace_squad_layer_mounts(
+            conn,
+            &db.workspace_id,
+            &[skill_id.clone()],
+            &[server_id.clone()],
+        )
+        .unwrap();
+        assert_eq!(saved.skills[0].id, skill_id);
+        assert_eq!(saved.skills[0].name, "小队技能");
+        assert_eq!(saved.mcp_servers[0].id, server_id);
+        let loaded = squad_layer_mounts(conn, &db.workspace_id).unwrap();
+        assert_eq!(loaded.skills[0].name, "小队技能");
+        assert_eq!(loaded.mcp_servers[0].name, "小队 MCP");
+        crate::catalog::delete(conn, crate::catalog::Catalog::Skills, &db.workspace_id, &skill_id).unwrap();
+        let left = squad_layer_mounts(conn, &db.workspace_id).unwrap();
+        assert!(left.skills.is_empty());
+        assert_eq!(left.mcp_servers.len(), 1);
     }
 }

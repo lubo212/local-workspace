@@ -314,6 +314,7 @@ pub fn ensure_agent(conn: &Connection, runtime_id: &str) -> Result<ChatView, Fai
         let workspace_id = agents::shared_workspace(conn)?;
         agents::create_agent(conn, &workspace_id, AGENT_NAME, runtime_id, AGENT_DESCRIPTION)?;
     }
+    agents::lock_required_agents(conn)?;
     view(conn)
 }
 
@@ -329,11 +330,171 @@ impl IncomingFile {
     }
 }
 
-pub fn attachment_dir(database: &Path) -> PathBuf {
+/// 与守护进程小队共享区同一默认根。可用环境变量 `SHARE_ROOT` 覆盖。
+pub const DEFAULT_SHARE_ROOT: &str = "/agentdrive/Anydev/bollu/share";
+pub const ATTACHMENT_SUBDIR: &str = "chat-attachments";
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+pub fn legacy_attachment_dir(database: &Path) -> PathBuf {
     database
         .parent()
         .unwrap_or_else(|| Path::new("."))
-        .join("chat-attachments")
+        .join(ATTACHMENT_SUBDIR)
+}
+
+/// 解析附件根目录。优先 `ATTACHMENT_ROOT`，其次 `SHARE_ROOT/chat-attachments`。
+/// 默认 share 根或其父目录在本机存在时，用 `<share>/chat-attachments`。
+/// 只有 API 看不见 share 树时，才退回 `DATABASE_PATH` 旁边的旧目录。
+pub fn resolve_attachment_root(
+    database: &Path,
+    attachment_root: Option<&Path>,
+    share_root: Option<&Path>,
+    default_share: &Path,
+) -> PathBuf {
+    if let Some(root) = attachment_root {
+        return root.to_path_buf();
+    }
+    if let Some(share) = share_root {
+        return share.join(ATTACHMENT_SUBDIR);
+    }
+    if default_share.is_dir() || default_share.parent().is_some_and(Path::is_dir) {
+        return default_share.join(ATTACHMENT_SUBDIR);
+    }
+    legacy_attachment_dir(database)
+}
+
+pub fn attachment_dir(database: &Path) -> PathBuf {
+    resolve_attachment_root(
+        database,
+        env_path("ATTACHMENT_ROOT").as_deref(),
+        env_path("SHARE_ROOT").as_deref(),
+        Path::new(DEFAULT_SHARE_ROOT),
+    )
+}
+
+/// 会话目录名。主聊天固定 `qa-chat-session`。
+/// 不用 `agents.acp_session_id`：它在首次 ACP 之前是空的，换运行时还会被清空。
+pub fn attachment_session_key(session_id: &str) -> Result<&str, Fail> {
+    let key = session_id.trim();
+    if key.is_empty()
+        || key == "."
+        || key == ".."
+        || key.len() > 120
+        || !key
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return Err(Fail::internal("会话目录无效"));
+    }
+    Ok(key)
+}
+
+pub fn session_attachment_dir(root: &Path, session_id: &str) -> Result<PathBuf, Fail> {
+    Ok(root.join(attachment_session_key(session_id)?))
+}
+
+pub fn attachment_file_path(root: &Path, session_id: &str, id: &str) -> Result<PathBuf, Fail> {
+    Ok(session_attachment_dir(root, session_id)?.join(id))
+}
+
+fn attachment_session_for(conn: &Connection, id: &str) -> Result<Option<String>, Fail> {
+    conn.query_row(
+        "SELECT m.session_id
+         FROM chat_attachments a
+         JOIN chat_messages m ON m.id = a.message_id
+         WHERE a.id = ?1",
+        params![id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(sql_err)
+}
+
+fn move_file(from: &Path, to: &Path) -> Result<(), Fail> {
+    if from == to {
+        return Ok(());
+    }
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent).map_err(|err| Fail::internal(format!("附件目录失败: {err}")))?;
+    }
+    if to.exists() {
+        fs::remove_file(from).map_err(|err| Fail::internal(format!("清理旧附件失败: {err}")))?;
+        return Ok(());
+    }
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::copy(from, to).map_err(|err| Fail::internal(format!("迁移附件失败: {err}")))?;
+            fs::remove_file(from).map_err(|err| Fail::internal(format!("清理旧附件失败: {err}")))?;
+            Ok(())
+        }
+    }
+}
+
+fn migrate_flat_files(conn: &Connection, from_dir: &Path, new_root: &Path) -> Result<usize, Fail> {
+    if !from_dir.is_dir() {
+        return Ok(0);
+    }
+    let mut moved = 0;
+    let entries = fs::read_dir(from_dir).map_err(|err| Fail::internal(format!("读取旧附件失败: {err}")))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| Fail::internal(format!("读取旧附件失败: {err}")))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if uuid::Uuid::parse_str(name).is_err() {
+            continue;
+        }
+        let Some(session_id) = attachment_session_for(conn, name)? else {
+            continue;
+        };
+        let dest = attachment_file_path(new_root, &session_id, name)?;
+        if path == dest {
+            continue;
+        }
+        move_file(&path, &dest)?;
+        moved += 1;
+    }
+    Ok(moved)
+}
+
+/// 把旧的扁平 `chat-attachments/<uuid>` 迁到 `<root>/<session-id>/<uuid>`。
+/// 不打开、不删除 SQLite。旧目录不存在或没有可迁文件时直接返回。
+pub fn migrate_legacy_attachments(conn: &Connection, database: &Path, new_root: &Path) -> Result<usize, Fail> {
+    let legacy = legacy_attachment_dir(database);
+    let mut moved = migrate_flat_files(conn, &legacy, new_root)?;
+    moved += migrate_flat_files(conn, new_root, new_root)?;
+    Ok(moved)
+}
+
+fn read_attachment_bytes(root: &Path, legacy: &Path, session_id: &str, id: &str) -> Result<Vec<u8>, Fail> {
+    let nested = attachment_file_path(root, session_id, id)?;
+    if let Ok(bytes) = fs::read(&nested) {
+        return Ok(bytes);
+    }
+    if let Ok(bytes) = fs::read(root.join(id)) {
+        return Ok(bytes);
+    }
+    if legacy != root {
+        if let Ok(bytes) = fs::read(legacy.join(session_id).join(id)) {
+            return Ok(bytes);
+        }
+        if let Ok(bytes) = fs::read(legacy.join(id)) {
+            return Ok(bytes);
+        }
+    }
+    Err(Fail::not_found("附件不存在"))
 }
 
 pub fn send(conn: &Connection, body: &str) -> Result<ChatView, Fail> {
@@ -366,7 +527,7 @@ pub fn send_with(
         return Err(Fail::bad("运行时不在线"));
     }
     let focus = resolve_focus(&tx, &agent.id, skill_id)?;
-    let stored = write_files(dir, &prepared)?;
+    let stored = write_files(dir, SESSION_ID, &prepared)?;
     let mut pending = PendingFiles {
         paths: stored.iter().map(|file| file.path.clone()).collect(),
         keep: false,
@@ -422,6 +583,15 @@ pub fn send_with(
 }
 
 pub fn read_attachment(conn: &Connection, dir: &Path, id: &str) -> Result<(String, String, Vec<u8>), Fail> {
+    read_attachment_with_legacy(conn, dir, dir, id)
+}
+
+pub fn read_attachment_with_legacy(
+    conn: &Connection,
+    dir: &Path,
+    legacy: &Path,
+    id: &str,
+) -> Result<(String, String, Vec<u8>), Fail> {
     if uuid::Uuid::parse_str(id).is_err() {
         return Err(Fail::not_found("附件不存在"));
     }
@@ -442,7 +612,7 @@ pub fn read_attachment(conn: &Connection, dir: &Path, id: &str) -> Result<(Strin
     if session_id != SESSION_ID {
         return Err(Fail::not_found("附件不存在"));
     }
-    let bytes = fs::read(dir.join(id)).map_err(|_| Fail::not_found("附件不存在"))?;
+    let bytes = read_attachment_bytes(dir, legacy, &session_id, id)?;
     Ok((mime, name, bytes))
 }
 
@@ -974,15 +1144,16 @@ fn stored_mime(name: &str) -> Result<String, Fail> {
     Ok(mime.to_string())
 }
 
-fn write_files(dir: &Path, files: &[PreparedFile<'_>]) -> Result<Vec<StoredFile>, Fail> {
+fn write_files(dir: &Path, session_id: &str, files: &[PreparedFile<'_>]) -> Result<Vec<StoredFile>, Fail> {
     if files.is_empty() {
         return Ok(Vec::new());
     }
-    fs::create_dir_all(dir).map_err(|err| Fail::internal(format!("附件目录失败: {err}")))?;
+    let session_dir = session_attachment_dir(dir, session_id)?;
+    fs::create_dir_all(&session_dir).map_err(|err| Fail::internal(format!("附件目录失败: {err}")))?;
     let mut stored: Vec<StoredFile> = Vec::new();
     for file in files {
         let id = auth::new_id();
-        let path = dir.join(&id);
+        let path = session_dir.join(&id);
         if let Err(err) = fs::write(&path, file.bytes) {
             for item in &stored {
                 let _ = fs::remove_file(&item.path);
@@ -1341,7 +1512,118 @@ mod tests {
         assert_eq!(claimed.attachments[0].name, "secret.txt");
         let (mime, name, bytes) = read_attachment(conn, &dir, &claimed.attachments[0].id).unwrap();
         assert_eq!((mime.as_str(), name.as_str(), bytes.as_slice()), ("text/plain", "secret.txt", secret.as_slice()));
+        let stored = dir.join(SESSION_ID).join(&claimed.attachments[0].id);
+        assert_eq!(std::fs::read(&stored).unwrap(), secret);
+        assert!(!dir.join(&claimed.attachments[0].id).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attachments_are_isolated_by_chat_session() {
+        let (db, _auth, runtime_id) = ready();
+        let conn = &db.conn;
+        ensure_agent(conn, &runtime_id).unwrap();
+        let dir = std::env::temp_dir().join(format!("goosefs-attach-{}", auth::new_id()));
+        let view = send_with(
+            conn,
+            &dir,
+            "",
+            &[IncomingFile {
+                name: "mine.txt".into(),
+                mime: "text/plain".into(),
+                bytes: b"SESSION-A".to_vec(),
+            }],
+            None,
+        )
+        .unwrap();
+        let id = view.messages.last().unwrap().attachments[0].id.clone();
+        let other_session = "draft-other-session";
+        let other_dir = dir.join(other_session);
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(other_dir.join(&id), b"SESSION-B").unwrap();
+        std::fs::write(dir.join(&id), b"FLAT-OLD").unwrap();
+
+        let (_, _, bytes) = read_attachment(conn, &dir, &id).unwrap();
+        assert_eq!(bytes, b"SESSION-A");
+        assert_eq!(std::fs::read(dir.join(SESSION_ID).join(&id)).unwrap(), b"SESSION-A");
+        assert_eq!(std::fs::read(other_dir.join(&id)).unwrap(), b"SESSION-B");
+        assert_ne!(SESSION_ID, other_session);
+        assert!(attachment_session_key("qa-chat-session").is_ok());
+        assert!(attachment_session_key("../escape").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn share_root_is_preferred_and_database_dir_is_fallback() {
+        let database = Path::new("/var/lib/goosefs/workbench.sqlite");
+        let share = Path::new("/agentdrive/Anydev/bollu/share");
+        assert_eq!(
+            resolve_attachment_root(database, Some(Path::new("/custom/attachments")), None, share),
+            PathBuf::from("/custom/attachments")
+        );
+        assert_eq!(
+            resolve_attachment_root(database, None, Some(Path::new("/mnt/share")), share),
+            PathBuf::from("/mnt/share/chat-attachments")
+        );
+        let missing_parent = std::env::temp_dir().join(format!("goosefs-missing-share-{}", auth::new_id()));
+        let missing_share = missing_parent.join("share");
+        assert_eq!(
+            resolve_attachment_root(database, None, None, &missing_share),
+            PathBuf::from("/var/lib/goosefs/chat-attachments")
+        );
+        let present_parent = std::env::temp_dir().join(format!("goosefs-share-parent-{}", auth::new_id()));
+        std::fs::create_dir_all(&present_parent).unwrap();
+        let present_share = present_parent.join("share");
+        assert_eq!(
+            resolve_attachment_root(database, None, None, &present_share),
+            present_share.join("chat-attachments")
+        );
+        let _ = std::fs::remove_dir_all(&present_parent);
+    }
+
+    #[test]
+    fn legacy_flat_files_migrate_into_the_session_folder() {
+        let (db, _auth, runtime_id) = ready();
+        let conn = &db.conn;
+        ensure_agent(conn, &runtime_id).unwrap();
+        let db_dir = std::env::temp_dir().join(format!("goosefs-legacy-db-{}", auth::new_id()));
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let database = db_dir.join("workbench.sqlite");
+        std::fs::write(&database, b"sqlite-placeholder").unwrap();
+        let write_root = std::env::temp_dir().join(format!("goosefs-attach-{}", auth::new_id()));
+        let view = send_with(
+            conn,
+            &write_root,
+            "",
+            &[IncomingFile {
+                name: "old.txt".into(),
+                mime: "text/plain".into(),
+                bytes: b"LEGACY-BYTES".to_vec(),
+            }],
+            None,
+        )
+        .unwrap();
+        let id = view.messages.last().unwrap().attachments[0].id.clone();
+        let nested = write_root.join(SESSION_ID).join(&id);
+        let legacy = db_dir.join("chat-attachments");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::rename(&nested, legacy.join(&id)).unwrap();
+        assert!(legacy.join(&id).is_file());
+
+        let new_root = std::env::temp_dir().join(format!("goosefs-share-attach-{}", auth::new_id()));
+        let moved = migrate_legacy_attachments(conn, &database, &new_root).unwrap();
+        assert_eq!(moved, 1);
+        assert_eq!(std::fs::read(new_root.join(SESSION_ID).join(&id)).unwrap(), b"LEGACY-BYTES");
+        assert!(!legacy.join(&id).exists());
+        assert_eq!(std::fs::read(&database).unwrap(), b"sqlite-placeholder");
+        let (_, _, bytes) = read_attachment_with_legacy(conn, &new_root, &legacy, &id).unwrap();
+        assert_eq!(bytes, b"LEGACY-BYTES");
+
+        let empty_moved = migrate_legacy_attachments(conn, &database, &new_root).unwrap();
+        assert_eq!(empty_moved, 0);
+        let _ = std::fs::remove_dir_all(&db_dir);
+        let _ = std::fs::remove_dir_all(&write_root);
+        let _ = std::fs::remove_dir_all(&new_root);
     }
 
     #[test]

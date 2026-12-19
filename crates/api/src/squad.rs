@@ -1236,7 +1236,7 @@ fn tasks_of(conn: &Connection, run_id: &str) -> Result<Vec<TaskSnap>, Fail> {
 }
 
 fn skill_names(conn: &Connection, workspace_id: &str, agent_id: &str) -> String {
-    match agents::mounts(conn, workspace_id, agent_id) {
+    match agents::merged_squad_mounts(conn, workspace_id, agent_id) {
         Ok(mounted) if !mounted.skills.is_empty() => mounted
             .skills
             .iter()
@@ -1605,7 +1605,7 @@ fn claim_member(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result
         ],
     )
     .map_err(sql_err)?;
-    let mounted = agents::mounts(conn, &auth.workspace_id, &candidate.agent_id)?;
+    let mounted = agents::merged_squad_mounts(conn, &auth.workspace_id, &candidate.agent_id)?;
     Ok(Some(ClaimedTask {
         run_id: turn_id,
         task_id: candidate.task_id,
@@ -1723,7 +1723,7 @@ fn claim_pm(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result<Opt
         ],
     )
     .map_err(sql_err)?;
-    let mounted = agents::mounts(conn, &auth.workspace_id, &candidate.agent_id)?;
+    let mounted = agents::merged_squad_mounts(conn, &auth.workspace_id, &candidate.agent_id)?;
     Ok(Some(ClaimedTask {
         run_id: turn_id,
         task_id: format!("pm-{}", candidate.run_id),
@@ -3798,5 +3798,112 @@ mod tests {
         let mut claim_bench = bench;
         let claimed = agents::claim(&mut claim_bench.db.conn, &claim_bench.auth, "machine-2").unwrap();
         assert!(claimed.is_none());
+    }
+
+    fn ready_skill(conn: &rusqlite::Connection, workspace_id: &str, name: &str, body: &str) -> String {
+        let entry_body: crate::catalog::EntryBody =
+            serde_json::from_str(&format!(r#"{{"name":"{name}"}}"#)).unwrap();
+        let skill = crate::catalog::create(conn, crate::catalog::Catalog::Skills, workspace_id, &entry_body).unwrap();
+        conn.execute(
+            "INSERT INTO skill_files (skill_id, path, content) VALUES (?1, 'SKILL.md', ?2)",
+            params![skill.id, body],
+        )
+        .unwrap();
+        skill.id
+    }
+
+    fn ready_mcp(conn: &rusqlite::Connection, workspace_id: &str, name: &str) -> String {
+        let entry_body: crate::catalog::EntryBody =
+            serde_json::from_str(&format!(r#"{{"name":"{name}"}}"#)).unwrap();
+        let server =
+            crate::catalog::create(conn, crate::catalog::Catalog::McpServers, workspace_id, &entry_body).unwrap();
+        conn.execute(
+            "INSERT INTO mcp_server_configurations (server_id, transport, body) VALUES (?1, 'stdio', ?2)",
+            params![
+                server.id,
+                r#"{"type":"stdio","command":"/bin/goosefs-agent","args":["api-mcp"]}"#
+            ],
+        )
+        .unwrap();
+        server.id
+    }
+
+    #[test]
+    fn squad_claim_merges_shared_mounts_and_daemon_can_fetch_them() {
+        let mut bench = bench();
+        let workspace = bench.db.workspace_id.clone();
+        let personal_skill = ready_skill(&bench.db.conn, &workspace, "个人技能", "PERSONAL-SKILL");
+        let shared_skill = ready_skill(&bench.db.conn, &workspace, "共享技能", "SHARED-SKILL-BODY");
+        let personal_mcp = ready_mcp(&bench.db.conn, &workspace, "个人 MCP");
+        let shared_mcp = ready_mcp(&bench.db.conn, &workspace, "共享 MCP");
+        agents::replace_mounts(
+            &bench.db.conn,
+            &workspace,
+            &bench.member_id,
+            &[personal_skill.clone()],
+            &[personal_mcp.clone()],
+        )
+        .unwrap();
+        agents::replace_squad_layer_mounts(
+            &bench.db.conn,
+            &workspace,
+            &[shared_skill.clone(), personal_skill.clone()],
+            &[shared_mcp.clone()],
+        )
+        .unwrap();
+        let squad = squad_with_member(&bench);
+        launch(
+            &bench.db.conn,
+            &workspace,
+            &squad.id,
+            &[TaskInput {
+                title: "修接口".to_string(),
+                description: "补超时".to_string(),
+            }],
+        )
+        .unwrap();
+        let pm = agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().unwrap();
+        assert_eq!(pm.kind, "squad");
+        assert!(pm.skills.iter().any(|item| item.id == shared_skill));
+        assert!(pm.mcp_servers.iter().any(|item| item.id == shared_mcp));
+        assert!(pm.prompt.contains("共享技能"));
+        assert!(pm.prompt.contains("个人技能"));
+        let files = agents::claimed_skill_files(&bench.db.conn, &bench.auth, &pm.run_id, &shared_skill).unwrap();
+        assert!(serde_json::to_string(&files).unwrap().contains("SHARED-SKILL-BODY"));
+        let config = agents::claimed_mcp_config(&bench.db.conn, &bench.auth, &pm.run_id, &shared_mcp).unwrap();
+        let encoded = serde_json::to_string(&config).unwrap();
+        assert!(encoded.contains("goosefs-agent"));
+        agents::finish(
+            &bench.db.conn,
+            &bench.auth,
+            &pm.task_id,
+            &pm.run_id,
+            true,
+            "派给：阿宁\n任务：修接口\n背景：接口超时，先补测试\n安排：先补测试",
+        )
+        .unwrap();
+        let member = agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().unwrap();
+        assert_eq!(member.agent_id, bench.member_id);
+        let skill_ids: Vec<_> = member.skills.iter().map(|item| item.id.as_str()).collect();
+        assert!(skill_ids.contains(&personal_skill.as_str()));
+        assert!(skill_ids.contains(&shared_skill.as_str()));
+        assert_eq!(skill_ids.iter().filter(|id| **id == personal_skill).count(), 1);
+        assert!(member.mcp_servers.iter().any(|item| item.id == personal_mcp));
+        assert!(member.mcp_servers.iter().any(|item| item.id == shared_mcp));
+        let files = agents::claimed_skill_files(&bench.db.conn, &bench.auth, &member.run_id, &shared_skill).unwrap();
+        assert!(serde_json::to_string(&files).unwrap().contains("SKILL.md"));
+        agents::claimed_mcp_config(&bench.db.conn, &bench.auth, &member.run_id, &shared_mcp).unwrap();
+
+        let chat_runtime = runtime_id(&bench);
+        let chat = crate::chat::ensure_agent(&bench.db.conn, &chat_runtime).unwrap();
+        let chat_id = chat.agent.unwrap().id;
+        crate::chat::send(&bench.db.conn, "你好").unwrap();
+        agents::finish(&bench.db.conn, &bench.auth, &member.task_id, &member.run_id, true, "做完了").unwrap();
+        let chat_claim = agents::claim(&mut bench.db.conn, &bench.auth, "machine-1").unwrap().unwrap();
+        assert_eq!(chat_claim.kind, "chat");
+        assert_eq!(chat_claim.agent_id, chat_id);
+        assert!(!chat_claim.skills.iter().any(|item| item.id == shared_skill));
+        let err = agents::claimed_skill_files(&bench.db.conn, &bench.auth, &chat_claim.run_id, &shared_skill).unwrap_err();
+        assert_eq!(err.message, "这场认领里没有这个 Skill");
     }
 }
