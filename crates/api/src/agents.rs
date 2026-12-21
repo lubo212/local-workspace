@@ -83,6 +83,8 @@ pub struct ClaimedTask {
     pub squad_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub share_files: Vec<crate::squad::ShareFile>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub squad_role: String,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -807,7 +809,25 @@ fn running_claim(conn: &Connection, auth: &DaemonAuth, run_id: &str) -> Result<R
         )
         .optional()
         .map_err(sql_err)?;
-    from_squad
+    if let Some(agent_id) = from_squad {
+        return Ok(RunningClaim {
+            agent_id,
+            squad: true,
+        });
+    }
+    let from_ask: Option<String> = conn
+        .query_row(
+            "SELECT ask.agent_id
+             FROM squad_asks ask
+             JOIN squads s ON s.id = ask.squad_id
+             WHERE ask.id = ?1 AND ask.daemon_token_id = ?2 AND s.workspace_id = ?3
+               AND ask.status = 'running' AND ask.finished_at IS NULL",
+            params![run_id, auth.token_id, auth.workspace_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    from_ask
         .map(|agent_id| RunningClaim {
             agent_id,
             squad: true,
@@ -973,6 +993,9 @@ pub fn agent_is_busy(conn: &Connection, agent_id: &str) -> Result<bool, Fail> {
                 SELECT 1 FROM squad_turns
                 WHERE agent_id = ?1 AND status = 'running' AND finished_at IS NULL
                 UNION ALL
+                SELECT 1 FROM squad_asks
+                WHERE agent_id = ?1 AND status = 'running' AND finished_at IS NULL
+                UNION ALL
                 SELECT 1 FROM task_runs
                 WHERE agent_id = ?1 AND status = 'running' AND finished_at IS NULL
              )",
@@ -1097,6 +1120,11 @@ pub fn recover_interrupted(conn: &Connection, auth: &DaemonAuth, daemon_id: &str
         crate::squad::finish_if_squad(conn, auth, &finish_task, &turn_id, false, INTERRUPTED, &[])?;
         interrupted += 1;
     }
+    for (ask_id, _) in running_squad_asks(conn, auth)? {
+        let finish_task = format!("ask-{ask_id}");
+        crate::squad::finish_if_squad(conn, auth, &finish_task, &ask_id, false, INTERRUPTED, &[])?;
+        interrupted += 1;
+    }
     for (run_id, task_id) in running_task_runs(conn, &auth.token_id)? {
         finish(conn, auth, &task_id, &run_id, false, INTERRUPTED)?;
         interrupted += 1;
@@ -1147,6 +1175,26 @@ fn running_squad_turns(
     let rows = stmt
         .query_map(params![auth.token_id, auth.workspace_id], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .map_err(sql_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql_err)?;
+    Ok(rows)
+}
+
+fn running_squad_asks(conn: &Connection, auth: &DaemonAuth) -> Result<Vec<(String, String)>, Fail> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT ask.id, ask.agent_id
+             FROM squad_asks ask
+             JOIN squads s ON s.id = ask.squad_id
+             WHERE ask.daemon_token_id = ?1 AND s.workspace_id = ?2
+               AND ask.status = 'running' AND ask.finished_at IS NULL",
+        )
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params![auth.token_id, auth.workspace_id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
         })
         .map_err(sql_err)?
         .collect::<Result<Vec<_>, _>>()

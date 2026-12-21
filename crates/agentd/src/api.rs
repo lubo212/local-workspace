@@ -39,6 +39,8 @@ pub struct ClaimedTask {
     pub squad_id: String,
     #[serde(default)]
     pub share_files: Vec<ShareFile>,
+    #[serde(default)]
+    pub squad_role: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]

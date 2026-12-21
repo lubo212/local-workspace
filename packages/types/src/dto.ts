@@ -313,6 +313,7 @@ export const SquadDtoSchema = z.object({
   machineError: z.string(),
   mainProjectId: z.string().nullable(),
   mainProjectName: z.string().nullable(),
+  paused: z.boolean(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -411,16 +412,66 @@ export const ProjectChatViewSchema = z.object({
 });
 export type ProjectChatView = z.infer<typeof ProjectChatViewSchema>;
 
+export const SquadRoomMentionSchema = z.object({
+  kind: z.enum(["pm", "agent", "human"]),
+  id: z.string(),
+  name: z.string(),
+});
+export type SquadRoomMention = z.infer<typeof SquadRoomMentionSchema>;
+
+export const SquadRoomMessageSchema = z.object({
+  id: z.string(),
+  authorKind: z.enum(["human", "agent", "system"]),
+  authorName: z.string(),
+  authorRole: z.enum(["human", "pm", "member", "system"]),
+  content: z.string(),
+  mentions: z.array(SquadRoomMentionSchema).optional(),
+  eventKind: z.string().nullable().optional(),
+  createdAt: z.string(),
+  runId: z.string().optional(),
+  running: z.boolean().optional(),
+  timeline: z.array(ChatEventDtoSchema).optional(),
+});
+export type SquadRoomMessage = z.infer<typeof SquadRoomMessageSchema>;
+
+export const SquadRosterStatusSchema = z.enum(["idle", "running", "review"]);
+export type SquadRosterStatus = z.infer<typeof SquadRosterStatusSchema>;
+
+export const SquadRosterPersonSchema = z.object({
+  agentId: z.string(),
+  name: z.string(),
+  role: z.string(),
+  status: SquadRosterStatusSchema,
+});
+export type SquadRosterPerson = z.infer<typeof SquadRosterPersonSchema>;
+
+export const SquadRosterSchema = z.object({
+  pm: SquadRosterPersonSchema,
+  members: z.array(SquadRosterPersonSchema),
+});
+export type SquadRoster = z.infer<typeof SquadRosterSchema>;
+
+/** 小队房间。旧接口仍可能带回 agentName + chat，前端会兼容两种形状。 */
 export const SquadChatViewSchema = z.object({
   squadId: z.string(),
   squadName: z.string(),
-  agentName: z.string(),
+  agentName: z.string().optional(),
   phase: z.enum(["idle", "waiting", "running"]),
   inputLocked: z.boolean(),
   lockMessage: z.string().nullable().optional(),
-  chat: ChatViewSchema,
+  paused: z.boolean(),
+  messages: z.array(SquadRoomMessageSchema).optional(),
+  roster: SquadRosterSchema.optional(),
+  queuedCount: z.number().int().nonnegative().optional(),
+  chat: ChatViewSchema.optional(),
 });
 export type SquadChatView = z.infer<typeof SquadChatViewSchema>;
+
+export const ExecuteTaskResultSchema = z.object({
+  squadId: z.string(),
+  created: z.boolean(),
+});
+export type ExecuteTaskResult = z.infer<typeof ExecuteTaskResultSchema>;
 
 export const TaskRunDtoSchema = z.object({
   id: z.string(),

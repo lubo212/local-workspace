@@ -9,7 +9,7 @@ import {
   type DragStartEvent,
 } from "@dnd-kit/core";
 import { useEffect, useMemo, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import type {
   BoardColumnDto,
   BoardResponse,
@@ -92,6 +92,7 @@ export function BoardCanvas({ board, onBoardChange, aggregate, focusThemeId }: P
   const [onlyOverdue, setOnlyOverdue] = useState(false);
   const [collapsedThemeIds, setCollapsedThemeIds] = useState<string[]>([]);
   const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
@@ -519,6 +520,17 @@ export function BoardCanvas({ board, onBoardChange, aggregate, focusThemeId }: P
             }
             onConfirmCreate={onConfirmCreate}
             onConfirmSave={async () => closePanel()}
+            onExecute={
+              panel.mode === "edit"
+                ? async () => {
+                    const result = await api.executeTask(panel.taskId);
+                    if (!result.squadId) {
+                      throw new Error("执行失败，请重试");
+                    }
+                    navigate(`/squads/${result.squadId}`);
+                  }
+                : undefined
+            }
             onPatch={onPatch}
             onDelete={panel.mode === "edit" ? onDeleteTask : undefined}
           />

@@ -27,6 +27,7 @@ pub struct AppState {
     db: Arc<Mutex<Db>>,
     web_dist: Option<PathBuf>,
     chat_changed: watch::Sender<()>,
+    squad_changed: watch::Sender<()>,
 }
 
 #[derive(Clone)]
@@ -37,6 +38,7 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
         db: Arc::new(Mutex::new(db)),
         web_dist,
         chat_changed: watch::channel(()).0,
+        squad_changed: watch::channel(()).0,
     };
     let public = Router::new()
         .route("/api/v1/health", get(health))
@@ -69,6 +71,7 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
             get(get_task).patch(patch_task).delete(delete_task),
         )
         .route("/api/v1/tasks/{task_id}/move", post(move_task))
+        .route("/api/v1/tasks/{task_id}/execute", post(execute_task))
         .route("/api/v1/tasks/{task_id}/activities", get(activities))
         .route(
             "/api/v1/tasks/{task_id}/comments",
@@ -106,7 +109,10 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
         )
         .route("/api/v1/squads/{squad_id}/runs", post(launch_squad))
         .route("/api/v1/squads/{squad_id}/chat", get(get_squad_chat))
+        .route("/api/v1/squads/{squad_id}/chat/stream", get(stream_squad_chat))
         .route("/api/v1/squads/{squad_id}/chat/messages", post(send_squad_chat))
+        .route("/api/v1/squads/{squad_id}/pause", post(pause_squad))
+        .route("/api/v1/squads/{squad_id}/resume", post(resume_squad))
         .route("/api/v1/squad-runs/{run_id}", get(get_squad_run))
         .route("/api/v1/squad-runs/{run_id}/tasks", post(add_squad_task))
         .route("/api/v1/squad-runs/{run_id}/stop", post(stop_squad_run))
@@ -736,16 +742,8 @@ async fn add_squad_member(
         Ok(id) => id,
         Err(err) => return err.into_response(),
     };
-    match crate::squad::add_member(
-        &db.conn,
-        &workspace_id,
-        &squad_id,
-        &body.agent_id,
-        body.role.as_deref().unwrap_or(""),
-    ) {
-        Ok(squad) => (StatusCode::CREATED, Json(squad)).into_response(),
-        Err(err) => err.into_response(),
-    }
+    let _ = (workspace_id, squad_id, body);
+    crate::error::Fail::bad("只有 PM 能拉人").into_response()
 }
 
 async fn remove_squad_member(
@@ -757,10 +755,8 @@ async fn remove_squad_member(
         Ok(id) => id,
         Err(err) => return err.into_response(),
     };
-    match crate::squad::remove_member(&db.conn, &workspace_id, &squad_id, &agent_id) {
-        Ok(squad) => Json(squad).into_response(),
-        Err(err) => err.into_response(),
-    }
+    let _ = (workspace_id, squad_id, agent_id);
+    crate::error::Fail::bad("只有 PM 能移出").into_response()
 }
 
 #[derive(Deserialize)]
@@ -804,6 +800,36 @@ async fn launch_squad(
     }
 }
 
+async fn pause_squad(State(state): State<AppState>, AxumPath(squad_id): AxumPath<String>) -> Response {
+    let db = state.db.lock().expect("db");
+    let workspace_id = match shared_workspace_id(&db.conn) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    match crate::squad::pause_squad(&db.conn, &workspace_id, &squad_id) {
+        Ok(squad) => {
+            state.squad_changed.send_replace(());
+            Json(squad).into_response()
+        }
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn resume_squad(State(state): State<AppState>, AxumPath(squad_id): AxumPath<String>) -> Response {
+    let db = state.db.lock().expect("db");
+    let workspace_id = match shared_workspace_id(&db.conn) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    match crate::squad::resume_squad(&db.conn, &workspace_id, &squad_id) {
+        Ok(squad) => {
+            state.squad_changed.send_replace(());
+            Json(squad).into_response()
+        }
+        Err(err) => err.into_response(),
+    }
+}
+
 async fn get_squad_chat(State(state): State<AppState>, AxumPath(squad_id): AxumPath<String>) -> Response {
     let db = state.db.lock().expect("db");
     match crate::squad::chat_view(&db.conn, &db.workspace_id, &squad_id) {
@@ -812,9 +838,51 @@ async fn get_squad_chat(State(state): State<AppState>, AxumPath(squad_id): AxumP
     }
 }
 
+async fn stream_squad_chat(
+    State(state): State<AppState>,
+    AxumPath(squad_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let token = auth::bearer_from_header(
+        headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()),
+    );
+    let changes = state.squad_changed.subscribe();
+    let stream = futures_util::stream::unfold(
+        (state, token, squad_id, changes, None::<String>),
+        |(state, token, squad_id, mut changes, previous)| async move {
+            loop {
+                if previous.is_some() {
+                    if tokio::time::timeout(Duration::from_secs(15), changes.changed()).await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        changes.borrow_and_update();
+                    }
+                }
+                let snapshot = {
+                    let db = state.db.lock().expect("db");
+                    auth::resolve_access(&db.conn, token.as_deref()).ok().flatten()?;
+                    let view = crate::squad::chat_view(&db.conn, &db.workspace_id, &squad_id).ok()?;
+                    serde_json::to_string(&view).ok()?
+                };
+                if previous.as_ref() != Some(&snapshot) {
+                    return Some((
+                        Ok::<_, Infallible>(Event::default().data(&snapshot)),
+                        (state, token, squad_id, changes, Some(snapshot)),
+                    ));
+                }
+            }
+        },
+    );
+    let mut response = Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
+    response.headers_mut().insert(header::CACHE_CONTROL, "no-cache".parse().unwrap());
+    response.headers_mut().insert("x-accel-buffering", "no".parse().unwrap());
+    response
+}
+
 #[derive(Deserialize)]
 struct SendSquadChatBody {
     content: String,
+    #[serde(default, rename = "skillId")]
+    skill_id: Option<String>,
 }
 
 async fn send_squad_chat(
@@ -826,8 +894,17 @@ async fn send_squad_chat(
         return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
     };
     let db = state.db.lock().expect("db");
-    match crate::squad::chat_send(&db.conn, &db.workspace_id, &squad_id, &body.content) {
-        Ok(view) => Json(view).into_response(),
+    match crate::squad::chat_send_with(
+        &db.conn,
+        &db.workspace_id,
+        &squad_id,
+        &body.content,
+        body.skill_id.as_deref(),
+    ) {
+        Ok(view) => {
+            state.squad_changed.send_replace(());
+            Json(view).into_response()
+        }
         Err(err) => err.into_response(),
     }
 }
@@ -1157,6 +1234,9 @@ async fn daemon_claim(
             if task.kind == "chat" {
                 state.chat_changed.send_replace(());
             }
+            if task.kind == "squad" {
+                state.squad_changed.send_replace(());
+            }
             Json(task).into_response()
         }
         Ok(None) => StatusCode::NO_CONTENT.into_response(),
@@ -1220,6 +1300,13 @@ async fn daemon_chat_events(
             state.chat_changed.send_replace(());
             StatusCode::NO_CONTENT.into_response()
         }
+        Err(err) if err.status == 404 => match crate::squad::append_events(&db.conn, &auth, &body.run_id, &events) {
+            Ok(()) => {
+                state.squad_changed.send_replace(());
+                StatusCode::NO_CONTENT.into_response()
+            }
+            Err(err) => err.into_response(),
+        },
         Err(err) => err.into_response(),
     }
 }
@@ -1288,6 +1375,8 @@ async fn daemon_finish(
         Ok(()) => {
             if task_id == crate::chat::SESSION_ID {
                 state.chat_changed.send_replace(());
+            } else {
+                state.squad_changed.send_replace(());
             }
             StatusCode::NO_CONTENT.into_response()
         }
@@ -1707,6 +1796,18 @@ async fn patch_task(
             Ok(()) => Json(task).into_response(),
             Err(err) => crate::Fail::internal(err.to_string()).into_response(),
         },
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn execute_task(State(state): State<AppState>, AxumPath(task_id): AxumPath<String>) -> Response {
+    let db = state.db.lock().expect("db");
+    let workspace_id = match shared_workspace_id(&db.conn) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    match crate::squad::execute_board_task(&db.conn, &workspace_id, &task_id) {
+        Ok(result) => Json(result).into_response(),
         Err(err) => err.into_response(),
     }
 }
@@ -2855,5 +2956,130 @@ mod tests {
         assert_eq!(saved["mcpServers"][0]["name"], "小队 MCP");
         let loaded = body_json(request("GET", "/api/v1/squad-layer/mounts", Value::Null).await.unwrap()).await;
         assert_eq!(loaded, saved);
+    }
+
+    #[tokio::test]
+    async fn execute_without_pm_runtime_is_rejected_in_chinese() {
+        let app = test_app();
+        let token = login_token(&app).await;
+        let auth = format!("Bearer {token}");
+        let projects = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/projects")
+                        .header("authorization", &auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let project_id = projects["projects"][0]["id"].as_str().unwrap();
+        let created = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/projects/{project_id}/tasks"))
+                        .header("authorization", &auth)
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"title":"还不能执行"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let task_id = created["id"].as_str().unwrap();
+        let denied = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/tasks/{task_id}/execute"))
+                    .header("authorization", &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(denied).await["error"]["message"], "先给 PM 指定运行时");
+    }
+
+    #[tokio::test]
+    async fn human_cannot_recruit_or_remove_squad_members() {
+        let app = test_app();
+        let token = login_token(&app).await;
+        let auth = format!("Bearer {token}");
+        let agents = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/agents")
+                        .header("authorization", &auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let pm_id = agents["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|agent| agent["name"] == "PM")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let created = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/squads")
+                        .header("authorization", &auth)
+                        .header("content-type", "application/json")
+                        .body(Body::from(format!(
+                            r#"{{"name":"房间小队","description":"","pmAgentId":"{pm_id}"}}"#
+                        )))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let squad_id = created["id"].as_str().unwrap();
+        let recruit = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/squads/{squad_id}/members"))
+                    .header("authorization", &auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"agentId":"whoever"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recruit.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(recruit).await["error"]["message"], "只有 PM 能拉人");
+        let remove = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/squads/{squad_id}/members/whoever"))
+                    .header("authorization", &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remove.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(remove).await["error"]["message"], "只有 PM 能移出");
     }
 }

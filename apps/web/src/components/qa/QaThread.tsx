@@ -9,87 +9,16 @@ import {
 } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import { BezelButton } from "@shadeui/ui";
-import { ArrowDown, ArrowUp, ChevronDown, Paperclip } from "lucide-react";
+import { ArrowDown, ArrowUp, Paperclip } from "lucide-react";
 import { UI_COPY, type AgentMountRef, type ChatAttachmentDto, type ChatEventDto, type ChatView } from "@goosefs/types";
 import { api } from "../../api/client";
 import TextareaAutosize from "react-textarea-autosize";
 import remarkGfm from "remark-gfm";
+import ProcessFold from "./ProcessFold";
 
 const markdownPlugins = [remarkGfm];
 const ATTACHMENT_ACCEPT = ".png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.md,.csv,.json,.zip,.rs,.py,.js,.ts,.tsx,.jsx,.go,.java,.c,.h,.cpp,.cc,.css,.html,.xml,.yml,.yaml,.toml,.sql,.sh,.vue,.kt,.swift,.rb,.php,.cs";
 const convertMessage = (message: ThreadMessageLike) => message;
-
-function firstLine(text: string, max: number): string {
-  const line = text
-    .split("\n")
-    .map((item) => item.trim())
-    .find(Boolean) ?? "";
-  if (line.length <= max) return line;
-  return `${line.slice(0, max)}…`;
-}
-
-function hasMore(text: string, max: number): boolean {
-  const trimmed = text.trim();
-  return trimmed.includes("\n") || trimmed.length > max;
-}
-
-function stepLabel(event: ChatEventDto): string {
-  if (event.kind === "thinking" || event.kind === "error") {
-    return firstLine(event.content, 72) || (event.kind === "error" ? "出错" : "思考");
-  }
-  const name = event.tool?.trim() || (event.kind === "tool_result" ? "结果" : "工具");
-  const summary = firstLine(event.content, 48);
-  return summary ? `${name} · ${summary}` : name;
-}
-
-function ProcessFold({ events, running }: { events: ChatEventDto[]; running: boolean }) {
-  const [openOverride, setOpenOverride] = useState<boolean>();
-  const [expanded, setExpanded] = useState<Record<number, boolean>>({});
-  const open = openOverride ?? running;
-  return (
-    <div className="qa-process">
-      <button
-        type="button"
-        className="qa-process-toggle"
-        aria-expanded={open}
-        onClick={() => setOpenOverride(!open)}
-      >
-        <ChevronDown size={14} aria-hidden className={open ? undefined : "is-collapsed"} />
-        <span>{running ? "思考与工具 · 实时" : "思考与工具"}</span>
-      </button>
-      {open ? (
-        <div className="qa-process-body">
-          {events.map((event) => {
-            const more = event.kind === "thinking"
-              ? !running && hasMore(event.content, 160)
-              : event.kind !== "tool_use" && hasMore(event.content, 80);
-            const shown = expanded[event.seq] || !more;
-            return (
-              <div key={event.seq} className="qa-process-item">
-                {event.kind === "thinking" ? (
-                  <p className="qa-process-thinking">{shown ? event.content.trim() : firstLine(event.content, 160)}</p>
-                ) : (
-                  <p className={event.kind === "error" ? "qa-process-tool is-error" : "qa-process-tool"}>
-                    {shown && event.kind !== "tool_use" ? event.content.trim() || stepLabel(event) : stepLabel(event)}
-                  </p>
-                )}
-                {more ? (
-                  <button
-                    type="button"
-                    className="qa-process-more"
-                    onClick={() => setExpanded((current) => ({ ...current, [event.seq]: !current[event.seq] }))}
-                  >
-                    {expanded[event.seq] ? "收起" : "展开"}
-                  </button>
-                ) : null}
-              </div>
-            );
-          })}
-        </div>
-      ) : null}
-    </div>
-  );
-}
 
 function chatMessages(chat: ChatView): ThreadMessageLike[] {
   const messages = chat.messages.map<ThreadMessageLike>((message) => ({

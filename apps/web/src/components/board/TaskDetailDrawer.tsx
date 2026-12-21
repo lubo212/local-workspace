@@ -39,6 +39,7 @@ type Props = {
   onDraftChange: (patch: Partial<TaskDraft>) => void;
   onConfirmCreate: (draft: TaskDraft) => Promise<void>;
   onConfirmSave: () => Promise<void>;
+  onExecute?: () => Promise<void>;
   onPatch: (
     taskId: string,
     patch: {
@@ -86,6 +87,7 @@ export function TaskDetailDrawer({
   onDraftChange,
   onConfirmCreate,
   onConfirmSave,
+  onExecute,
   onPatch,
   onDelete,
 }: Props) {
@@ -95,6 +97,7 @@ export function TaskDetailDrawer({
   const [dueAt, setDueAt] = useState<string | null>(null);
   const [tab, setTab] = useState<"all" | "activity" | "comments">("all");
   const [busy, setBusy] = useState(false);
+  const [executing, setExecuting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dateInvalid, setDateInvalid] = useState(false);
   const [collabRefresh, setCollabRefresh] = useState(0);
@@ -118,6 +121,7 @@ export function TaskDetailDrawer({
         setError(null);
         setDateInvalid(false);
         setBusy(false);
+        setExecuting(false);
       }
       return;
     }
@@ -133,6 +137,7 @@ export function TaskDetailDrawer({
         setError(null);
         setDateInvalid(false);
         setBusy(false);
+        setExecuting(false);
       }
     }
   }, [isCreate, draft, task]);
@@ -229,6 +234,26 @@ export function TaskDetailDrawer({
     }
   };
 
+  const persistEditIfNeeded = async () => {
+    if (!task) return;
+    const trimmed = title.trim();
+    const patch: Parameters<typeof onPatch>[1] = {};
+    if (trimmed !== task.title) patch.title = trimmed;
+    if (descriptionMd !== task.descriptionMd) {
+      patch.descriptionMd = descriptionMd;
+    }
+    // Persist dates that were blocked earlier by invalid range
+    if ((startAt ?? null) !== (task.startAt ?? null)) {
+      patch.startAt = startAt;
+    }
+    if ((dueAt ?? null) !== (task.dueAt ?? null)) {
+      patch.dueAt = dueAt;
+    }
+    if (Object.keys(patch).length) {
+      await patchAndRefresh(task.id, patch);
+    }
+  };
+
   const handleConfirm = async () => {
     if (busy) return;
     const trimmed = title.trim();
@@ -255,21 +280,7 @@ export function TaskDetailDrawer({
           dueAt,
         });
       } else if (task) {
-        const patch: Parameters<typeof onPatch>[1] = {};
-        if (trimmed !== task.title) patch.title = trimmed;
-        if (descriptionMd !== task.descriptionMd) {
-          patch.descriptionMd = descriptionMd;
-        }
-        // Persist dates that were blocked earlier by invalid range
-        if ((startAt ?? null) !== (task.startAt ?? null)) {
-          patch.startAt = startAt;
-        }
-        if ((dueAt ?? null) !== (task.dueAt ?? null)) {
-          patch.dueAt = dueAt;
-        }
-        if (Object.keys(patch).length) {
-          await patchAndRefresh(task.id, patch);
-        }
+        await persistEditIfNeeded();
         await onConfirmSave();
       }
     } catch (err) {
@@ -284,6 +295,42 @@ export function TaskDetailDrawer({
       }
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleExecute = async () => {
+    if (busy || isCreate || !onExecute || !task) return;
+    const trimmed = title.trim();
+    if (!trimmed) {
+      setError("请填写工作项标题");
+      setDateInvalid(false);
+      document.getElementById(titleInputId)?.focus();
+      return;
+    }
+    if (isDueBeforeStart(startAt, dueAt)) {
+      showDateRangeError("due");
+      return;
+    }
+    setBusy(true);
+    setExecuting(true);
+    setError(null);
+    setDateInvalid(false);
+    try {
+      await persistEditIfNeeded();
+      await onExecute();
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "执行失败，请重试";
+      setError(message);
+      if (message.includes(DATE_RANGE_ERROR)) {
+        setDateInvalid(true);
+        requestAnimationFrame(() => {
+          document.getElementById(dueDateId)?.focus();
+        });
+      }
+    } finally {
+      setBusy(false);
+      setExecuting(false);
     }
   };
 
@@ -574,14 +621,25 @@ export function TaskDetailDrawer({
             showClose={false}
           />
         ) : null}
-        <BezelButton
-          type="button"
-          color="slate"
-          label={busy ? "提交中…" : UI_COPY.confirm}
-          isLoading={busy}
-          disabled={busy || dateInvalid}
-          onClick={() => void handleConfirm()}
-        />
+        <div className="task-drawer-footer-actions">
+          {!isCreate && onExecute ? (
+            <BezelButton
+              type="button"
+              color="slate"
+              label={executing ? "执行中…" : UI_COPY.execute}
+              disabled={busy || dateInvalid}
+              onClick={() => void handleExecute()}
+            />
+          ) : null}
+          <BezelButton
+            type="button"
+            color="slate"
+            label={busy && !executing ? "提交中…" : UI_COPY.confirm}
+            isLoading={busy && !executing}
+            disabled={busy || dateInvalid}
+            onClick={() => void handleConfirm()}
+          />
+        </div>
       </footer>
     </aside>
   );

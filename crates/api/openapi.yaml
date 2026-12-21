@@ -690,29 +690,55 @@
     "/api/v1/squads/{squad_id}/members": {
       "post": {
         "tags": ["小队"],
-        "summary": "增加成员",
-        "responses": { "201": { "description": "名册" }, "400": { "description": "成员无效或已在小队里" } }
+        "summary": "人不能拉人，只有 PM 能拉人",
+        "responses": { "400": { "description": "只有 PM 能拉人" } }
       }
     },
     "/api/v1/squads/{squad_id}/members/{agent_id}": {
       "delete": {
         "tags": ["小队"],
-        "summary": "移出成员",
-        "responses": { "200": { "description": "名册" }, "404": { "description": "成员不在小队里" } }
+        "summary": "人不能移出成员，只有 PM 能移出",
+        "responses": { "400": { "description": "只有 PM 能移出" } }
       }
     },
     "/api/v1/squads/{squad_id}/chat": {
       "get": {
         "tags": ["小队"],
-        "summary": "小队和 PM 的聊天",
+        "summary": "小队房间：消息、名册和阶段",
         "responses": { "200": { "description": "聊天" }, "404": { "description": "小队不存在" } }
+      }
+    },
+    "/api/v1/squads/{squad_id}/chat/stream": {
+      "get": {
+        "tags": ["小队"],
+        "summary": "持续推送小队房间快照，含正在回复的正文与过程",
+        "responses": {
+          "200": {
+            "description": "连接后立即发送快照，之后随状态变化推送",
+            "content": { "text/event-stream": { "schema": { "type": "string" } } }
+          }
+        }
       }
     },
     "/api/v1/squads/{squad_id}/chat/messages": {
       "post": {
         "tags": ["小队"],
-        "summary": "对人说一句，叫醒 PM",
-        "responses": { "200": { "description": "聊天" }, "400": { "description": "空内容、运行时未指定或不在线" } }
+        "summary": "在房间里说一句。没有艾特时默认叫醒 PM，艾特成员则由该成员回答",
+        "responses": { "200": { "description": "房间" }, "400": { "description": "空内容、非法艾特、运行时未指定或不在线" } }
+      }
+    },
+    "/api/v1/squads/{squad_id}/pause": {
+      "post": {
+        "tags": ["小队"],
+        "summary": "暂停小队。已派出的成员做完当前回合，PM 不再新建或改派",
+        "responses": { "200": { "description": "小队，paused 为 true" }, "400": { "description": "小队已归档" }, "404": { "description": "小队不存在" } }
+      }
+    },
+    "/api/v1/squads/{squad_id}/resume": {
+      "post": {
+        "tags": ["小队"],
+        "summary": "继续小队，并叫醒 PM",
+        "responses": { "200": { "description": "小队，paused 为 false" }, "400": { "description": "小队已归档" }, "404": { "description": "小队不存在" } }
       }
     },
     "/api/v1/squads/{squad_id}/runs": {
@@ -1802,6 +1828,39 @@
               }
             }
           }
+        }
+      }
+    },
+    "/api/v1/tasks/{taskId}/execute": {
+      "post": {
+        "tags": ["任务"],
+        "summary": "把看板工作项交给独立小队执行。首次创建小队并绑定，再次执行复用未归档小队",
+        "parameters": [
+          {
+            "schema": { "type": "string" },
+            "required": true,
+            "name": "taskId",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "squadId 和是否新建",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["squadId", "created"],
+                  "properties": {
+                    "squadId": { "type": "string" },
+                    "created": { "type": "boolean" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "description": "PM 没有运行时、运行时不在线、执行机不可用或小队已归档" },
+          "404": { "description": "工作项不存在" }
         }
       }
     },

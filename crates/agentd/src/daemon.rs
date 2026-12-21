@@ -138,6 +138,11 @@ fn uses_acp(task: &crate::api::ClaimedTask) -> bool {
         && matches!(task.provider.as_str(), "codebuddy" | "grok")
 }
 
+/// 主聊天、草稿、项目聊天和小队都把 ACP 过程上报。小队写入 `squad_events`。
+fn reports_chat_process(kind: &str) -> bool {
+    matches!(kind, "chat" | "draft" | "project" | "squad")
+}
+
 fn run_claimed(
     config: &Config,
     pool: &crate::acp::Pool,
@@ -258,7 +263,7 @@ fn run_chat(
     let prompt = match task.kind.as_str() {
         "draft" => draft_prompt(&task.agent_description, &task.prompt, workbench_mcp, &paths),
         "project" => project_prompt(&task.agent_description, &task.prompt),
-        "squad" => squad_prompt(&task.agent_description, &task.prompt),
+        "squad" => squad_prompt(&task.agent_description, &task.prompt, &task.squad_role),
         _ => chat_prompt(&task.agent_description, &task.prompt, workbench_mcp, &paths),
     };
     let run_id = task.run_id.clone();
@@ -279,6 +284,9 @@ fn run_chat(
         &attach,
         |update| {
             seq += 1;
+            if !reports_chat_process(&task.kind) {
+                return;
+            }
             let event = chat_event(seq, update);
             if let Err(err) = client.post_chat_events(&run_id, &[event]) {
                 log(&format!("过程上报失败: {err}"));
@@ -377,8 +385,23 @@ fn project_prompt(description: &str, user_text: &str) -> String {
     parts.join("\n\n")
 }
 
-fn squad_prompt(description: &str, user_text: &str) -> String {
+fn squad_prompt(description: &str, user_text: &str, squad_role: &str) -> String {
     let mut parts = Vec::new();
+    match squad_role {
+        "ask" => parts.push(
+            "人在小队房间里直接问你。请回答人，最终答复里写 @人。不要找 PM 验收，不要给其他成员派活，也不要艾特其他成员。"
+                .to_string(),
+        ),
+        "member" => parts.push(
+            "你在执行小队任务。做完后在最终答复里艾特 PM。不要艾特其他成员，也不要给其他成员派活。"
+                .to_string(),
+        ),
+        "pm" => parts.push(
+            "你是小队房间里的 PM。只有你能拉人和移出。派活时艾特成员。验收时写通过或退回。不要转述成员做了什么。"
+                .to_string(),
+        ),
+        _ => {}
+    }
     let body = user_text.trim();
     if !body.is_empty() {
         parts.push(body.to_string());
@@ -533,6 +556,14 @@ fn civil_from_days(days: i64) -> (i32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::chat_prompt;
+
+    #[test]
+    fn squad_turns_report_chat_process_posts() {
+        assert!(super::reports_chat_process("squad"));
+        assert!(super::reports_chat_process("chat"));
+        assert!(super::reports_chat_process("draft"));
+        assert!(super::reports_chat_process("project"));
+    }
 
     #[test]
     fn project_prompt_uses_the_agent_duty_and_the_work_path() {

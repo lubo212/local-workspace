@@ -735,6 +735,7 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         work_path: String::new(),
         squad_id: String::new(),
         share_files: Vec::new(),
+        squad_role: String::new(),
     }))
 }
 

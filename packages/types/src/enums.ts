@@ -82,4 +82,5 @@ export const ACTIVITY_FIELD_LABELS: Record<string, string> = {
   parent_id: "父任务",
   agent: "交给",
   theme: "主题",
+  squad: "小队",
 };

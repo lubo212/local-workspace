@@ -1957,6 +1957,13 @@ button.project-card-link {
   color: var(--danger-overdue);
   text-align: left;
 }
+.task-drawer-footer-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-left: auto;
+}
 .date-field {
   position: relative;
   display: grid;
@@ -3408,13 +3415,442 @@ button.agent-card:hover {
   white-space: nowrap;
 }
 
+.draft-chat-bar .btn-ghost {
+  flex: none;
+  white-space: nowrap;
+}
+
 .draft-chat-back {
   flex: none;
   font-size: 0.8125rem;
 }
 
 .squad-page {
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+.squad-room-bar {
+  position: relative;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem 0.65rem;
+  padding: 0.7rem 1rem;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.squad-room-bar h1 {
+  min-width: 0;
+  margin: 0;
+  font-size: 1rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.squad-room-back {
+  flex: none;
+  font-size: 0.8125rem;
+}
+
+.squad-room-count-wrap {
+  position: relative;
+  flex: none;
+}
+
+.squad-room-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--bg-surface-2);
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  padding: 0.2rem 0.55rem;
+  cursor: pointer;
+}
+
+.squad-room-count[aria-expanded="true"] {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.squad-roster-popover {
+  position: absolute;
+  top: calc(100% + 0.4rem);
+  left: 0;
+  z-index: 20;
+  width: min(18rem, calc(100vw - 2rem));
+  max-height: min(22rem, 70vh);
   overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.7rem;
+  background: var(--bg-surface);
+  box-shadow: 0 10px 28px rgb(29 31 32 / 0.12);
+}
+
+.squad-room-bar .btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  flex: none;
+  white-space: nowrap;
+  padding: 0.35rem 0.65rem;
+}
+
+.squad-page-error {
+  margin: 0.6rem 1rem 0;
+}
+
+.squad-room-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.squad-room-main {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface);
+}
+
+.squad-room-log {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 1rem 1.1rem 0.75rem;
+}
+
+.squad-room-empty {
+  margin: 2.5rem auto 0;
+  max-width: 28rem;
+  color: var(--text-secondary);
+  text-align: center;
+  font-size: 0.875rem;
+  line-height: 1.6;
+}
+
+.squad-message-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.95rem;
+}
+
+.squad-room-message {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.25rem;
+  min-width: 0;
+  width: fit-content;
+  max-width: 75%;
+}
+
+.squad-room-message.is-peer {
+  align-items: flex-end;
+  margin-left: auto;
+}
+
+.squad-room-message.is-compact {
+  margin-top: -0.55rem;
+}
+
+.squad-message-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  max-width: 100%;
+}
+
+.squad-room-message.is-peer .squad-message-head {
+  justify-content: flex-end;
+}
+
+.squad-message-bubble {
+  min-width: 0;
+  max-width: 100%;
+  padding: 0.55rem 0.75rem;
+  background: var(--bg-surface-2);
+  border-radius: var(--radius-md);
+}
+
+.squad-message-author {
+  font-weight: 600;
+  font-size: 0.875rem;
+}
+
+.squad-message-role,
+.squad-message-head time {
+  color: var(--text-tertiary);
+  font-size: 0.75rem;
+}
+
+.squad-message-body {
+  overflow-wrap: anywhere;
+  font-size: 0.9375rem;
+  line-height: 1.6;
+  color: var(--text-primary);
+}
+
+.squad-message-body :first-child {
+  margin-top: 0;
+}
+
+.squad-message-body :last-child {
+  margin-bottom: 0;
+}
+
+.squad-message-body :is(ol, ul) {
+  padding-inline-start: 1.4rem;
+}
+
+.squad-message-body :is(pre, table) {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.squad-message-body :is(pre, :not(pre) > code) {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.squad-message-body pre {
+  padding: 0.65rem;
+}
+
+.squad-message-body :not(pre) > code {
+  padding-inline: 0.2em;
+}
+
+.squad-message-body :is(th, td) {
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--border-subtle);
+}
+
+.squad-message-body a {
+  color: var(--accent-primary);
+}
+
+.squad-mention {
+  display: inline;
+  padding: 0 0.2em;
+  border-radius: 0.3rem;
+  background: var(--bg-surface-2);
+  color: var(--accent-primary);
+  font-weight: 600;
+}
+
+.squad-system-event {
+  align-self: center;
+  max-width: 36rem;
+  color: var(--text-tertiary);
+  font-size: 0.75rem;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.squad-roster {
+  height: 100%;
+  overflow: auto;
+  padding: 0.9rem 0.9rem 1.1rem;
+}
+
+.squad-roster.is-compact {
+  height: auto;
+  padding: 0.7rem 0.75rem 0.8rem;
+}
+
+.squad-roster h2 {
+  margin: 0 0 0.35rem;
+  font-size: 0.875rem;
+}
+
+.squad-roster-hint,
+.squad-roster-empty {
+  margin: 0 0 0.75rem;
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  line-height: 1.5;
+}
+
+.squad-roster-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.squad-roster-person {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.45rem 0.5rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.55rem;
+  background: var(--bg-surface);
+}
+
+.squad-roster-person.is-pm {
+  border-color: var(--border-subtle);
+  background: var(--bg-surface-2);
+}
+
+.squad-roster-avatar {
+  flex: none;
+  width: 1.7rem;
+  height: 1.7rem;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.squad-roster-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.squad-roster-name {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.squad-roster-role,
+.squad-roster-status {
+  color: var(--text-secondary);
+  font-size: 0.6875rem;
+}
+
+.squad-roster-role {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.squad-roster-status {
+  flex: none;
+}
+
+.squad-roster-status.is-running,
+.squad-roster-status.is-review {
+  color: var(--text-primary);
+}
+
+.squad-composer-wrap {
+  flex: none;
+  padding: 0.55rem 1rem 0.9rem;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.squad-composer-error {
+  margin: 0;
+  color: var(--danger-overdue);
+  font-size: 0.8125rem;
+}
+
+.squad-suggest-menu {
+  display: flex;
+  flex-direction: column;
+  max-height: 12rem;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.7rem;
+  background: var(--bg-surface);
+}
+
+.squad-suggest-option,
+.squad-suggest-empty {
+  margin: 0;
+  padding: 0.45rem 0.7rem;
+  text-align: left;
+  font-size: 0.875rem;
+  color: var(--text-primary);
+}
+
+.squad-suggest-option {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.75rem;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.squad-suggest-option.is-active {
+  background: var(--accent-soft);
+}
+
+.squad-suggest-role,
+.squad-suggest-empty {
+  color: var(--text-secondary);
+}
+
+.squad-composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.5rem;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.85rem;
+  background: var(--bg-surface-2);
+}
+
+.squad-composer:focus-within {
+  border-color: var(--accent-primary);
+}
+
+.squad-composer-input {
+  flex: 1;
+  min-width: 0;
+  resize: none;
+  padding: 0.3rem;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.squad-composer-input::placeholder {
+  color: var(--text-tertiary);
+}
+
+.squad-send-status {
+  margin: 0;
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: 0.75rem;
 }
 
 .squad-settings,
@@ -3591,5 +4027,11 @@ button.agent-card:hover {
   .draft-side {
     border-left: none;
     border-top: 1px solid var(--border-subtle);
+  }
+}
+
+@media (max-width: 900px) {
+  .squad-composer-wrap {
+    padding-bottom: calc(0.85rem + env(safe-area-inset-bottom));
   }
 }

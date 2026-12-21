@@ -26,6 +26,7 @@ import type {
   SquadDto,
   SquadChatView,
   SquadRunDto,
+  ExecuteTaskResult,
   ChatView,
   DraftCard,
   DraftDetail,
@@ -113,14 +114,19 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
-async function streamChat(signal: AbortSignal, onSnapshot: (chat: ChatView) => void): Promise<void> {
-  const response = await requestResponse("/api/v1/chat/stream", {
+async function streamSse<T>(
+  path: string,
+  signal: AbortSignal,
+  onSnapshot: (view: T) => void,
+  failMessage: string,
+): Promise<void> {
+  const response = await requestResponse(path, {
     headers: { Accept: "text/event-stream" },
     cache: "no-store",
     signal,
   });
   if (!response.body || !response.headers.get("content-type")?.startsWith("text/event-stream")) {
-    throw new Error("无法连接聊天更新");
+    throw new Error(failMessage);
   }
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = "";
@@ -137,7 +143,7 @@ async function streamChat(signal: AbortSignal, onSnapshot: (chat: ChatView) => v
         if (line.startsWith("data:")) {
           data.push(line.slice(5).replace(/^ /, ""));
         } else if (line === "" && data.length) {
-          onSnapshot(JSON.parse(data.join("\n")) as ChatView);
+          onSnapshot(JSON.parse(data.join("\n")) as T);
           data = [];
         }
         end = buffer.indexOf("\n");
@@ -146,6 +152,23 @@ async function streamChat(signal: AbortSignal, onSnapshot: (chat: ChatView) => v
   } finally {
     reader.releaseLock();
   }
+}
+
+async function streamChat(signal: AbortSignal, onSnapshot: (chat: ChatView) => void): Promise<void> {
+  await streamSse("/api/v1/chat/stream", signal, onSnapshot, "无法连接聊天更新");
+}
+
+async function streamSquadChat(
+  squadId: string,
+  signal: AbortSignal,
+  onSnapshot: (chat: SquadChatView) => void,
+): Promise<void> {
+  await streamSse(
+    `/api/v1/squads/${squadId}/chat/stream`,
+    signal,
+    onSnapshot,
+    "无法连接小队房间更新",
+  );
 }
 
 function catalogApi(path: string) {
@@ -283,6 +306,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  executeTask: (taskId: string) =>
+    request<ExecuteTaskResult>(`/api/v1/tasks/${taskId}/execute`, {
+      method: "POST",
+    }),
   labels: () =>
     request<{ labels: LabelDto[] }>("/api/v1/labels").then((r) => r.labels),
   createLabel: (body: CreateLabelBody) =>
@@ -348,6 +375,7 @@ export const api = {
       { method: "DELETE" },
     ),
   streamChat,
+  streamSquadChat,
   ensureChatAgent: (runtimeId: string) =>
     request<ChatView>("/api/v1/chat/agent", {
       method: "POST",
@@ -452,10 +480,10 @@ export const api = {
   removeSquadMember: (id: string, agentId: string) =>
     request<SquadDto>(`/api/v1/squads/${id}/members/${agentId}`, { method: "DELETE" }),
   squadChat: (id: string) => request<SquadChatView>(`/api/v1/squads/${id}/chat`),
-  sendSquadChat: (id: string, content: string) =>
+  sendSquadChat: (id: string, content: string, skillId?: string) =>
     request<SquadChatView>(`/api/v1/squads/${id}/chat/messages`, {
       method: "POST",
-      body: JSON.stringify({ content }),
+      body: JSON.stringify(skillId ? { content, skillId } : { content }),
     }),
   launchSquad: (id: string, tasks: { title: string; description?: string }[]) =>
     request<SquadRunDto>(`/api/v1/squads/${id}/runs`, {
@@ -470,6 +498,10 @@ export const api = {
     }),
   stopSquadRun: (id: string) =>
     request<SquadRunDto>(`/api/v1/squad-runs/${id}/stop`, { method: "POST" }),
+  pauseSquad: (id: string) =>
+    request<SquadDto>(`/api/v1/squads/${id}/pause`, { method: "POST" }),
+  resumeSquad: (id: string) =>
+    request<SquadDto>(`/api/v1/squads/${id}/resume`, { method: "POST" }),
   issueDaemonToken: () =>
     request<DaemonTokenIssued>("/api/v1/auth/daemon-token", { method: "POST" }),
   daemonTokens: () =>

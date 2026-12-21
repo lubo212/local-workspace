@@ -27,15 +27,22 @@ export function SquadsPage() {
 
   useEffect(() => {
     let cancelled = false;
-    reload()
-      .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : "加载失败");
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+    const load = () =>
+      reload()
+        .catch((err: unknown) => {
+          if (!cancelled) setError(err instanceof Error ? err.message : "加载失败");
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+    void load();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void load();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       cancelled = true;
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, []);
 
@@ -175,6 +182,7 @@ export function SquadsPage() {
                   {squad.daemonName ? ` · ${squad.daemonName}` : ""}
                   {squad.machineStatus === "offline" ? " · 执行机不可用" : ""}
                   {squad.openRun ? " · 有一次未结束的运行" : ""}
+                  {squad.paused ? " · 已暂停" : ""}
                 </span>
               </button>
             </li>

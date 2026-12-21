@@ -661,6 +661,13 @@ fn ensure_squad_schema(conn: &Connection) -> Result<(), Fail> {
         conn.execute("ALTER TABLE squads ADD COLUMN main_project_id TEXT", [])
             .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
     }
+    if table_exists(conn, "squads")? && !column_exists(conn, "squads", "paused")? {
+        conn.execute(
+            "ALTER TABLE squads ADD COLUMN paused INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS squad_project_grants (
             squad_id TEXT NOT NULL,
@@ -731,6 +738,139 @@ fn ensure_squad_schema(conn: &Connection) -> Result<(), Fail> {
         [],
     )
     .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS squad_room_messages (
+            id TEXT PRIMARY KEY,
+            squad_id TEXT NOT NULL,
+            run_id TEXT,
+            task_id TEXT,
+            author_kind TEXT NOT NULL,
+            author_agent_id TEXT,
+            content TEXT NOT NULL,
+            mentions_json TEXT NOT NULL DEFAULT '[]',
+            event_kind TEXT,
+            process_run_id TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS squad_room_messages_squad_idx
+            ON squad_room_messages(squad_id, created_at);
+        CREATE TABLE IF NOT EXISTS squad_asks (
+            id TEXT PRIMARY KEY,
+            squad_id TEXT NOT NULL,
+            agent_id TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            skill_id TEXT,
+            status TEXT NOT NULL,
+            daemon_token_id TEXT,
+            created_at TEXT NOT NULL,
+            finished_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS squad_asks_agent_idx ON squad_asks(agent_id, status);
+        CREATE INDEX IF NOT EXISTS squad_asks_squad_idx ON squad_asks(squad_id, created_at);
+        CREATE TABLE IF NOT EXISTS squad_events (
+            id TEXT PRIMARY KEY,
+            squad_id TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            agent_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            tool TEXT,
+            content TEXT NOT NULL,
+            input_json TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE (run_id, seq)
+        );
+        CREATE INDEX IF NOT EXISTS squad_events_run_idx ON squad_events(run_id, seq);
+        CREATE INDEX IF NOT EXISTS squad_events_squad_idx ON squad_events(squad_id, created_at);",
+    )
+    .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
+    if table_exists(conn, "squad_asks")? && !column_exists(conn, "squad_asks", "daemon_token_id")? {
+        conn.execute("ALTER TABLE squad_asks ADD COLUMN daemon_token_id TEXT", [])
+            .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
+    }
+    if table_exists(conn, "squad_room_messages")? && !column_exists(conn, "squad_room_messages", "process_run_id")? {
+        conn.execute("ALTER TABLE squad_room_messages ADD COLUMN process_run_id TEXT", [])
+            .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
+    }
+    migrate_squad_room_messages(conn)?;
+    Ok(())
+}
+
+fn migrate_squad_room_messages(conn: &Connection) -> Result<(), Fail> {
+    if !table_exists(conn, "squads")? || !table_exists(conn, "squad_room_messages")? {
+        return Ok(());
+    }
+    if !table_exists(conn, "chat_messages")? {
+        return Ok(());
+    }
+    let mut squads = conn
+        .prepare("SELECT id, pm_agent_id FROM squads")
+        .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
+    let rows = squads
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
+    for (squad_id, pm_agent_id) in rows {
+        let existing: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM squad_room_messages WHERE squad_id = ?1",
+                params![squad_id],
+                |row| row.get(0),
+            )
+            .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
+        if existing > 0 {
+            continue;
+        }
+        let pm_name: String = conn
+            .query_row(
+                "SELECT name FROM agents WHERE id = ?1",
+                params![pm_agent_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?
+            .unwrap_or_else(|| "PM".to_string());
+        let session = format!("squad-{squad_id}");
+        let mut messages = conn
+            .prepare(
+                "SELECT id, role, content, created_at FROM chat_messages
+                 WHERE session_id = ?1 ORDER BY created_at, id",
+            )
+            .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
+        let old = messages
+            .query_map(params![session], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
+        let pm_mention = format!(
+            r#"[{{"kind":"pm","id":{},"name":{}}}]"#,
+            serde_json::to_string(&pm_agent_id).unwrap_or_else(|_| "\"\"".to_string()),
+            serde_json::to_string(&pm_name).unwrap_or_else(|_| "\"PM\"".to_string())
+        );
+        for (id, role, content, created_at) in old {
+            let (author_kind, author_agent_id, mentions) = if role == "assistant" {
+                ("agent", Some(pm_agent_id.as_str()), "[]")
+            } else {
+                ("human", None, pm_mention.as_str())
+            };
+            conn.execute(
+                "INSERT INTO squad_room_messages (
+                    id, squad_id, run_id, task_id, author_kind, author_agent_id, content, mentions_json, event_kind, created_at
+                 ) VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5, ?6, NULL, ?7)",
+                params![id, squad_id, author_kind, author_agent_id, content, mentions, created_at],
+            )
+            .map_err(|err| Fail::internal(format!("小队迁移失败: {err}")))?;
+        }
+    }
     Ok(())
 }
 
