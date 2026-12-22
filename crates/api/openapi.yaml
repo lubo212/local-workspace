@@ -665,6 +665,81 @@
         }
       }
     },
+    "/api/v1/voice/status": {
+      "get": {
+        "tags": ["语音"],
+        "summary": "听写是否已配置太极令牌。不返回令牌",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": { "description": "configured、model 固定 HY-ASR-3-Stream、maxSeconds 固定 60" },
+          "401": { "description": "请先登录" }
+        }
+      }
+    },
+    "/api/v1/voice/recognize": {
+      "post": {
+        "tags": ["语音"],
+        "summary": "把 16kHz 单声道 PCM 识别成中文。正文上限 4 MiB",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/octet-stream": { "schema": { "type": "string", "format": "binary" } } }
+        },
+        "responses": {
+          "200": { "description": "识别文字 { text }" },
+          "400": { "description": "没有录到声音、音频格式不合法、超过 60 秒，或没有识别出文字" },
+          "401": { "description": "请先登录" },
+          "503": { "description": "语音识别还没有配置太极令牌" }
+        }
+      }
+    },
+    "/api/v1/voice/corrections": {
+      "post": {
+        "tags": ["语音"],
+        "summary": "对比听写原文和终稿，只把改正后的正确词写入预提交",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": { "description": "{ added: string[] }" },
+          "400": { "description": "参数错误或来源不合法" },
+          "401": { "description": "请先登录" }
+        }
+      }
+    },
+    "/api/v1/voice/pending": {
+      "get": {
+        "tags": ["语音"],
+        "summary": "预提交纠偏词，给口令用",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": { "description": "{ words }" },
+          "401": { "description": "请先登录" }
+        }
+      }
+    },
+    "/api/v1/voice/hotwords": {
+      "get": {
+        "tags": ["语音"],
+        "summary": "云上已提交热词，给口令用",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": { "description": "{ words }" },
+          "401": { "description": "请先登录" },
+          "503": { "description": "语音识别还没有配置太极令牌" }
+        }
+      }
+    },
+    "/api/v1/voice/hotwords/commit": {
+      "post": {
+        "tags": ["语音"],
+        "summary": "把预提交合并进云上热词。预提交为空时不清空云上已有热词",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": { "description": "{ words, added }" },
+          "401": { "description": "请先登录" },
+          "503": { "description": "语音识别还没有配置太极令牌" }
+        }
+      }
+    },
     "/api/v1/runtimes": {
       "get": {
         "tags": ["智能体"],

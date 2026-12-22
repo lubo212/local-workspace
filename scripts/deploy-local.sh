@@ -299,6 +299,7 @@ WorkingDirectory=${APP_DIR}
 Environment=PORT=${APP_PORT}
 Environment=DATABASE_PATH=${DB_FILE}
 Environment=WEB_DIST=${APP_DIR}/apps/web/dist
+EnvironmentFile=-/root/working/sqlite/goosefs.env
 ExecStart=${APP_DIR}/${BIN_NAME}
 Restart=on-failure
 RestartSec=3

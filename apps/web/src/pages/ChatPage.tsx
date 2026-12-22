@@ -3,6 +3,7 @@ import { Alert, BezelButton } from "@shadeui/ui";
 import { UI_COPY, type AgentMountRef, type ChatView, type RuntimeDto } from "@goosefs/types";
 import { ApiError, api } from "../api/client";
 import QaThread from "../components/qa/QaThread";
+import { chatFilesError } from "../components/qa/chatAttachments";
 
 export default function ChatPage() {
   const [chat, setChat] = useState<ChatView | null>(null);
@@ -96,7 +97,11 @@ export default function ChatPage() {
   }, [agentId]);
 
   const submit = async (request: () => Promise<ChatView>, success?: () => void) => {
-    if (requestInFlight.current || connectionError) return;
+    if (requestInFlight.current || connectionError) {
+      const message = connectionError || "提交失败";
+      setError(message);
+      throw new Error(message);
+    }
     requestInFlight.current = true;
     // Discard any older snapshots still buffered in the current connection.
     stream.current?.abort();
@@ -107,6 +112,7 @@ export default function ChatPage() {
       success?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : "提交失败");
+      throw err;
     } finally {
       requestInFlight.current = false;
       setBusy(false);
@@ -114,18 +120,19 @@ export default function ChatPage() {
   };
   const onCreate = (event: FormEvent) => {
     event.preventDefault();
-    if (needsAgent && runtimeId) void submit(() => api.ensureChatAgent(runtimeId));
+    if (needsAgent && runtimeId) void submit(() => api.ensureChatAgent(runtimeId)).catch(() => undefined);
   };
   const onSend = async (text: string) => {
-    if (chat?.agent?.runtimeStatus !== "online") return;
-    if (!text && files.length === 0) return;
-    if (files.length > 5) {
-      setError("一轮最多 5 个附件");
-      return;
+    if (chat?.agent?.runtimeStatus !== "online") {
+      throw new Error(UI_COPY.qaOffline);
     }
-    if (files.some((file) => file.size === 0 || file.size > 8 * 1024 * 1024)) {
-      setError("附件大小不合法");
-      return;
+    if (!text && files.length === 0) {
+      throw new Error("发送失败");
+    }
+    const fileError = chatFilesError(files);
+    if (fileError) {
+      setError(fileError);
+      throw new Error(fileError);
     }
     const sending = files;
     const chosen = skill?.id;
@@ -176,6 +183,7 @@ export default function ChatPage() {
           onSend={onSend}
           busy={busy}
           unavailable={!chat.agent || offline || !!connectionError}
+          voiceSurface="chat"
         />
       ) : null}
     </main>

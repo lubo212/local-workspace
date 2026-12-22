@@ -1,4 +1,5 @@
 import type {
+  ChatAttachmentDto,
   ChatEventDto,
   ChatMessageDto,
   SquadChatView,
@@ -110,6 +111,21 @@ function asMention(raw: unknown): SquadRoomMention | null {
   };
 }
 
+function asAttachments(raw: unknown): ChatAttachmentDto[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((item) => {
+    if (!item || typeof item !== "object") return [];
+    const row = item as Record<string, unknown>;
+    if (typeof row.id !== "string" || typeof row.name !== "string") return [];
+    return [{
+      id: row.id,
+      name: row.name,
+      mime: typeof row.mime === "string" ? row.mime : "",
+      size: typeof row.size === "number" ? row.size : 0,
+    }];
+  });
+}
+
 function asRoomMessage(raw: unknown): SquadRoomMessage | null {
   if (!raw || typeof raw !== "object") return null;
   const row = raw as Record<string, unknown>;
@@ -143,6 +159,7 @@ function asRoomMessage(raw: unknown): SquadRoomMessage | null {
           return typeof event.seq === "number" && typeof event.kind === "string" && typeof event.content === "string";
         })
       : [],
+    attachments: asAttachments(row.attachments),
   };
 }
 
@@ -159,6 +176,7 @@ function fromLegacyChat(messages: ChatMessageDto[], pmName: string, humanName: s
       eventKind: null,
       createdAt: message.createdAt,
       timeline: message.timeline ?? [],
+      attachments: message.attachments ?? [],
     };
   });
 }
@@ -263,10 +281,11 @@ export function skillAgentIdForDraft(text: string, room: SquadRoomView): string 
   return room.pmAgentId;
 }
 
-export function validateSquadDraft(text: string, roster: SquadRoster): string | null {
+export function validateSquadDraft(text: string, roster: SquadRoster, hasFiles = false): string | null {
   const trimmed = text.trim();
-  if (!trimmed) return "请填写内容";
+  if (!trimmed && !hasFiles) return "请填写内容";
   if (trimmed.length > 8000) return "内容不能超过 8000 字";
+  if (!trimmed) return null;
   const { unknown } = parseMentions(trimmed, roster);
   if (unknown.length === 1) return `找不到「${unknown[0] ?? ""}」。只有 PM 能拉人。`;
   if (unknown.length > 1) return `找不到「${unknown.join("」「")}」。只有 PM 能拉人。`;

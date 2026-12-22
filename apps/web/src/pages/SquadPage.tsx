@@ -9,6 +9,7 @@ import {
   validateSquadDraft,
 } from "../components/squad/squadRoomModel";
 import { useAuth } from "../hooks/useAuth";
+import { chatFilesError } from "../components/qa/chatAttachments";
 
 export function SquadPage() {
   const { squadId = "" } = useParams();
@@ -18,6 +19,7 @@ export function SquadPage() {
   const [squad, setSquad] = useState<SquadDto | null>(null);
   const [runtimes, setRuntimes] = useState<RuntimeDto[]>([]);
   const [text, setText] = useState("");
+  const [files, setFiles] = useState<File[]>([]);
   const [skills, setSkills] = useState<AgentMountRef[] | null>(null);
   const [skill, setSkill] = useState<AgentMountRef | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -40,6 +42,13 @@ export function SquadPage() {
     setRuntimes(nextRuntimes);
     setDaemonId(nextSquad.daemonId);
   };
+
+  useEffect(() => {
+    setText("");
+    setFiles([]);
+    setSkill(null);
+    setComposerError(null);
+  }, [squadId]);
 
   useEffect(() => {
     if (!squadId) return;
@@ -104,23 +113,35 @@ export function SquadPage() {
   }, [skillAgentId]);
 
   const send = async () => {
-    if (!squadId || !room) return;
-    const invalid = validateSquadDraft(text, room.roster);
+    if (!squadId || !room) {
+      const message = "发送失败";
+      setComposerError(message);
+      throw new Error(message);
+    }
+    const invalid = validateSquadDraft(text, room.roster, files.length > 0);
     if (invalid) {
       setComposerError(invalid);
-      return;
+      throw new Error(invalid);
+    }
+    const fileError = chatFilesError(files);
+    if (fileError) {
+      setComposerError(fileError);
+      throw new Error(fileError);
     }
     const body = text.trim();
+    const sending = files;
     const chosen = skill?.id;
     setBusy(true);
     setComposerError(null);
     setError(null);
     try {
-      setDetail(await api.sendSquadChat(squadId, body, chosen));
+      setDetail(await api.sendSquadChat(squadId, body, chosen, sending));
       setText("");
+      setFiles([]);
       setSkill(null);
     } catch (err) {
       setComposerError(err instanceof Error ? err.message : "发送失败");
+      throw err;
     } finally {
       setBusy(false);
     }
@@ -220,6 +241,7 @@ export function SquadPage() {
         <SquadRoom
           room={room}
           draft={text}
+          files={files}
           skills={skills}
           skill={skill}
           composerError={composerError}
@@ -233,8 +255,9 @@ export function SquadPage() {
             setText(value);
             if (composerError) setComposerError(null);
           }}
+          onFilesChange={setFiles}
           onSkillChange={setSkill}
-          onSend={() => void send()}
+          onSend={send}
           onPause={() => void pauseOrResume("pause")}
           onResume={() => void pauseOrResume("resume")}
           onToggleSettings={() => setSettingsOpen((open) => !open)}

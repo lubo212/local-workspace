@@ -11,6 +11,7 @@
 - 到期日与逾期高亮；看板标签筛选 / 仅逾期；`GET /api/v1/tasks?overdue=true`
 - 深链 `/tasks/:id` 打开看板详情抽屉；账号密码登录（Bearer session）
 - 日历月视图；我的日记（按日聚合、默认折叠、底部输入）
+- 主聊天、草稿、项目聊天和小队房间可以中文听写，识别结果先进入草稿
 - 禁止 `@makeplane/propel`；Tauri / `/sync` 仍属后续 Phase 8
 
 ## 目录

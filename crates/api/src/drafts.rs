@@ -1,10 +1,12 @@
+use std::path::Path;
+
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::agents::{self, ClaimedTask, DaemonAuth};
 use crate::auth;
-use crate::chat::{self, ChatView};
+use crate::chat::{self, ChatView, IncomingFile};
 use crate::error::Fail;
 use crate::store::{self, CreateTask};
 use crate::time::now_iso;
@@ -527,8 +529,19 @@ pub fn set_labels(
 }
 
 pub fn send(conn: &Connection, workspace_id: &str, draft_id: &str, text: &str) -> Result<DraftDetail, Fail> {
+    send_with(conn, Path::new("."), workspace_id, draft_id, text, &[])
+}
+
+pub fn send_with(
+    conn: &Connection,
+    dir: &Path,
+    workspace_id: &str,
+    draft_id: &str,
+    text: &str,
+    files: &[IncomingFile],
+) -> Result<DraftDetail, Fail> {
     let text = text.trim();
-    if text.is_empty() || text.chars().count() > 8000 {
+    if (text.is_empty() && files.is_empty()) || text.chars().count() > 8000 {
         return Err(Fail::bad("内容无效"));
     }
     let row = load_row(conn, workspace_id, draft_id)?;
@@ -536,19 +549,22 @@ pub fn send(conn: &Connection, workspace_id: &str, draft_id: &str, text: &str) -
     if !ready {
         return Err(Fail::bad(message.unwrap_or_else(|| "工作项草稿还不能发送".to_string())));
     }
+    let (stored, mut pending_files) = chat::store_incoming_files(dir, draft_id, files)?;
     let now = now_iso();
+    let message_id = auth::new_id();
     conn.execute(
         "INSERT INTO chat_messages (id, session_id, role, content, created_at)
          VALUES (?1, ?2, 'user', ?3, ?4)",
-        params![auth::new_id(), draft_id, text, now],
+        params![message_id, draft_id, text, now],
     )
     .map_err(sql_err)?;
+    chat::insert_attachment_rows(conn, &message_id, &stored)?;
     if row.phase == "idle" {
         conn.execute(
             "UPDATE work_item_drafts
-             SET follow_up = ?1, phase = 'waiting', updated_at = ?2
-             WHERE id = ?3",
-            params![text, now, draft_id],
+             SET follow_up = ?1, follow_up_message_id = ?2, phase = 'waiting', updated_at = ?3
+             WHERE id = ?4",
+            params![text, message_id, now, draft_id],
         )
         .map_err(sql_err)?;
     } else {
@@ -564,7 +580,7 @@ pub fn send(conn: &Connection, workspace_id: &str, draft_id: &str, text: &str) -
             crate::chat_queue::PendingTurn {
                 text: text.to_string(),
                 skill_id: None,
-                message_id: None,
+                message_id: Some(message_id),
             },
         );
         conn.execute(
@@ -573,6 +589,7 @@ pub fn send(conn: &Connection, workspace_id: &str, draft_id: &str, text: &str) -
         )
         .map_err(sql_err)?;
     }
+    pending_files.keep = true;
     let _ = agent_id;
     detail(conn, workspace_id, draft_id)
 }
@@ -653,9 +670,19 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
     if running {
         return Ok(None);
     }
-    let row: Option<(String, Option<String>, Option<String>, String, String, String, String, String)> = conn
+    let row: Option<(
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        String,
+        String,
+        String,
+    )> = conn
         .query_row(
-            "SELECT d.id, d.follow_up, d.acp_session_id, d.title, a.id, a.description, r.provider, r.id
+            "SELECT d.id, d.follow_up, d.follow_up_message_id, d.acp_session_id, d.title, a.id, a.description, r.provider, r.id
              FROM work_item_drafts d
              JOIN agents a ON a.workspace_id = d.workspace_id AND a.name = ?1 AND a.archived = 0
              JOIN runtimes r ON r.id = a.runtime_id
@@ -673,12 +700,23 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
                     row.get(5)?,
                     row.get(6)?,
                     row.get(7)?,
+                    row.get(8)?,
                 ))
             },
         )
         .optional()
         .map_err(sql_err)?;
-    let Some((draft_id, follow_up, acp_session_id, title, agent_id, agent_description, provider, runtime_id)) = row
+    let Some((
+        draft_id,
+        follow_up,
+        follow_up_message_id,
+        acp_session_id,
+        title,
+        agent_id,
+        agent_description,
+        provider,
+        runtime_id,
+    )) = row
     else {
         return Ok(None);
     };
@@ -687,9 +725,10 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
     }
     let user_text = follow_up.unwrap_or_default();
     let user_text = user_text.trim();
-    if user_text.is_empty() {
+    let attachments = chat::attachments_for_turn(conn, &draft_id, follow_up_message_id.as_deref())?;
+    if user_text.is_empty() && attachments.is_empty() {
         conn.execute(
-            "UPDATE work_item_drafts SET phase = 'idle', follow_up = NULL, updated_at = ?1 WHERE id = ?2",
+            "UPDATE work_item_drafts SET phase = 'idle', follow_up = NULL, follow_up_message_id = NULL, updated_at = ?1 WHERE id = ?2",
             params![now_iso(), draft_id],
         )
         .map_err(sql_err)?;
@@ -711,7 +750,7 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
     )
     .map_err(sql_err)?;
     conn.execute(
-        "UPDATE work_item_drafts SET follow_up = NULL, phase = 'running', updated_at = ?1 WHERE id = ?2",
+        "UPDATE work_item_drafts SET follow_up = NULL, follow_up_message_id = NULL, phase = 'running', updated_at = ?1 WHERE id = ?2",
         params![now, draft_id],
     )
     .map_err(sql_err)?;
@@ -729,7 +768,7 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         resume,
         prompt,
         api_credential: Some(auth::account_credential(conn, &auth.user_id)?),
-        attachments: Vec::new(),
+        attachments: chat::claimed_attachments(attachments),
         skills: mounted.skills,
         mcp_servers: mounted.mcp_servers,
         work_path: String::new(),
@@ -810,15 +849,15 @@ pub fn finish_if_draft(
     if let Some(turn) = next {
         tx.execute(
             "UPDATE work_item_drafts
-             SET phase = 'waiting', follow_up = ?1, pending_turns = ?2, updated_at = ?3
-             WHERE id = ?4",
-            params![turn.text, rest, now, task_id],
+             SET phase = 'waiting', follow_up = ?1, follow_up_message_id = ?2, pending_turns = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![turn.text, turn.message_id, rest, now, task_id],
         )
         .map_err(sql_err)?;
     } else {
         tx.execute(
             "UPDATE work_item_drafts
-             SET phase = 'idle', follow_up = NULL, pending_turns = NULL, updated_at = ?1
+             SET phase = 'idle', follow_up = NULL, follow_up_message_id = NULL, pending_turns = NULL, updated_at = ?1
              WHERE id = ?2",
             params![now, task_id],
         )
@@ -1019,7 +1058,8 @@ fn conversation(
             })
         })
         .map_err(sql_err)?;
-    let messages = mapped.collect::<Result<Vec<_>, _>>().map_err(sql_err)?;
+    let mut messages = mapped.collect::<Result<Vec<_>, _>>().map_err(sql_err)?;
+    chat::fill_message_attachments(conn, draft_id, &mut messages)?;
     let timeline = run.as_ref().and_then(|run| events.get(&run.id)).cloned();
     let pending: Option<String> = conn
         .query_row(

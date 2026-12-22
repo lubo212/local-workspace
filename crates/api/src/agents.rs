@@ -1317,15 +1317,15 @@ fn reopen_orphan_chats(
         if let Some(turn) = next {
             conn.execute(
                 "UPDATE projects
-                 SET chat_phase = 'waiting', chat_follow_up = ?1, chat_pending_turns = ?2, updated_at = ?3
-                 WHERE id = ?4",
-                params![turn.text, rest, now, project_id],
+                 SET chat_phase = 'waiting', chat_follow_up = ?1, chat_follow_up_message_id = ?2, chat_pending_turns = ?3, updated_at = ?4
+                 WHERE id = ?5",
+                params![turn.text, turn.message_id, rest, now, project_id],
             )
             .map_err(sql_err)?;
         } else {
             conn.execute(
                 "UPDATE projects
-                 SET chat_phase = 'idle', chat_follow_up = NULL, chat_pending_turns = NULL, updated_at = ?1
+                 SET chat_phase = 'idle', chat_follow_up = NULL, chat_follow_up_message_id = NULL, chat_pending_turns = NULL, updated_at = ?1
                  WHERE id = ?2",
                 params![now, project_id],
             )
@@ -1357,15 +1357,15 @@ fn reopen_orphan_chats(
         if let Some(turn) = next {
             conn.execute(
                 "UPDATE work_item_drafts
-                 SET phase = 'waiting', follow_up = ?1, pending_turns = ?2, updated_at = ?3
-                 WHERE id = ?4",
-                params![turn.text, rest, now, draft_id],
+                 SET phase = 'waiting', follow_up = ?1, follow_up_message_id = ?2, pending_turns = ?3, updated_at = ?4
+                 WHERE id = ?5",
+                params![turn.text, turn.message_id, rest, now, draft_id],
             )
             .map_err(sql_err)?;
         } else {
             conn.execute(
                 "UPDATE work_item_drafts
-                 SET phase = 'idle', follow_up = NULL, pending_turns = NULL, updated_at = ?1
+                 SET phase = 'idle', follow_up = NULL, follow_up_message_id = NULL, pending_turns = NULL, updated_at = ?1
                  WHERE id = ?2",
                 params![now, draft_id],
             )

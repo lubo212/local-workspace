@@ -12,6 +12,7 @@ import {
 } from "@goosefs/types";
 import { api } from "../api/client";
 import QaThread from "../components/qa/QaThread";
+import { chatFilesError } from "../components/qa/chatAttachments";
 
 const columns = Object.keys(BOARD_COLUMN_LABELS) as BoardColumnKey[];
 const priorities = Object.keys(TASK_PRIORITY_LABELS) as TaskPriority[];
@@ -26,6 +27,7 @@ export default function DraftPage() {
   const [detail, setDetail] = useState<DraftDetail | null>(null);
   const [itemId, setItemId] = useState<string | null>(null);
   const [text, setText] = useState("");
+  const [files, setFiles] = useState<File[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [hideRuntime, setHideRuntime] = useState(false);
@@ -33,6 +35,8 @@ export default function DraftPage() {
   useEffect(() => {
     setHideRuntime(false);
     setItemId(null);
+    setText("");
+    setFiles([]);
   }, [draftId]);
 
   useEffect(() => {
@@ -62,14 +66,31 @@ export default function DraftPage() {
   };
 
   const send = async (body: string) => {
-    if (!detail) return;
+    if (!detail) {
+      const message = "发送失败";
+      setError(message);
+      throw new Error(message);
+    }
+    if (!body.trim() && files.length === 0) {
+      const message = "发送失败";
+      setError(message);
+      throw new Error(message);
+    }
+    const fileError = chatFilesError(files);
+    if (fileError) {
+      setError(fileError);
+      throw new Error(fileError);
+    }
+    const sending = files;
     setBusy(true);
     setError(null);
     try {
-      setDetail(await api.sendDraft(detail.draft.id, body));
+      setDetail(await api.sendDraft(detail.draft.id, body, sending));
       setText("");
+      setFiles([]);
     } catch (err) {
       setError(err instanceof Error ? err.message : "发送失败");
+      throw err;
     } finally {
       setBusy(false);
     }
@@ -125,15 +146,16 @@ export default function DraftPage() {
           <QaThread
             chat={detail.chat}
             draft={text}
-            files={[]}
+            files={files}
             skills={null}
             skill={null}
             onDraftChange={setText}
-            onFilesChange={() => undefined}
+            onFilesChange={setFiles}
             onSkillChange={() => undefined}
             onSend={send}
             busy={busy}
             unavailable={!detail.runtimeReady}
+            voiceSurface="draft"
           />
         ) : (
           <p className="chat-loading" role="status">加载草稿…</p>

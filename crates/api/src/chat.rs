@@ -210,12 +210,7 @@ pub fn view(conn: &Connection) -> Result<ChatView, Fail> {
             .map_err(sql_err)?;
         mapped.collect::<Result<Vec<_>, _>>().map_err(sql_err)?
     };
-    let grouped = load_attachments(conn)?;
-    for message in &mut messages {
-        if let Some(items) = grouped.get(&message.id) {
-            message.attachments = items.clone();
-        }
-    }
+    fill_message_attachments(conn, SESSION_ID, &mut messages)?;
     let timeline = run.as_ref().and_then(|run| events.get(&run.id)).cloned();
     let pending: Option<String> = conn
         .query_row(
@@ -414,10 +409,24 @@ pub fn attachment_file_path(root: &Path, session_id: &str, id: &str) -> Result<P
 }
 
 fn attachment_session_for(conn: &Connection, id: &str) -> Result<Option<String>, Fail> {
+    let session: Option<String> = conn
+        .query_row(
+            "SELECT m.session_id
+             FROM chat_attachments a
+             JOIN chat_messages m ON m.id = a.message_id
+             WHERE a.id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    if session.is_some() {
+        return Ok(session);
+    }
     conn.query_row(
-        "SELECT m.session_id
+        "SELECT 'squad-' || m.squad_id
          FROM chat_attachments a
-         JOIN chat_messages m ON m.id = a.message_id
+         JOIN squad_room_messages m ON m.id = a.message_id
          WHERE a.id = ?1",
         params![id],
         |row| row.get(0),
@@ -604,6 +613,14 @@ pub fn read_attachment_with_legacy(
     if uuid::Uuid::parse_str(id).is_err() {
         return Err(Fail::not_found("附件不存在"));
     }
+    let Some((name, mime, session_id)) = attachment_record(conn, id)? else {
+        return Err(Fail::not_found("附件不存在"));
+    };
+    let bytes = read_attachment_bytes(dir, legacy, &session_id, id)?;
+    Ok((mime, name, bytes))
+}
+
+fn attachment_record(conn: &Connection, id: &str) -> Result<Option<(String, String, String)>, Fail> {
     let row: Option<(String, String, String)> = conn
         .query_row(
             "SELECT a.name, a.mime, m.session_id
@@ -615,14 +632,19 @@ pub fn read_attachment_with_legacy(
         )
         .optional()
         .map_err(sql_err)?;
-    let Some((name, mime, session_id)) = row else {
-        return Err(Fail::not_found("附件不存在"));
-    };
-    if session_id != SESSION_ID {
-        return Err(Fail::not_found("附件不存在"));
+    if row.is_some() {
+        return Ok(row);
     }
-    let bytes = read_attachment_bytes(dir, legacy, &session_id, id)?;
-    Ok((mime, name, bytes))
+    conn.query_row(
+        "SELECT a.name, a.mime, 'squad-' || m.squad_id
+         FROM chat_attachments a
+         JOIN squad_room_messages m ON m.id = a.message_id
+         WHERE a.id = ?1",
+        params![id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .optional()
+    .map_err(sql_err)
 }
 
 fn resolve_focus(conn: &Connection, agent_id: &str, skill_id: Option<&str>) -> Result<Option<(String, String)>, Fail> {
@@ -1070,17 +1092,17 @@ pub(crate) struct PreparedFile<'a> {
     pub bytes: &'a [u8],
 }
 
-struct StoredFile {
-    id: String,
-    name: String,
-    mime: String,
-    size: i64,
-    path: PathBuf,
+pub(crate) struct StoredFile {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    pub size: i64,
+    pub path: PathBuf,
 }
 
-struct PendingFiles {
-    paths: Vec<PathBuf>,
-    keep: bool,
+pub(crate) struct PendingFiles {
+    pub paths: Vec<PathBuf>,
+    pub keep: bool,
 }
 
 impl Drop for PendingFiles {
@@ -1154,7 +1176,7 @@ fn stored_mime(name: &str) -> Result<String, Fail> {
     Ok(mime.to_string())
 }
 
-fn write_files(dir: &Path, session_id: &str, files: &[PreparedFile<'_>]) -> Result<Vec<StoredFile>, Fail> {
+pub(crate) fn write_files(dir: &Path, session_id: &str, files: &[PreparedFile<'_>]) -> Result<Vec<StoredFile>, Fail> {
     if files.is_empty() {
         return Ok(Vec::new());
     }
@@ -1181,7 +1203,10 @@ fn write_files(dir: &Path, session_id: &str, files: &[PreparedFile<'_>]) -> Resu
     Ok(stored)
 }
 
-fn load_attachments(conn: &Connection) -> Result<std::collections::HashMap<String, Vec<ChatAttachmentDto>>, Fail> {
+fn load_attachments_for_session(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<std::collections::HashMap<String, Vec<ChatAttachmentDto>>, Fail> {
     let mut stmt = conn
         .prepare(
             "SELECT a.message_id, a.id, a.name, a.mime, a.size
@@ -1192,7 +1217,7 @@ fn load_attachments(conn: &Connection) -> Result<std::collections::HashMap<Strin
         )
         .map_err(sql_err)?;
     let rows = stmt
-        .query_map(params![SESSION_ID], |row| {
+        .query_map(params![session_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 ChatAttachmentDto {
@@ -1212,19 +1237,88 @@ fn load_attachments(conn: &Connection) -> Result<std::collections::HashMap<Strin
     Ok(grouped)
 }
 
-fn attachments_for_message(conn: &Connection, message_id: &str) -> Result<Vec<ChatAttachmentDto>, Fail> {
-    let grouped = load_attachments(conn)?;
-    Ok(grouped.get(message_id).cloned().unwrap_or_default())
+pub(crate) fn fill_message_attachments(
+    conn: &Connection,
+    session_id: &str,
+    messages: &mut [ChatMessageDto],
+) -> Result<(), Fail> {
+    let grouped = load_attachments_for_session(conn, session_id)?;
+    for message in messages {
+        if let Some(items) = grouped.get(&message.id) {
+            message.attachments = items.clone();
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn load_attachments_for_squad(
+    conn: &Connection,
+    squad_id: &str,
+) -> Result<std::collections::HashMap<String, Vec<ChatAttachmentDto>>, Fail> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.message_id, a.id, a.name, a.mime, a.size
+             FROM chat_attachments a
+             JOIN squad_room_messages m ON m.id = a.message_id
+             WHERE m.squad_id = ?1
+             ORDER BY a.rowid",
+        )
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params![squad_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                ChatAttachmentDto {
+                    id: row.get(1)?,
+                    name: row.get(2)?,
+                    mime: row.get(3)?,
+                    size: row.get(4)?,
+                },
+            ))
+        })
+        .map_err(sql_err)?;
+    let mut grouped = std::collections::HashMap::new();
+    for row in rows {
+        let (message_id, item) = row.map_err(sql_err)?;
+        grouped.entry(message_id).or_insert_with(Vec::new).push(item);
+    }
+    Ok(grouped)
+}
+
+pub(crate) fn attachments_for_message(conn: &Connection, message_id: &str) -> Result<Vec<ChatAttachmentDto>, Fail> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, mime, size FROM chat_attachments WHERE message_id = ?1 ORDER BY rowid",
+        )
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params![message_id], |row| {
+            Ok(ChatAttachmentDto {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                mime: row.get(2)?,
+                size: row.get(3)?,
+            })
+        })
+        .map_err(sql_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
 }
 
 fn latest_user_attachments(conn: &Connection) -> Result<Vec<ChatAttachmentDto>, Fail> {
+    latest_user_attachments_for_session(conn, SESSION_ID)
+}
+
+pub(crate) fn latest_user_attachments_for_session(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Vec<ChatAttachmentDto>, Fail> {
     let message_id: Option<String> = conn
         .query_row(
             "SELECT id FROM chat_messages
              WHERE session_id = ?1 AND role = 'user'
              ORDER BY created_at DESC, rowid DESC
              LIMIT 1",
-            params![SESSION_ID],
+            params![session_id],
             |row| row.get(0),
         )
         .optional()
@@ -1232,8 +1326,58 @@ fn latest_user_attachments(conn: &Connection) -> Result<Vec<ChatAttachmentDto>, 
     let Some(message_id) = message_id else {
         return Ok(Vec::new());
     };
-    let grouped = load_attachments(conn)?;
-    Ok(grouped.get(&message_id).cloned().unwrap_or_default())
+    attachments_for_message(conn, &message_id)
+}
+
+pub(crate) fn attachments_for_turn(
+    conn: &Connection,
+    session_id: &str,
+    message_id: Option<&str>,
+) -> Result<Vec<ChatAttachmentDto>, Fail> {
+    match message_id.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(message_id) => attachments_for_message(conn, message_id),
+        None => latest_user_attachments_for_session(conn, session_id),
+    }
+}
+
+pub(crate) fn claimed_attachments(items: Vec<ChatAttachmentDto>) -> Vec<agents::ClaimedAttachment> {
+    items
+        .into_iter()
+        .map(|item| agents::ClaimedAttachment {
+            id: item.id,
+            name: item.name,
+            mime: item.mime,
+        })
+        .collect()
+}
+
+pub(crate) fn insert_attachment_rows(
+    conn: &Connection,
+    message_id: &str,
+    stored: &[StoredFile],
+) -> Result<(), Fail> {
+    for file in stored {
+        conn.execute(
+            "INSERT INTO chat_attachments (id, message_id, name, mime, size) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![file.id, message_id, file.name, file.mime, file.size],
+        )
+        .map_err(sql_err)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn store_incoming_files(
+    dir: &Path,
+    session_id: &str,
+    files: &[IncomingFile],
+) -> Result<(Vec<StoredFile>, PendingFiles), Fail> {
+    let prepared = prepare_files(files)?;
+    let stored = write_files(dir, session_id, &prepared)?;
+    let pending = PendingFiles {
+        paths: stored.iter().map(|file| file.path.clone()).collect(),
+        keep: false,
+    };
+    Ok((stored, pending))
 }
 
 #[cfg(test)]

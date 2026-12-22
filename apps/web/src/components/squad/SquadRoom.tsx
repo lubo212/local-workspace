@@ -5,6 +5,7 @@ import { Archive, Pause, Play, Settings, Users } from "lucide-react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import ProcessFold from "../qa/ProcessFold";
+import { MessageFiles } from "../qa/ChatFiles";
 import SquadComposer from "./SquadComposer";
 import SquadRoster from "./SquadRoster";
 import {
@@ -20,6 +21,7 @@ import {
 type Props = {
   room: SquadRoomView;
   draft: string;
+  files: File[];
   skills: AgentMountRef[] | null;
   skill: AgentMountRef | null;
   composerError: string | null;
@@ -30,8 +32,9 @@ type Props = {
   settingsOpen: boolean;
   settingsPanel: ReactNode;
   onDraftChange: (value: string) => void;
+  onFilesChange: (files: File[]) => void;
   onSkillChange: (skill: AgentMountRef | null) => void;
-  onSend: () => void;
+  onSend: () => Promise<void>;
   onPause: () => void;
   onResume: () => void;
   onToggleSettings: () => void;
@@ -89,6 +92,7 @@ function MessageBody({ message, names }: { message: SquadRoomMessage; names: str
   return (
     <>
       {timeline.length ? <ProcessFold events={timeline} running={running} /> : null}
+      <MessageFiles items={message.attachments} />
       {waiting ? (
         <p className="qa-thinking" role="status">正在思考</p>
       ) : message.content.trim() ? (
@@ -107,6 +111,7 @@ function MessageBody({ message, names }: { message: SquadRoomMessage; names: str
 export default function SquadRoom({
   room,
   draft,
+  files,
   skills,
   skill,
   composerError,
@@ -117,6 +122,7 @@ export default function SquadRoom({
   settingsOpen,
   settingsPanel,
   onDraftChange,
+  onFilesChange,
   onSkillChange,
   onSend,
   onPause,
@@ -299,12 +305,14 @@ export default function SquadRoom({
           <SquadComposer
             room={room}
             draft={draft}
+            files={files}
             skills={skills}
             skill={skill}
             error={composerError}
             busy={busy}
             unavailable={room.inputLocked}
             onDraftChange={onDraftChange}
+            onFilesChange={onFilesChange}
             onSkillChange={onSkillChange}
             onSend={onSend}
           />

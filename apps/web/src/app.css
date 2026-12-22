@@ -1143,6 +1143,20 @@ button.project-card-link {
   font-size: 0.75rem;
 }
 
+.qa-pending-thumb {
+  display: block;
+  width: 2.4rem;
+  height: 2.4rem;
+  border-radius: 0.35rem;
+  object-fit: cover;
+}
+
+.qa-attach-error {
+  margin: 0;
+  color: var(--danger-overdue);
+  font-size: 0.75rem;
+}
+
 .qa-pending-file button,
 .qa-attach {
   border: 0;
@@ -1202,6 +1216,69 @@ button.project-card-link {
 }
 
 .qa-composer button {
+  flex: none;
+}
+
+.qa-voice-error {
+  margin: 0;
+  color: var(--danger-overdue);
+  font-size: 0.75rem;
+}
+
+.qa-voice-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.85rem;
+  background: var(--bg-surface-2);
+}
+
+.qa-voice-wave {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+}
+
+.qa-voice-time {
+  flex: none;
+  min-width: 4.5rem;
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  text-align: right;
+}
+
+.qa-voice-cancel,
+.qa-voice-confirm {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.8rem;
+  height: 1.8rem;
+  border: 0;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.qa-voice-cancel {
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.qa-voice-confirm {
+  background: var(--accent-primary);
+  color: var(--bg-surface);
+}
+
+.qa-voice-confirm:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.squad-composer .qa-mic,
+.squad-composer .qa-attach {
   flex: none;
 }
 

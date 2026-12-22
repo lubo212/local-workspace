@@ -1,8 +1,18 @@
-import { useMemo, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useMemo, useRef, useState, type ClipboardEvent, type FormEvent, type KeyboardEvent } from "react";
 import { BezelButton } from "@shadeui/ui";
-import { ArrowUp } from "lucide-react";
+import { ArrowUp, Paperclip } from "lucide-react";
 import { UI_COPY, type AgentMountRef } from "@goosefs/types";
 import TextareaAutosize from "react-textarea-autosize";
+import VoiceMicButton from "../../voice/VoiceMicButton";
+import VoiceRecording from "../../voice/VoiceRecording";
+import { useVoiceDictation } from "../../voice/useVoiceDictation";
+import { PendingChatFiles } from "../qa/ChatFiles";
+import {
+  CHAT_ATTACHMENT_ACCEPT,
+  MAX_CHAT_FILES,
+  clipboardImageFiles,
+  mergePendingFiles,
+} from "../qa/chatAttachments";
 import {
   mentionCandidates,
   mentionQuery,
@@ -14,25 +24,29 @@ import {
 type Props = {
   room: SquadRoomView;
   draft: string;
+  files: File[];
   skills: AgentMountRef[] | null;
   skill: AgentMountRef | null;
   error: string | null;
   busy: boolean;
   unavailable: boolean;
   onDraftChange: (value: string) => void;
+  onFilesChange: (files: File[]) => void;
   onSkillChange: (skill: AgentMountRef | null) => void;
-  onSend: () => void;
+  onSend: () => Promise<void>;
 };
 
 export default function SquadComposer({
   room,
   draft,
+  files,
   skills,
   skill,
   error,
   busy,
   unavailable,
   onDraftChange,
+  onFilesChange,
   onSkillChange,
   onSend,
 }: Props) {
@@ -43,9 +57,19 @@ export default function SquadComposer({
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const [skillDismissed, setSkillDismissed] = useState(false);
   const [active, setActive] = useState(0);
+  const [attachError, setAttachError] = useState<string | null>(null);
 
-  const mentionOpen = mention !== null && !mentionDismissed && !blocked;
-  const skillOpen = slash !== null && mention === null && !skillDismissed && !blocked;
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const voice = useVoiceDictation({
+    surface: "squad",
+    draft,
+    onDraftChange,
+    disabled: unavailable,
+    inputRef,
+  });
+  const mentionOpen = mention !== null && !mentionDismissed && !blocked && !voice.active;
+  const skillOpen = slash !== null && mention === null && !skillDismissed && !blocked && !voice.active;
 
   const mentionMatches = useMemo(() => {
     if (!mentionOpen) return [];
@@ -64,7 +88,7 @@ export default function SquadComposer({
   const menuLength = mentionOpen ? mentionMatches.length : skillOpen ? skillMatches.length : 0;
   const activeIndex = menuLength ? active % menuLength : 0;
   const running = room.phase !== "idle";
-  const canSend = !sendingLocked;
+  const canSend = !sendingLocked && (Boolean(draft.trim()) || files.length > 0);
 
   const chooseMention = (item: MentionCandidate) => {
     const query = mention ?? "";
@@ -101,10 +125,48 @@ export default function SquadComposer({
         return;
       }
     }
-    onSend();
+    if (canSend) void sendDraft();
+  };
+
+  const sendDraft = async () => {
+    const draftAtSend = draft;
+    try {
+      await onSend();
+      await voice.afterSuccessfulSend(draftAtSend, draftAtSend.trim());
+    } catch {
+      /* 页面已经写出失败原因 */
+    }
+  };
+
+  const addIncoming = (incoming: File[]) => {
+    if (sendingLocked || unavailable || voice.active) return;
+    const result = mergePendingFiles(files, incoming);
+    setAttachError(result.error);
+    if (result.files.length !== files.length || result.files.some((file, index) => file !== files[index])) {
+      onFilesChange(result.files);
+    }
+  };
+
+  const addFiles = (list: FileList | null) => {
+    addIncoming(Array.from(list ?? []));
+    if (fileRef.current) fileRef.current.value = "";
+  };
+
+  const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (sendingLocked || unavailable || voice.active) return;
+    const images = clipboardImageFiles(event.clipboardData);
+    if (images.length === 0) return;
+    const text = event.clipboardData.getData("text/plain");
+    if (!text) event.preventDefault();
+    addIncoming(images);
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (voice.active && event.key === "Escape") {
+      event.preventDefault();
+      voice.cancel();
+      return;
+    }
     const menuOpen = mentionOpen || skillOpen;
     if (menuOpen && event.key === "Escape") {
       event.preventDefault();
@@ -135,6 +197,16 @@ export default function SquadComposer({
           {error}
         </p>
       ) : null}
+      {attachError ? (
+        <p className="qa-attach-error" role="alert">
+          {attachError}
+        </p>
+      ) : null}
+      {voice.error ? (
+        <p className="qa-voice-error" role="alert">
+          {voice.error}
+        </p>
+      ) : null}
       {skill ? (
         <p className="qa-skill-chip">
           <span>{skill.name}</span>
@@ -143,6 +215,13 @@ export default function SquadComposer({
           </button>
         </p>
       ) : null}
+      <PendingChatFiles
+        files={files}
+        onRemove={(index) => {
+          setAttachError(null);
+          onFilesChange(files.filter((_, item) => item !== index));
+        }}
+      />
       {mentionOpen ? (
         <div id="squad-mention-menu" className="squad-suggest-menu" role="listbox" aria-label="选择要点名的人">
           {mentionMatches.length === 0 ? (
@@ -190,8 +269,35 @@ export default function SquadComposer({
           )}
         </div>
       ) : null}
+      {voice.active ? (
+        <VoiceRecording
+          analyser={voice.analyser}
+          recognizing={voice.recognizing}
+          onCancel={voice.cancel}
+          onConfirm={() => void voice.confirm()}
+        />
+      ) : (
       <form className="squad-composer" onSubmit={submit}>
+        <input
+          ref={fileRef}
+          type="file"
+          hidden
+          multiple
+          accept={CHAT_ATTACHMENT_ACCEPT}
+          onChange={(event) => addFiles(event.target.files)}
+        />
+        <button
+          type="button"
+          className="qa-attach"
+          aria-label="添加附件"
+          disabled={sendingLocked || files.length >= MAX_CHAT_FILES}
+          onClick={() => fileRef.current?.click()}
+        >
+          <Paperclip size={16} />
+        </button>
+        <VoiceMicButton disabled={unavailable} onClick={() => void voice.start()} />
         <TextareaAutosize
+          ref={inputRef}
           className="squad-composer-input"
           value={draft}
           readOnly={busy}
@@ -205,6 +311,7 @@ export default function SquadComposer({
           maxRows={6}
           maxLength={8000}
           enterKeyHint="send"
+          onPaste={onPaste}
           onChange={(event) => {
             const next = event.target.value;
             if (mentionQuery(next) !== mention) setMentionDismissed(false);
@@ -223,6 +330,7 @@ export default function SquadComposer({
           disabled={!canSend}
         />
       </form>
+      )}
       {running || room.queuedCount > 0 ? (
         <p id="squad-send-status" className="squad-send-status" role="status">
           {room.queuedCount > 0 ? `前面还有 ${room.queuedCount} 条未执行，${UI_COPY.qaBusy}` : UI_COPY.qaBusy}

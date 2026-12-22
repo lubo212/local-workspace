@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useMemo, useRef, useState, type ClipboardEvent, type FormEvent } from "react";
 import {
   AssistantRuntimeProvider,
   MessagePrimitive,
@@ -10,14 +10,23 @@ import {
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import { BezelButton } from "@shadeui/ui";
 import { ArrowDown, ArrowUp, Paperclip } from "lucide-react";
-import { UI_COPY, type AgentMountRef, type ChatAttachmentDto, type ChatEventDto, type ChatView } from "@goosefs/types";
-import { api } from "../../api/client";
+import { UI_COPY, type AgentMountRef, type ChatAttachmentDto, type ChatEventDto, type ChatView, type VoiceSurface } from "@goosefs/types";
+
 import TextareaAutosize from "react-textarea-autosize";
 import remarkGfm from "remark-gfm";
 import ProcessFold from "./ProcessFold";
+import { MessageFiles, PendingChatFiles } from "./ChatFiles";
+import {
+  CHAT_ATTACHMENT_ACCEPT,
+  MAX_CHAT_FILES,
+  clipboardImageFiles,
+  mergePendingFiles,
+} from "./chatAttachments";
+import VoiceMicButton from "../../voice/VoiceMicButton";
+import VoiceRecording from "../../voice/VoiceRecording";
+import { useVoiceDictation } from "../../voice/useVoiceDictation";
 
 const markdownPlugins = [remarkGfm];
-const ATTACHMENT_ACCEPT = ".png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.md,.csv,.json,.zip,.rs,.py,.js,.ts,.tsx,.jsx,.go,.java,.c,.h,.cpp,.cc,.css,.html,.xml,.yml,.yaml,.toml,.sql,.sh,.vue,.kt,.swift,.rb,.php,.cs";
 const convertMessage = (message: ThreadMessageLike) => message;
 
 function chatMessages(chat: ChatView): ThreadMessageLike[] {
@@ -50,26 +59,6 @@ function chatMessages(chat: ChatView): ThreadMessageLike[] {
   return messages;
 }
 
-function MessageFile({ item }: { item: ChatAttachmentDto }) {
-  const [url, setUrl] = useState("");
-  useEffect(() => {
-    if (!item.mime.startsWith("image/")) return;
-    let alive = true;
-    let objectUrl = "";
-    api.chatAttachment(item.id).then((blob) => {
-      if (!alive) return;
-      objectUrl = URL.createObjectURL(blob);
-      setUrl(objectUrl);
-    }).catch(() => {});
-    return () => {
-      alive = false;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [item.id, item.mime]);
-  if (url) return <img className="qa-attachment-thumb" src={url} alt={item.name} />;
-  return <span className="qa-attachment-name">{item.name}</span>;
-}
-
 function QaMessage() {
   const role = useAuiState((state) => state.message.role);
   const timeline = useAuiState((state) => state.message.metadata.custom.timeline) as ChatEventDto[] | undefined;
@@ -83,11 +72,7 @@ function QaMessage() {
     return (
       <MessagePrimitive.Root className="qa-user-message">
         {skillName ? <span className="qa-skill-tag">{skillName}</span> : null}
-        {attachments?.length ? (
-          <div className="qa-message-files">
-            {attachments.map((item) => <MessageFile key={item.id} item={item} />)}
-          </div>
-        ) : null}
+        <MessageFiles items={attachments} />
         <MessagePrimitive.Parts />
       </MessagePrimitive.Root>
     );
@@ -129,6 +114,7 @@ type QaThreadProps = {
   onSend: (text: string) => Promise<void>;
   busy: boolean;
   unavailable: boolean;
+  voiceSurface: VoiceSurface;
 };
 
 export default function QaThread({
@@ -143,27 +129,50 @@ export default function QaThread({
   onSend,
   busy,
   unavailable,
+  voiceSurface,
 }: QaThreadProps) {
   const messages = useMemo(() => chatMessages(chat), [chat]);
   const running = chat.phase !== "idle";
+  const sendDraftRef = useRef<(next: string) => Promise<void>>(async () => undefined);
   const runtime = useExternalStoreRuntime<ThreadMessageLike>({
     messages,
     convertMessage,
     isRunning: running && messages.at(-1)?.role === "assistant",
     onNew: async (message) => {
-      const text = message.content.find((part) => part.type === "text")?.text;
-      if (text) await onSend(text);
+      const next = message.content.find((part) => part.type === "text")?.text;
+      if (next) {
+        try {
+          await sendDraftRef.current(next);
+        } catch {
+          /* 页面已经写出失败原因 */
+        }
+      }
     },
   });
   const blocked = busy || unavailable;
   const text = draft.trim();
   const empty = messages.length === 0;
   const fileRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const canSend = !blocked && (Boolean(text) || files.length > 0);
   const query = slashQuery(draft);
   const [menuDismissed, setMenuDismissed] = useState(false);
   const [active, setActive] = useState(0);
-  const menuOpen = query !== null && !menuDismissed && !blocked;
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const voice = useVoiceDictation({
+    surface: voiceSurface,
+    draft,
+    onDraftChange,
+    disabled: unavailable,
+    inputRef,
+  });
+  const menuOpen = query !== null && !menuDismissed && !blocked && !voice.active;
+  const sendDraft = async (next: string) => {
+    const draftAtSend = draft;
+    await onSend(next);
+    await voice.afterSuccessfulSend(draftAtSend, next);
+  };
+  sendDraftRef.current = sendDraft;
   const matches = useMemo(() => {
     if (!menuOpen || !skills) return [];
     return skills.filter((item) => !query || item.name.includes(query));
@@ -185,17 +194,30 @@ export default function QaThread({
       if (chosen) chooseSkill(chosen);
       return;
     }
-    if (canSend) void onSend(text);
+    if (canSend) void sendDraft(text).catch(() => undefined);
+  };
+
+  const addIncoming = (incoming: File[]) => {
+    if (blocked || unavailable || voice.active) return;
+    const result = mergePendingFiles(files, incoming);
+    setAttachError(result.error);
+    if (result.files.length !== files.length || result.files.some((file, index) => file !== files[index])) {
+      onFilesChange(result.files);
+    }
   };
 
   const addFiles = (list: FileList | null) => {
-    const next = [...files];
-    for (const file of Array.from(list ?? [])) {
-      if (next.length >= 5) break;
-      next.push(file);
-    }
+    addIncoming(Array.from(list ?? []));
     if (fileRef.current) fileRef.current.value = "";
-    onFilesChange(next);
+  };
+
+  const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (blocked || unavailable || voice.active) return;
+    const images = clipboardImageFiles(event.clipboardData);
+    if (images.length === 0) return;
+    const text = event.clipboardData.getData("text/plain");
+    if (!text) event.preventDefault();
+    addIncoming(images);
   };
 
   return (
@@ -243,44 +265,48 @@ export default function QaThread({
                     </button>
                   </p>
                 ) : null}
-                {files.length ? (
-                  <ul className="qa-pending-files">
-                    {files.map((file, index) => (
-                      <li key={`${file.name}-${file.size}-${index}`} className="qa-pending-file">
-                        <span>{file.name}</span>
-                        <button
-                          type="button"
-                          aria-label={`移除${file.name}`}
-                          onClick={() => onFilesChange(files.filter((_, item) => item !== index))}
-                        >
-                          ×
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
+                <PendingChatFiles
+                  files={files}
+                  onRemove={(index) => {
+                    setAttachError(null);
+                    onFilesChange(files.filter((_, item) => item !== index));
+                  }}
+                />
+                {attachError ? <p className="qa-attach-error" role="alert">{attachError}</p> : null}
+                {voice.error ? <p className="qa-voice-error" role="alert">{voice.error}</p> : null}
+              {voice.active ? (
+                <VoiceRecording
+                  analyser={voice.analyser}
+                  recognizing={voice.recognizing}
+                  onCancel={voice.cancel}
+                  onConfirm={() => void voice.confirm()}
+                />
+              ) : (
               <form className="qa-composer" onSubmit={submit}>
                 <input
                   ref={fileRef}
                   type="file"
                   hidden
                   multiple
-                  accept={ATTACHMENT_ACCEPT}
+                  accept={CHAT_ATTACHMENT_ACCEPT}
                   onChange={(event) => addFiles(event.target.files)}
                 />
                 <button
                   type="button"
                   className="qa-attach"
                   aria-label="添加附件"
-                  disabled={blocked || files.length >= 5}
+                  disabled={blocked || files.length >= MAX_CHAT_FILES}
                   onClick={() => fileRef.current?.click()}
                 >
                   <Paperclip size={16} />
                 </button>
+                <VoiceMicButton disabled={unavailable} onClick={() => void voice.start()} />
                 <TextareaAutosize
+                  ref={inputRef}
                   className="qa-input"
                   value={draft}
                   readOnly={busy}
+                  disabled={unavailable}
                   placeholder={UI_COPY.qaPlaceholder}
                   aria-label={UI_COPY.qaPlaceholder}
                   aria-describedby={running ? "qa-send-status" : undefined}
@@ -290,6 +316,7 @@ export default function QaThread({
                   maxRows={6}
                   maxLength={8000}
                   enterKeyHint="send"
+                  onPaste={onPaste}
                   onChange={(event) => {
                     const next = event.target.value;
                     if (slashQuery(next) !== query) setMenuDismissed(false);
@@ -327,6 +354,7 @@ export default function QaThread({
                   disabled={!canSend}
                 />
               </form>
+              )}
               </div>
               {running || (chat.queuedCount ?? 0) > 0 ? (
                 <p id="qa-send-status" className="qa-send-status" role="status">

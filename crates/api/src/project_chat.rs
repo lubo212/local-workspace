@@ -1,11 +1,13 @@
 //! 项目上的一场 ACP 对话。会话编号记在项目上，连接数仍记在智能体上。
 
+use std::path::Path;
+
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::agents::{self, ClaimedTask, DaemonAuth};
 use crate::auth;
-use crate::chat::{self, ChatAgentDto, ChatEventDto, ChatMessageDto, ChatRunDto, ChatView};
+use crate::chat::{self, ChatAgentDto, ChatEventDto, ChatMessageDto, ChatRunDto, ChatView, IncomingFile};
 use crate::error::Fail;
 use crate::store;
 use crate::time::now_iso;
@@ -150,8 +152,20 @@ pub fn send(
     content: &str,
     skill_id: Option<&str>,
 ) -> Result<ProjectChatView, Fail> {
+    send_with(conn, Path::new("."), workspace_id, project_id, content, skill_id, &[])
+}
+
+pub fn send_with(
+    conn: &Connection,
+    dir: &Path,
+    workspace_id: &str,
+    project_id: &str,
+    content: &str,
+    skill_id: Option<&str>,
+    files: &[IncomingFile],
+) -> Result<ProjectChatView, Fail> {
     let content = content.trim();
-    if content.is_empty() {
+    if content.is_empty() && files.is_empty() {
         return Err(Fail::bad("请填写内容"));
     }
     if content.chars().count() > 8000 {
@@ -179,16 +193,19 @@ pub fn send(
     };
     let now = now_iso();
     let session = session_id(project_id);
+    let (stored, mut pending_files) = chat::store_incoming_files(dir, &session, files)?;
+    let message_id = auth::new_id();
     tx.execute(
         "INSERT INTO chat_messages (id, session_id, role, content, created_at, skill_name)
          VALUES (?1, ?2, 'user', ?3, ?4, ?5)",
-        params![auth::new_id(), session, content, now, skill_name],
+        params![message_id, session, content, now, skill_name],
     )
     .map_err(sql_err)?;
+    chat::insert_attachment_rows(&tx, &message_id, &stored)?;
     if bound.phase == "idle" {
         tx.execute(
-            "UPDATE projects SET chat_phase = 'waiting', chat_follow_up = ?1, updated_at = ?2 WHERE id = ?3",
-            params![follow_up, now, project_id],
+            "UPDATE projects SET chat_phase = 'waiting', chat_follow_up = ?1, chat_follow_up_message_id = ?2, updated_at = ?3 WHERE id = ?4",
+            params![follow_up, message_id, now, project_id],
         )
         .map_err(sql_err)?;
     } else {
@@ -204,7 +221,7 @@ pub fn send(
             crate::chat_queue::PendingTurn {
                 text: follow_up,
                 skill_id: skill_id.map(str::to_string),
-                message_id: None,
+                message_id: Some(message_id),
             },
         );
         tx.execute(
@@ -216,13 +233,25 @@ pub fn send(
     let bound = load(&tx, workspace_id, project_id)?;
     let shown = present(&tx, workspace_id, &bound)?;
     tx.commit().map_err(sql_err)?;
+    pending_files.keep = true;
     Ok(shown)
 }
 
 pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result<Option<ClaimedTask>, Fail> {
-    let row: Option<(String, Option<String>, Option<String>, String, String, String, String, String, String)> = conn
+    let row: Option<(
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    )> = conn
         .query_row(
-            "SELECT p.id, p.chat_follow_up, p.chat_acp_session_id, p.name, p.work_path,
+            "SELECT p.id, p.chat_follow_up, p.chat_follow_up_message_id, p.chat_acp_session_id, p.name, p.work_path,
                     a.id, a.description, r.provider, r.id
              FROM projects p
              JOIN agents a ON a.id = p.agent_id
@@ -266,21 +295,34 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
                     row.get(6)?,
                     row.get(7)?,
                     row.get(8)?,
+                    row.get(9)?,
                 ))
             },
         )
         .optional()
         .map_err(sql_err)?;
-    let Some((project_id, follow_up, acp_session_id, name, work_path, agent_id, agent_description, provider, runtime_id)) =
-        row
+    let Some((
+        project_id,
+        follow_up,
+        follow_up_message_id,
+        acp_session_id,
+        name,
+        work_path,
+        agent_id,
+        agent_description,
+        provider,
+        runtime_id,
+    )) = row
     else {
         return Ok(None);
     };
     let user_text = follow_up.unwrap_or_default();
     let user_text = user_text.trim();
-    if user_text.is_empty() {
+    let session = session_id(&project_id);
+    let attachments = chat::attachments_for_turn(conn, &session, follow_up_message_id.as_deref())?;
+    if user_text.is_empty() && attachments.is_empty() {
         conn.execute(
-            "UPDATE projects SET chat_phase = 'idle', chat_follow_up = NULL, updated_at = ?1 WHERE id = ?2",
+            "UPDATE projects SET chat_phase = 'idle', chat_follow_up = NULL, chat_follow_up_message_id = NULL, updated_at = ?1 WHERE id = ?2",
             params![now_iso(), project_id],
         )
         .map_err(sql_err)?;
@@ -295,11 +337,11 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         "INSERT INTO chat_runs (
             id, session_id, agent_id, runtime_id, daemon_token_id, status, error, started_at, finished_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, 'running', NULL, ?6, NULL)",
-        params![run_id, session_id(&project_id), agent_id, runtime_id, auth.token_id, now],
+        params![run_id, session, agent_id, runtime_id, auth.token_id, now],
     )
     .map_err(sql_err)?;
     conn.execute(
-        "UPDATE projects SET chat_follow_up = NULL, chat_phase = 'running', updated_at = ?1 WHERE id = ?2",
+        "UPDATE projects SET chat_follow_up = NULL, chat_follow_up_message_id = NULL, chat_phase = 'running', updated_at = ?1 WHERE id = ?2",
         params![now, project_id],
     )
     .map_err(sql_err)?;
@@ -317,7 +359,7 @@ pub fn try_claim(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Resul
         resume,
         prompt: user_text.to_string(),
         api_credential: None,
-        attachments: Vec::new(),
+        attachments: chat::claimed_attachments(attachments),
         skills: mounted.skills,
         mcp_servers: mounted.mcp_servers,
         work_path,
@@ -390,15 +432,15 @@ pub fn finish_if_project(
     if let Some(turn) = next {
         tx.execute(
             "UPDATE projects
-             SET chat_phase = 'waiting', chat_follow_up = ?1, chat_pending_turns = ?2, updated_at = ?3
-             WHERE id = ?4",
-            params![turn.text, rest, now, task_id],
+             SET chat_phase = 'waiting', chat_follow_up = ?1, chat_follow_up_message_id = ?2, chat_pending_turns = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![turn.text, turn.message_id, rest, now, task_id],
         )
         .map_err(sql_err)?;
     } else {
         tx.execute(
             "UPDATE projects
-             SET chat_phase = 'idle', chat_follow_up = NULL, chat_pending_turns = NULL, updated_at = ?1
+             SET chat_phase = 'idle', chat_follow_up = NULL, chat_follow_up_message_id = NULL, chat_pending_turns = NULL, updated_at = ?1
              WHERE id = ?2",
             params![now, task_id],
         )
@@ -596,7 +638,9 @@ fn load_messages(
             })
         })
         .map_err(sql_err)?;
-    mapped.collect::<Result<Vec<_>, _>>().map_err(sql_err)
+    let mut messages = mapped.collect::<Result<Vec<_>, _>>().map_err(sql_err)?;
+    chat::fill_message_attachments(conn, session_id, &mut messages)?;
+    Ok(messages)
 }
 
 fn sql_err(err: rusqlite::Error) -> Fail {

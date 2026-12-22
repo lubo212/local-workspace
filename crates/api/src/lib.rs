@@ -11,6 +11,7 @@ mod chat_queue;
 mod drafts;
 mod project_chat;
 mod squad;
+mod voice;
 pub mod db;
 mod error;
 pub mod http;

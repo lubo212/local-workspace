@@ -13,6 +13,13 @@ export const ApiErrorSchema = z.object({
 });
 export type ApiError = z.infer<typeof ApiErrorSchema>;
 
+export type VoiceSurface = "chat" | "draft" | "project" | "squad";
+export type VoiceStatus = {
+  configured: boolean;
+  model: string;
+  maxSeconds: number;
+};
+
 /** UI 文案约定：产品界面一律中文 */
 export const UI_COPY = {
   productName: "个人工作台",
@@ -84,4 +91,14 @@ export const UI_COPY = {
   qaNoRuntime: "没有在线的运行时。请先在这台机器上执行 goosefs-agent start。",
   qaOffline: "运行时不在线，暂时不能发送。",
   qaCreate: "创建聊天框",
+  qaMic: "语音听写",
+  qaMicCancel: "取消听写",
+  qaMicConfirm: "填入草稿",
+  qaRecognizing: "正在识别…",
+  qaMicDenied: "没有麦克风权限",
+  qaVoiceUnconfigured: "语音识别还没有配置太极令牌",
+  qaVoiceFailed: "听写失败",
+  qaVoiceInsecure: "麦克风只能在 HTTPS 或本机地址使用",
+  qaVoiceTooShort: "录音太短",
+  qaVoiceCorrectionFailed: "纠偏词没有记下来",
 } as const;

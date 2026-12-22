@@ -3,16 +3,24 @@ import { Link, useParams } from "react-router-dom";
 import type { AgentMountRef, ProjectChatView } from "@goosefs/types";
 import { api } from "../api/client";
 import QaThread from "../components/qa/QaThread";
+import { chatFilesError } from "../components/qa/chatAttachments";
 
 export default function ProjectChatPage() {
   const { projectId = "" } = useParams();
   const [detail, setDetail] = useState<ProjectChatView | null>(null);
   const [text, setText] = useState("");
+  const [files, setFiles] = useState<File[]>([]);
   const [skills, setSkills] = useState<AgentMountRef[] | null>(null);
   const [skill, setSkill] = useState<AgentMountRef | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const agentId = detail?.chat.agent?.id ?? "";
+
+  useEffect(() => {
+    setText("");
+    setFiles([]);
+    setSkill(null);
+  }, [projectId]);
 
   useEffect(() => {
     if (!projectId) return;
@@ -57,16 +65,33 @@ export default function ProjectChatPage() {
   }, [agentId]);
 
   const send = async (body: string) => {
-    if (!projectId) return;
+    if (!projectId) {
+      const message = "发送失败";
+      setError(message);
+      throw new Error(message);
+    }
+    if (!body.trim() && files.length === 0) {
+      const message = "发送失败";
+      setError(message);
+      throw new Error(message);
+    }
+    const fileError = chatFilesError(files);
+    if (fileError) {
+      setError(fileError);
+      throw new Error(fileError);
+    }
+    const sending = files;
     const chosen = skill?.id;
     setBusy(true);
     setError(null);
     try {
-      setDetail(await api.sendProjectChat(projectId, body, chosen));
+      setDetail(await api.sendProjectChat(projectId, body, chosen, sending));
       setText("");
+      setFiles([]);
       setSkill(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "发送失败");
+      throw err;
     } finally {
       setBusy(false);
     }
@@ -89,15 +114,16 @@ export default function ProjectChatPage() {
         <QaThread
           chat={detail.chat}
           draft={text}
-          files={[]}
+          files={files}
           skills={skills}
           skill={skill}
           onDraftChange={setText}
-          onFilesChange={() => undefined}
+          onFilesChange={setFiles}
           onSkillChange={setSkill}
           onSend={send}
           busy={busy}
           unavailable={detail.inputLocked}
+          voiceSurface="project"
         />
       ) : (
         <p className="chat-loading" role="status">加载聊天…</p>

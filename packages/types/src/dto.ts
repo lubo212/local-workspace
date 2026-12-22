@@ -465,6 +465,7 @@ export const SquadRoomMessageSchema = z.object({
   runId: z.string().optional(),
   running: z.boolean().optional(),
   timeline: z.array(ChatEventDtoSchema).optional(),
+  attachments: z.array(ChatAttachmentDtoSchema).optional(),
 });
 export type SquadRoomMessage = z.infer<typeof SquadRoomMessageSchema>;
 

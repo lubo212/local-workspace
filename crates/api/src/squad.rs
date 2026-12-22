@@ -2,11 +2,14 @@
 //!
 //! 看板工作项可以通过执行入口开出独立小队。守护进程仍走现有 claim / finish，这里只认 `kind = squad`。
 
+use std::path::Path;
+
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::agents::{self, ClaimedTask, DaemonAuth};
 use crate::auth::new_id;
+use crate::chat::IncomingFile;
 use crate::error::Fail;
 use crate::time::now_iso;
 
@@ -1014,6 +1017,8 @@ pub struct SquadRoomMessageDto {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub running: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::chat::ChatAttachmentDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub timeline: Vec<crate::chat::ChatEventDto>,
 }
 
@@ -1309,12 +1314,18 @@ fn skill_focus_line(conn: &Connection, workspace_id: &str, agent_id: &str, skill
     }
 }
 
-fn enqueue_pm_turn(conn: &Connection, squad_id: &str, content: &str, now: &str) -> Result<(), Fail> {
+fn enqueue_pm_turn(
+    conn: &Connection,
+    squad_id: &str,
+    content: &str,
+    message_id: &str,
+    now: &str,
+) -> Result<(), Fail> {
     let phase = chat_phase(conn, squad_id)?;
     if phase == "idle" {
         conn.execute(
-            "UPDATE squads SET chat_phase = 'waiting', chat_follow_up = ?1, pm_needed = 1, updated_at = ?2 WHERE id = ?3",
-            params![content, now, squad_id],
+            "UPDATE squads SET chat_phase = 'waiting', chat_follow_up = ?1, chat_follow_up_message_id = ?2, pm_needed = 1, updated_at = ?3 WHERE id = ?4",
+            params![content, message_id, now, squad_id],
         )
         .map_err(sql_err)?;
     } else {
@@ -1330,7 +1341,7 @@ fn enqueue_pm_turn(conn: &Connection, squad_id: &str, content: &str, now: &str) 
             crate::chat_queue::PendingTurn {
                 text: content.to_string(),
                 skill_id: None,
-                message_id: None,
+                message_id: Some(message_id.to_string()),
             },
         );
         conn.execute(
@@ -2124,12 +2135,13 @@ struct AskCandidate {
     provider: String,
     runtime_id: String,
     prompt: String,
+    message_id: String,
 }
 
 fn claim_ask(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result<Option<ClaimedTask>, Fail> {
     let row = conn
         .query_row(
-            "SELECT ask.id, s.id, s.name, a.id, a.description, rt.provider, rt.id, ask.prompt
+            "SELECT ask.id, s.id, s.name, a.id, a.description, rt.provider, rt.id, ask.prompt, ask.message_id
              FROM squad_asks ask
              JOIN squads s ON s.id = ask.squad_id
              JOIN agents a ON a.id = ask.agent_id
@@ -2169,6 +2181,7 @@ fn claim_ask(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result<Op
                     provider: row.get(5)?,
                     runtime_id: row.get(6)?,
                     prompt: row.get(7)?,
+                    message_id: row.get(8)?,
                 })
             },
         )
@@ -2186,6 +2199,10 @@ fn claim_ask(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result<Op
     .map_err(sql_err)?;
     let _ = now;
     let mounted = agents::merged_squad_mounts(conn, &auth.workspace_id, &candidate.agent_id)?;
+    let attachments = crate::chat::claimed_attachments(crate::chat::attachments_for_message(
+        conn,
+        &candidate.message_id,
+    )?);
     Ok(Some(ClaimedTask {
         run_id: candidate.ask_id.clone(),
         task_id: format!("ask-{}", candidate.ask_id),
@@ -2200,7 +2217,7 @@ fn claim_ask(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result<Op
         prompt: candidate.prompt,
         kind: "squad".to_string(),
         api_credential: Some(crate::auth::account_credential(conn, &auth.user_id)?),
-        attachments: Vec::new(),
+        attachments,
         skills: mounted.skills,
         mcp_servers: mounted.mcp_servers,
         work_path: String::new(),
@@ -2260,25 +2277,36 @@ fn claim_pm(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result<Opt
     };
     let mut prompt = pm_prompt(conn, &auth.workspace_id, &candidate.squad_id, &candidate.run_id)?;
     prompt.push_str(&chat_history(conn, &candidate.squad_id)?);
-    let follow: Option<String> = conn
+    let follow_row: Option<(Option<String>, Option<String>)> = conn
         .query_row(
-            "SELECT chat_follow_up FROM squads WHERE id = ?1",
+            "SELECT chat_follow_up, chat_follow_up_message_id FROM squads WHERE id = ?1",
             params![candidate.squad_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_err)?
-        .flatten();
+        .map_err(sql_err)?;
+    let (follow, follow_message_id) = follow_row.unwrap_or((None, None));
     if let Some(follow) = follow.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
         prompt.push_str("\n人刚才说：\n");
         prompt.push_str(follow);
         prompt.push('\n');
     }
+    let attachments = if follow_message_id.as_deref().map(str::trim).is_some_and(|value| !value.is_empty())
+        || follow.as_deref().map(str::trim).is_some_and(|value| !value.is_empty())
+    {
+        crate::chat::claimed_attachments(squad_turn_attachments(
+            conn,
+            &candidate.squad_id,
+            follow_message_id.as_deref(),
+        )?)
+    } else {
+        Vec::new()
+    };
     let now = now_iso();
     let turn_id = new_id();
     let (session_id, resume) = squad_session(conn, &candidate.squad_id, &candidate.agent_id)?;
     conn.execute(
-        "UPDATE squads SET pm_needed = 0, chat_phase = 'running', chat_follow_up = NULL, updated_at = ?1 WHERE id = ?2",
+        "UPDATE squads SET pm_needed = 0, chat_phase = 'running', chat_follow_up = NULL, chat_follow_up_message_id = NULL, updated_at = ?1 WHERE id = ?2",
         params![now, candidate.squad_id],
     )
     .map_err(sql_err)?;
@@ -2316,7 +2344,7 @@ fn claim_pm(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result<Opt
         prompt,
         kind: "squad".to_string(),
         api_credential: Some(crate::auth::account_credential(conn, &auth.user_id)?),
-        attachments: Vec::new(),
+        attachments,
         skills: mounted.skills,
         mcp_servers: mounted.mcp_servers,
         work_path: String::new(),
@@ -2703,14 +2731,14 @@ fn set_chat_idle(conn: &Connection, squad_id: &str, now: &str) -> Result<(), Fai
     if let Some(turn) = next {
         conn.execute(
             "UPDATE squads
-             SET chat_phase = 'waiting', chat_follow_up = ?1, chat_pending_turns = ?2, pm_needed = 1, updated_at = ?3
-             WHERE id = ?4",
-            params![turn.text, rest, now, squad_id],
+             SET chat_phase = 'waiting', chat_follow_up = ?1, chat_follow_up_message_id = ?2, chat_pending_turns = ?3, pm_needed = 1, updated_at = ?4
+             WHERE id = ?5",
+            params![turn.text, turn.message_id, rest, now, squad_id],
         )
         .map_err(sql_err)?;
     } else {
         conn.execute(
-            "UPDATE squads SET chat_phase = 'idle', chat_follow_up = NULL, chat_pending_turns = NULL, updated_at = ?1 WHERE id = ?2",
+            "UPDATE squads SET chat_phase = 'idle', chat_follow_up = NULL, chat_follow_up_message_id = NULL, chat_pending_turns = NULL, updated_at = ?1 WHERE id = ?2",
             params![now, squad_id],
         )
         .map_err(sql_err)?;
@@ -3738,8 +3766,20 @@ pub fn chat_send_with(
     content: &str,
     skill_id: Option<&str>,
 ) -> Result<SquadChatView, Fail> {
+    chat_send_files(conn, Path::new("."), workspace_id, squad_id, content, skill_id, &[])
+}
+
+pub fn chat_send_files(
+    conn: &Connection,
+    dir: &Path,
+    workspace_id: &str,
+    squad_id: &str,
+    content: &str,
+    skill_id: Option<&str>,
+    files: &[IncomingFile],
+) -> Result<SquadChatView, Fail> {
     let content = content.trim();
-    if content.is_empty() {
+    if content.is_empty() && files.is_empty() {
         return Err(Fail::bad("请填写内容"));
     }
     if content.chars().count() > 8000 {
@@ -3752,6 +3792,8 @@ pub fn chat_send_with(
     let mentions = parse_human_mentions(conn, workspace_id, &squad, content)?;
     let now = now_iso();
     let run_id = ensure_open_run(conn, workspace_id, squad_id)?;
+    let session = chat_session_id(squad_id);
+    let (stored, mut pending_files) = crate::chat::store_incoming_files(dir, &session, files)?;
     let message_id = insert_room_message(
         conn,
         squad_id,
@@ -3764,6 +3806,8 @@ pub fn chat_send_with(
         None,
         &now,
     )?;
+    crate::chat::insert_attachment_rows(conn, &message_id, &stored)?;
+    pending_files.keep = true;
     let wake_pm = mentions.iter().any(|item| item.kind == "pm");
     let asked: Vec<_> = mentions.iter().filter(|item| item.kind == "agent").cloned().collect();
     let members = members_of(conn, squad_id)?;
@@ -3773,7 +3817,7 @@ pub fn chat_send_with(
         if let Some(line) = skill_focus_line(conn, workspace_id, &squad.pm_agent_id, skill_id)? {
             follow = format!("{line}\n\n{follow}");
         }
-        enqueue_pm_turn(conn, squad_id, &follow, &now)?;
+        enqueue_pm_turn(conn, squad_id, &follow, &message_id, &now)?;
     }
     for mention in asked {
         let Some(member) = members.iter().find(|item| item.agent_id == mention.id) else {
@@ -3791,6 +3835,31 @@ pub fn chat_send_with(
     }
     let squad = squad_dto(conn, workspace_id, squad_id)?;
     present_chat(conn, workspace_id, &squad)
+}
+
+fn squad_turn_attachments(
+    conn: &Connection,
+    squad_id: &str,
+    message_id: Option<&str>,
+) -> Result<Vec<crate::chat::ChatAttachmentDto>, Fail> {
+    if let Some(message_id) = message_id.map(str::trim).filter(|value| !value.is_empty()) {
+        return crate::chat::attachments_for_message(conn, message_id);
+    }
+    let latest: Option<String> = conn
+        .query_row(
+            "SELECT id FROM squad_room_messages
+             WHERE squad_id = ?1 AND author_kind = 'human'
+             ORDER BY created_at DESC, id DESC
+             LIMIT 1",
+            params![squad_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    match latest {
+        Some(id) => crate::chat::attachments_for_message(conn, &id),
+        None => Ok(Vec::new()),
+    }
 }
 
 fn chat_phase(conn: &Connection, squad_id: &str) -> Result<String, Fail> {
@@ -3960,6 +4029,7 @@ fn live_room_messages(conn: &Connection, squad: &SquadDto) -> Result<Vec<SquadRo
             created_at: run.started_at,
             run_id: Some(run.run_id),
             running: true,
+            attachments: Vec::new(),
             timeline,
         });
     }
@@ -4127,10 +4197,17 @@ fn room_messages(conn: &Connection, squad: &SquadDto) -> Result<Vec<SquadRoomMes
             created_at,
             run_id: process_run_id.filter(|value| !value.is_empty()),
             running: false,
+            attachments: Vec::new(),
             timeline,
         });
     }
     messages.extend(live_room_messages(conn, squad)?);
+    let grouped = crate::chat::load_attachments_for_squad(conn, &squad.id)?;
+    for message in &mut messages {
+        if let Some(items) = grouped.get(&message.id) {
+            message.attachments = items.clone();
+        }
+    }
     Ok(messages)
 }
 
@@ -4192,7 +4269,7 @@ fn present_chat(conn: &Connection, workspace_id: &str, squad: &SquadDto) -> Resu
             content: message.content.clone(),
             created_at: message.created_at.clone(),
             skill_name: None,
-            attachments: Vec::new(),
+            attachments: message.attachments.clone(),
             run_id: message.run_id.clone(),
             timeline: message.timeline.clone(),
         })

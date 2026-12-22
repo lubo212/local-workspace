@@ -37,6 +37,8 @@ import type {
   RuntimeDto,
   DaemonTokenIssued,
   DaemonTokenRow,
+  VoiceStatus,
+  VoiceSurface,
 } from "@goosefs/types";
 
 export type JournalEntry = {
@@ -264,11 +266,22 @@ export const api = {
     }),
   projectChat: (projectId: string) =>
     request<ProjectChatView>(`/api/v1/projects/${projectId}/chat`),
-  sendProjectChat: (projectId: string, content: string, skillId?: string) =>
-    request<ProjectChatView>(`/api/v1/projects/${projectId}/chat/messages`, {
+  sendProjectChat: (projectId: string, content: string, skillId?: string, files: File[] = []) => {
+    if (files.length === 0) {
+      return request<ProjectChatView>(`/api/v1/projects/${projectId}/chat/messages`, {
+        method: "POST",
+        body: JSON.stringify(skillId ? { content, skillId } : { content }),
+      });
+    }
+    const form = new FormData();
+    form.append("content", content);
+    if (skillId) form.append("skillId", skillId);
+    for (const file of files) form.append("file", file, file.name);
+    return request<ProjectChatView>(`/api/v1/projects/${projectId}/chat/messages`, {
       method: "POST",
-      body: JSON.stringify(skillId ? { content, skillId } : { content }),
-    }),
+      body: form,
+    });
+  },
   deleteProject: (projectId: string) =>
     request<void>(`/api/v1/projects/${projectId}`, { method: "DELETE" }),
   board: (projectId: string) =>
@@ -533,11 +546,22 @@ export const api = {
   removeSquadMember: (id: string, agentId: string) =>
     request<SquadDto>(`/api/v1/squads/${id}/members/${agentId}`, { method: "DELETE" }),
   squadChat: (id: string) => request<SquadChatView>(`/api/v1/squads/${id}/chat`),
-  sendSquadChat: (id: string, content: string, skillId?: string) =>
-    request<SquadChatView>(`/api/v1/squads/${id}/chat/messages`, {
+  sendSquadChat: (id: string, content: string, skillId?: string, files: File[] = []) => {
+    if (files.length === 0) {
+      return request<SquadChatView>(`/api/v1/squads/${id}/chat/messages`, {
+        method: "POST",
+        body: JSON.stringify(skillId ? { content, skillId } : { content }),
+      });
+    }
+    const form = new FormData();
+    form.append("content", content);
+    if (skillId) form.append("skillId", skillId);
+    for (const file of files) form.append("file", file, file.name);
+    return request<SquadChatView>(`/api/v1/squads/${id}/chat/messages`, {
       method: "POST",
-      body: JSON.stringify(skillId ? { content, skillId } : { content }),
-    }),
+      body: form,
+    });
+  },
   launchSquad: (id: string, tasks: { title: string; description?: string }[]) =>
     request<SquadRunDto>(`/api/v1/squads/${id}/runs`, {
       method: "POST",
@@ -592,13 +616,37 @@ export const api = {
       `/api/v1/drafts/${encodeURIComponent(draftId)}/items/${encodeURIComponent(itemId)}/labels`,
       { method: "PUT", body: JSON.stringify({ labelIds }) },
     ),
-  sendDraft: (draftId: string, body: string) =>
-    request<DraftDetail>(`/api/v1/drafts/${encodeURIComponent(draftId)}/messages`, {
+  sendDraft: (draftId: string, body: string, files: File[] = []) => {
+    if (files.length === 0) {
+      return request<DraftDetail>(`/api/v1/drafts/${encodeURIComponent(draftId)}/messages`, {
+        method: "POST",
+        body: JSON.stringify({ body }),
+      });
+    }
+    const form = new FormData();
+    form.append("body", body);
+    for (const file of files) form.append("file", file, file.name);
+    return request<DraftDetail>(`/api/v1/drafts/${encodeURIComponent(draftId)}/messages`, {
       method: "POST",
-      body: JSON.stringify({ body }),
-    }),
+      body: form,
+    });
+  },
   promoteDraft: (draftId: string) =>
     request<TaskDto>(`/api/v1/drafts/${encodeURIComponent(draftId)}/promote`, { method: "POST" }),
   deleteDraft: (draftId: string) =>
     request<void>(`/api/v1/drafts/${encodeURIComponent(draftId)}`, { method: "DELETE" }),
+  voiceStatus: () => request<VoiceStatus>("/api/v1/voice/status"),
+  recognizeVoice: async (pcm: ArrayBuffer) => {
+    const res = await requestResponse("/api/v1/voice/recognize", {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: pcm,
+    });
+    return (await res.json()) as { text: string };
+  },
+  recordVoiceCorrections: (body: { asrText: string; finalText: string; surface: VoiceSurface }) =>
+    request<{ added: string[] }>("/api/v1/voice/corrections", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 };

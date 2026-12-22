@@ -58,7 +58,10 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
         .route("/api/v1/projects/{project_id}/work-item-context", get(work_item_context))
         .route("/api/v1/projects/{project_id}/board", get(board))
         .route("/api/v1/projects/{project_id}/chat", get(get_project_chat))
-        .route("/api/v1/projects/{project_id}/chat/messages", post(send_project_chat))
+        .route(
+            "/api/v1/projects/{project_id}/chat/messages",
+            post(send_project_chat).layer(DefaultBodyLimit::max(42 * 1024 * 1024)),
+        )
         .route("/api/v1/projects/{project_id}/themes", post(create_theme))
         .route(
             "/api/v1/themes/{theme_id}",
@@ -129,7 +132,10 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
         .route("/api/v1/squads/{squad_id}/runs", post(launch_squad))
         .route("/api/v1/squads/{squad_id}/chat", get(get_squad_chat))
         .route("/api/v1/squads/{squad_id}/chat/stream", get(stream_squad_chat))
-        .route("/api/v1/squads/{squad_id}/chat/messages", post(send_squad_chat))
+        .route(
+            "/api/v1/squads/{squad_id}/chat/messages",
+            post(send_squad_chat).layer(DefaultBodyLimit::max(42 * 1024 * 1024)),
+        )
         .route("/api/v1/squads/{squad_id}/pause", post(pause_squad))
         .route("/api/v1/squads/{squad_id}/resume", post(resume_squad))
         .route("/api/v1/squad-runs/{run_id}", get(get_squad_run))
@@ -167,6 +173,15 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
             post(send_chat_message).layer(DefaultBodyLimit::max(42 * 1024 * 1024)),
         )
         .route("/api/v1/chat/attachments/{id}", get(get_chat_attachment))
+        .route("/api/v1/voice/status", get(voice_status))
+        .route(
+            "/api/v1/voice/recognize",
+            post(voice_recognize).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route("/api/v1/voice/corrections", post(voice_corrections))
+        .route("/api/v1/voice/pending", get(voice_pending))
+        .route("/api/v1/voice/hotwords", get(voice_hotwords))
+        .route("/api/v1/voice/hotwords/commit", post(voice_commit_hotwords))
         .route("/api/v1/drafts", get(list_drafts).post(create_draft))
         .route("/api/v1/drafts/{draft_id}", get(get_draft).patch(patch_draft).delete(discard_draft))
         .route("/api/v1/drafts/{draft_id}/items", post(create_draft_item))
@@ -175,7 +190,10 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
             patch(patch_draft_item).delete(delete_draft_item),
         )
         .route("/api/v1/drafts/{draft_id}/items/{item_id}/labels", put(put_draft_labels))
-        .route("/api/v1/drafts/{draft_id}/messages", post(send_draft_message))
+        .route(
+            "/api/v1/drafts/{draft_id}/messages",
+            post(send_draft_message).layer(DefaultBodyLimit::max(42 * 1024 * 1024)),
+        )
         .route("/api/v1/drafts/{draft_id}/promote", post(promote_draft))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
     let daemon = Router::new()
@@ -235,6 +253,100 @@ async fn health() -> impl IntoResponse {
         "message": "服务正常",
         "product": "个人工作台"
     }))
+}
+
+async fn voice_status() -> impl IntoResponse {
+    Json(crate::voice::status())
+}
+
+async fn voice_recognize(body: axum::body::Bytes) -> Response {
+    match crate::voice::recognize_pcm(&body).await {
+        Ok(text) => Json(json!({ "text": text })).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VoiceCorrectionBody {
+    asr_text: String,
+    final_text: String,
+    surface: String,
+}
+
+async fn voice_corrections(
+    State(state): State<AppState>,
+    body: Result<Json<VoiceCorrectionBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let known = {
+        let db = state.db.lock().expect("db");
+        match crate::voice::pending_word_set(&db.conn) {
+            Ok(words) => words,
+            Err(err) => return err.into_response(),
+        }
+    };
+    let added = match crate::voice::record_corrections(
+        known,
+        &body.asr_text,
+        &body.final_text,
+        &body.surface,
+    )
+    .await
+    {
+        Ok(words) => words,
+        Err(err) => return err.into_response(),
+    };
+    let db = state.db.lock().expect("db");
+    match crate::voice::insert_pending(
+        &db.conn,
+        &added,
+        &body.asr_text,
+        &body.final_text,
+        &body.surface,
+    ) {
+        Ok(()) => Json(json!({ "added": added })).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn voice_pending(State(state): State<AppState>) -> Response {
+    let db = state.db.lock().expect("db");
+    match crate::voice::list_pending(&db.conn) {
+        Ok(words) => Json(json!({ "words": words })).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn voice_hotwords() -> Response {
+    match crate::voice::cloud_hotwords().await {
+        Ok(words) => Json(json!({ "words": words })).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn voice_commit_hotwords(State(state): State<AppState>) -> Response {
+    let pending = {
+        let db = state.db.lock().expect("db");
+        match crate::voice::list_pending(&db.conn) {
+            Ok(words) => words.into_iter().map(|item| item.word).collect::<Vec<_>>(),
+            Err(err) => return err.into_response(),
+        }
+    };
+    match crate::voice::commit_pending(pending.clone()).await {
+        Ok((words, added)) => {
+            if !pending.is_empty() {
+                let db = state.db.lock().expect("db");
+                if let Err(err) = crate::voice::clear_pending_words(&db.conn, &pending) {
+                    return err.into_response();
+                }
+            }
+            Json(json!({ "words": words, "added": added })).into_response()
+        }
+        Err(err) => err.into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -897,28 +1009,26 @@ async fn stream_squad_chat(
     response
 }
 
-#[derive(Deserialize)]
-struct SendSquadChatBody {
-    content: String,
-    #[serde(default, rename = "skillId")]
-    skill_id: Option<String>,
-}
-
 async fn send_squad_chat(
     State(state): State<AppState>,
     AxumPath(squad_id): AxumPath<String>,
-    body: Result<Json<SendSquadChatBody>, axum::extract::rejection::JsonRejection>,
+    request: Request,
 ) -> Response {
-    let Ok(Json(body)) = body else {
-        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    let parsed = parse_named_chat_send(request, &state, ChatTextField::Content).await;
+    let (text, files, skill_id) = match parsed {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let db = state.db.lock().expect("db");
-    match crate::squad::chat_send_with(
+    let dir = db.attachment_root.clone();
+    match crate::squad::chat_send_files(
         &db.conn,
+        &dir,
         &db.workspace_id,
         &squad_id,
-        &body.content,
-        body.skill_id.as_deref(),
+        &text,
+        skill_id.as_deref(),
+        &files,
     ) {
         Ok(view) => {
             state.squad_changed.send_replace(());
@@ -1106,7 +1216,7 @@ async fn parse_chat_multipart(
             Err(_) => return Err(json_error(StatusCode::BAD_REQUEST, "bad_request", "附件无法读取")),
         };
         match field.name().unwrap_or("") {
-            "body" => body = field.text().await.unwrap_or_default(),
+            "body" | "content" => body = field.text().await.unwrap_or_default(),
             "skillId" => skill_id = Some(field.text().await.unwrap_or_default()),
             "file" | "files" => {
                 let name = field.file_name().unwrap_or("file").to_string();
@@ -1122,6 +1232,45 @@ async fn parse_chat_multipart(
         }
     }
     Ok((body, files, skill_id))
+}
+
+#[derive(Clone, Copy)]
+enum ChatTextField {
+    Body,
+    Content,
+}
+
+async fn parse_named_chat_send(
+    request: Request,
+    state: &AppState,
+    field: ChatTextField,
+) -> Result<(String, Vec<crate::chat::IncomingFile>, Option<String>), Response> {
+    let multipart = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .starts_with("multipart/");
+    if multipart {
+        return parse_chat_multipart(request).await;
+    }
+    match Json::<Value>::from_request(request, state).await {
+        Ok(Json(body)) => {
+            let text = match field {
+                ChatTextField::Body => body.get("body").and_then(|value| value.as_str()).unwrap_or(""),
+                ChatTextField::Content => body
+                    .get("content")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or(""),
+            };
+            let skill_id = body
+                .get("skillId")
+                .and_then(|value| value.as_str())
+                .map(str::to_string);
+            Ok((text.to_string(), Vec::new(), skill_id))
+        }
+        Err(_) => Err(json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误")),
+    }
 }
 
 async fn get_chat_attachment(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
@@ -1628,28 +1777,26 @@ async fn get_project_chat(State(state): State<AppState>, AxumPath(project_id): A
     }
 }
 
-#[derive(Deserialize)]
-struct SendProjectChatBody {
-    content: String,
-    #[serde(default, rename = "skillId")]
-    skill_id: Option<String>,
-}
-
 async fn send_project_chat(
     State(state): State<AppState>,
     AxumPath(project_id): AxumPath<String>,
-    body: Result<Json<SendProjectChatBody>, axum::extract::rejection::JsonRejection>,
+    request: Request,
 ) -> Response {
-    let Ok(Json(body)) = body else {
-        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    let parsed = parse_named_chat_send(request, &state, ChatTextField::Content).await;
+    let (text, files, skill_id) = match parsed {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let db = state.db.lock().expect("db");
-    match crate::project_chat::send(
+    let dir = db.attachment_root.clone();
+    match crate::project_chat::send_with(
         &db.conn,
+        &dir,
         &db.workspace_id,
         &project_id,
-        &body.content,
-        body.skill_id.as_deref(),
+        &text,
+        skill_id.as_deref(),
+        &files,
     ) {
         Ok(view) => Json(view).into_response(),
         Err(err) => err.into_response(),
@@ -2656,14 +2803,16 @@ async fn put_draft_labels(
 async fn send_draft_message(
     State(state): State<AppState>,
     AxumPath(draft_id): AxumPath<String>,
-    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+    request: Request,
 ) -> Response {
-    let Ok(body) = json_body(body) else {
-        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    let parsed = parse_named_chat_send(request, &state, ChatTextField::Body).await;
+    let (text, files, _) = match parsed {
+        Ok(value) => value,
+        Err(response) => return response,
     };
-    let text = body.get("body").and_then(|value| value.as_str()).unwrap_or("");
     let db = state.db.lock().expect("db");
-    match crate::drafts::send(&db.conn, &db.workspace_id, &draft_id, text) {
+    let dir = db.attachment_root.clone();
+    match crate::drafts::send_with(&db.conn, &dir, &db.workspace_id, &draft_id, &text, &files) {
         Ok(detail) => Json(detail).into_response(),
         Err(err) => err.into_response(),
     }
@@ -3757,5 +3906,576 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(image_gone.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn voice_routes_require_login() {
+        let app = test_app();
+        for (method, path) in [
+            ("GET", "/api/v1/voice/status"),
+            ("POST", "/api/v1/voice/recognize"),
+            ("POST", "/api/v1/voice/corrections"),
+            ("GET", "/api/v1/voice/pending"),
+            ("GET", "/api/v1/voice/hotwords"),
+            ("POST", "/api/v1/voice/hotwords/commit"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_pending_starts_empty_and_keeps_corrections() {
+        let app = test_app();
+        let token = login_token(&app).await;
+        let status = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/voice/status")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status.status(), StatusCode::OK);
+        let status_json = body_json(status).await;
+        assert_eq!(status_json["model"], "HY-ASR-3-Stream");
+        assert_eq!(status_json["maxSeconds"], 60);
+        assert!(status_json.get("token").is_none());
+        assert!(status_json.get("configured").is_some());
+
+        let pending = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/voice/pending")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pending.status(), StatusCode::OK);
+        assert_eq!(body_json(pending).await["words"].as_array().unwrap().len(), 0);
+
+        let recorded = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/voice/corrections")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"asrText":"打开混圆工作台","finalText":"打开混元工作台","surface":"chat"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recorded.status(), StatusCode::OK);
+        let added = body_json(recorded).await;
+        assert_eq!(added["added"][0], "混元");
+
+        let pending = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/voice/pending")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let words = body_json(pending).await;
+        assert_eq!(words["words"][0]["word"], "混元");
+        assert_eq!(words["words"][0]["sourceSurface"], "chat");
+    }
+
+    fn multipart_chat(
+        text_field: &str,
+        text: &str,
+        files: &[(&str, &str, &[u8])],
+    ) -> (String, Vec<u8>) {
+        let boundary = "----goosefschatbound";
+        let mut body = Vec::new();
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{text_field}\"\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(text.as_bytes());
+        body.extend_from_slice(b"\r\n");
+        for (filename, mime, bytes) in files {
+            body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+            body.extend_from_slice(
+                format!("Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n")
+                    .as_bytes(),
+            );
+            body.extend_from_slice(format!("Content-Type: {mime}\r\n\r\n").as_bytes());
+            body.extend_from_slice(bytes);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        (format!("multipart/form-data; boundary={boundary}"), body)
+    }
+
+    async fn bring_runtime_online(app: &Router, token: &str) -> String {
+        let daemon = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/daemon/login")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let daemon_token = daemon["token"].as_str().unwrap();
+        let registered = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/daemon/register")
+                    .header("authorization", format!("Bearer {daemon_token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"daemonId":"machine-1","deviceName":"本机","runtimes":[{"provider":"codebuddy","name":"codebuddy","version":"1"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(registered.status(), StatusCode::OK);
+        let runtimes = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/runtimes")
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        runtimes["runtimes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|runtime| runtime["provider"] == "codebuddy")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn agent_id_named(app: &Router, token: &str, name: &str) -> String {
+        let agents = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/agents")
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        agents["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|agent| agent["name"] == name)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn patch_agent_runtime(app: &Router, token: &str, agent_id: &str, runtime_id: &str) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/v1/agents/{agent_id}"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(r#"{{"runtimeId":"{runtime_id}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn draft_project_squad_multipart_attachments_round_trip() {
+        let app = test_app();
+        let token = login_token(&app).await;
+        let auth = format!("Bearer {token}");
+        let runtime_id = bring_runtime_online(&app, &token).await;
+        let draft_agent = agent_id_named(&app, &token, "工作项草稿").await;
+        patch_agent_runtime(&app, &token, &draft_agent, &runtime_id).await;
+        let pm_id = agent_id_named(&app, &token, "PM").await;
+        patch_agent_runtime(&app, &token, &pm_id, &runtime_id).await;
+
+        let projects = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/projects")
+                        .header("authorization", &auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let project_id = projects["projects"][0]["id"].as_str().unwrap().to_string();
+        let coder = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/agents")
+                        .header("authorization", &auth)
+                        .header("content-type", "application/json")
+                        .body(Body::from(format!(
+                            r#"{{"name":"编码","runtimeId":"{runtime_id}","description":"看这个目录。"}}"#
+                        )))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let coder_id = coder["id"].as_str().unwrap().to_string();
+        let patched = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/v1/projects/{project_id}"))
+                    .header("authorization", &auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"agentId":"{coder_id}","workPath":"/tmp"}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patched.status(), StatusCode::OK);
+
+        let draft = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/drafts")
+                        .header("authorization", &auth)
+                        .header("content-type", "application/json")
+                        .body(Body::from(format!(
+                            r#"{{"projectId":"{project_id}","title":"贴图草稿"}}"#
+                        )))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let draft_id = draft["draft"]["id"].as_str().unwrap().to_string();
+
+        let squad = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/squads")
+                        .header("authorization", &auth)
+                        .header("content-type", "application/json")
+                        .body(Body::from(format!(
+                            r#"{{"name":"贴图小队","description":"","pmAgentId":"{pm_id}"}}"#
+                        )))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let squad_id = squad["id"].as_str().unwrap().to_string();
+
+        let png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+            0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+            0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+            0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+            0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        for path in [
+            format!("/api/v1/drafts/{draft_id}/messages"),
+            format!("/api/v1/projects/{project_id}/chat/messages"),
+            format!("/api/v1/squads/{squad_id}/chat/messages"),
+        ] {
+            let denied = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(&path)
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"body":"未登录","content":"未登录"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+
+        let (draft_type, draft_body) = multipart_chat("body", "看这张图", &[("截图.png", "image/png", png)]);
+        let draft_sent = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/drafts/{draft_id}/messages"))
+                    .header("authorization", &auth)
+                    .header("content-type", draft_type)
+                    .body(Body::from(draft_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(draft_sent.status(), StatusCode::OK);
+        let draft_sent = body_json(draft_sent).await;
+        let draft_attachment = draft_sent["chat"]["messages"][0]["attachments"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(draft_sent["chat"]["messages"][0]["attachments"][0]["name"], "截图.png");
+        let draft_listed = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/drafts/{draft_id}"))
+                        .header("authorization", &auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            draft_listed["chat"]["messages"][0]["attachments"][0]["id"],
+            draft_attachment
+        );
+
+        let (project_type, project_body) =
+            multipart_chat("content", "项目截图", &[("shot.png", "image/png", png)]);
+        let project_sent = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{project_id}/chat/messages"))
+                    .header("authorization", &auth)
+                    .header("content-type", project_type)
+                    .body(Body::from(project_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(project_sent.status(), StatusCode::OK);
+        let project_sent = body_json(project_sent).await;
+        let project_attachment = project_sent["chat"]["messages"][0]["attachments"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let project_listed = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/projects/{project_id}/chat"))
+                        .header("authorization", &auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            project_listed["chat"]["messages"][0]["attachments"][0]["id"],
+            project_attachment
+        );
+
+        let (squad_type, squad_body) =
+            multipart_chat("content", "小队截图", &[("room.png", "image/png", png)]);
+        let squad_sent = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/squads/{squad_id}/chat/messages"))
+                    .header("authorization", &auth)
+                    .header("content-type", squad_type)
+                    .body(Body::from(squad_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(squad_sent.status(), StatusCode::OK);
+        let squad_sent = body_json(squad_sent).await;
+        let squad_attachment = squad_sent["chat"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "user")
+            .unwrap()["attachments"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let squad_listed = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/squads/{squad_id}/chat"))
+                        .header("authorization", &auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let listed_user = squad_listed["chat"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "user")
+            .unwrap();
+        assert_eq!(listed_user["attachments"][0]["id"], squad_attachment);
+        assert_eq!(
+            squad_listed["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| message["authorKind"] == "human")
+                .unwrap()["attachments"][0]["id"],
+            squad_attachment
+        );
+
+        for attachment_id in [&draft_attachment, &project_attachment, &squad_attachment] {
+            let downloaded = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/chat/attachments/{attachment_id}"))
+                        .header("authorization", &auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(downloaded.status(), StatusCode::OK);
+            assert_eq!(body_bytes(downloaded).await, png);
+        }
+
+        let json_draft = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/drafts/{draft_id}/messages"))
+                    .header("authorization", &auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"body":"只发文字"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(json_draft.status(), StatusCode::OK);
+
+        let too_many: Vec<(&str, &str, &[u8])> = (0..6)
+            .map(|_| ("a.txt", "text/plain", b"hello" as &[u8]))
+            .collect();
+        let (many_type, many_body) = multipart_chat("content", "太多", &too_many);
+        let rejected_many = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{project_id}/chat/messages"))
+                    .header("authorization", &auth)
+                    .header("content-type", many_type)
+                    .body(Body::from(many_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected_many.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body_json(rejected_many).await["error"]["message"],
+            "一轮最多 5 个附件"
+        );
+
+        let (bad_type, bad_body) = multipart_chat("body", "坏类型", &[("run.exe", "application/octet-stream", b"MZ")]);
+        let rejected_type = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/drafts/{draft_id}/messages"))
+                    .header("authorization", &auth)
+                    .header("content-type", bad_type)
+                    .body(Body::from(bad_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected_type.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body_json(rejected_type).await["error"]["message"],
+            "不支持的附件类型"
+        );
+
+        let (squad_bad_type, squad_bad_body) =
+            multipart_chat("content", "坏类型", &[("run.exe", "application/octet-stream", b"MZ")]);
+        let squad_rejected = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/squads/{squad_id}/chat/messages"))
+                    .header("authorization", &auth)
+                    .header("content-type", squad_bad_type)
+                    .body(Body::from(squad_bad_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(squad_rejected.status(), StatusCode::BAD_REQUEST);
     }
 }

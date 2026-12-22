@@ -68,6 +68,7 @@ pub fn open(raw_path: &str) -> Result<Db, Fail> {
         .map_err(|err| Fail::internal(err.to_string()))?;
     let workspace_id = seed_if_empty(&conn)?;
     crate::drafts::ensure_schema(&conn)?;
+    crate::voice::ensure_schema(&conn)?;
     ensure_chat_queue_schema(&conn)?;
     crate::drafts::ensure_agent(&conn)?;
     crate::squad::ensure_pm_agent(&conn)?;
@@ -1114,8 +1115,11 @@ fn ensure_chat_queue_schema(conn: &Connection) -> Result<(), Fail> {
         ("chat_sessions", "pending_turns"),
         ("chat_sessions", "follow_up_message_id"),
         ("work_item_drafts", "pending_turns"),
+        ("work_item_drafts", "follow_up_message_id"),
         ("projects", "chat_pending_turns"),
+        ("projects", "chat_follow_up_message_id"),
         ("squads", "chat_pending_turns"),
+        ("squads", "chat_follow_up_message_id"),
     ];
     for (table, column) in columns {
         if table_exists(conn, table)? && !column_exists(conn, table, column)? {
