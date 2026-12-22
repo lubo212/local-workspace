@@ -49,6 +49,13 @@
 - 存储可以一天多行。界面收成一天一篇可展开的文章（时间戳 + 正文）。
 - 底部作曲区，宽度和高度大约是早期卡片输入的 2 倍。默认折叠。
 
+## 工作进展
+
+- 看板工作项上的「工作进展」和描述、子任务、评论、「我的日记」不是一回事。
+- 存储按上海日历日，一天可以多行，软删除。
+- 界面按日收成一组，默认折叠。
+- 聊天和小队在确有实际进展后，可以 POST 一条工作进展。没有新进展、只是问答时不要写。
+
 ## 本机智能体
 
 三个概念：
@@ -104,6 +111,7 @@ Skill 详情可上传文件、导入文件夹或导入 ZIP 格式的 `.zip` / `.
 - 数据库：轻量 VPS 上的 SQLite，不用 PostgreSQL。
 - 聊天附件的权威文件由 API 进程写在存库的那台机器上。默认根是共享区 `/agentdrive/Anydev/bollu/share`，附件目录是 `<share>/chat-attachments/<会话 id>/<附件 id>`。主聊天的会话 id 固定为 `qa-chat-session`。不用 `agents.acp_session_id`：它在第一次 ACP 之前是空的，换运行时还会被清空，不能当稳定目录名。元数据仍在 SQLite。守护进程按附件编号向 API 取回，再写到本轮工作目录的 `attachments/`。
 - 附件根可用 `ATTACHMENT_ROOT` 直接指定；未指定时用 `SHARE_ROOT/chat-attachments`，`SHARE_ROOT` 默认 `/agentdrive/Anydev/bollu/share`。只有 API 机器看不见这棵 share 树时，才退回 `DATABASE_PATH` 旁边的 `chat-attachments`。启动时若旧目录里还有扁平的 `<uuid>` 文件，迁到对应会话子目录，不删库。旧目录不存在或没有可迁文件时，只改新写入。
+- 看板工作项可以挂图片和文档附件。权威文件在聊天附件根的兄弟目录 `task-attachments/<工作项 id>/<附件 id>`。开发机上看见 share 时就是 `/agentdrive/Anydev/bollu/share/task-attachments/`；看不见 share 时退回 `DATABASE_PATH` 旁边。人用公开地址 `/files/task-attachments/{附件 id}` 打开文件，不必登录。上传、列表和删除要登录。聊天和小队里的 AI 只通过现有 MCP `call` 读 `/api/v1/tasks/{taskId}/attachments` 和单条附件，不另开下载通道，也不把文件拷进小队工作目录。小队沙盒路径约定不变。
 - 重新部署默认保留 `/var/lib/goosefs/workbench.sqlite`。只有 `DEPLOY_RESET_DB=1` 才清库。
 - 开发机本机用 `scripts/deploy-local.sh`：程序 `/root/working/workerspace`，库 `/root/working/sqlite/workbench.sqlite`。这个脚本不删除 sqlite；`DEPLOY_RESET_DB=1` 直接退出。
 - 客户端：优先桌面快捷入口 / 窗口；手机随后做同步。

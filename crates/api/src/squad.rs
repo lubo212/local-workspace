@@ -1771,6 +1771,18 @@ fn pm_prompt(conn: &Connection, workspace_id: &str, squad_id: &str, run_id: &str
             text.push_str(&format!("- {name} 职责：{duty}\n"));
         }
     }
+    let bound = bound_board_tasks(conn, squad_id)?;
+    if bound.is_empty() {
+        text.push_str("\n本小队没有绑定看板工作项。不要编造看板工作项 id，也不要写工作进展。\n");
+    } else {
+        text.push_str("\n绑定的看板工作项：\n");
+        for (id, title) in &bound {
+            text.push_str(&format!("- {title} {id}\n"));
+        }
+        text.push_str(
+            "开工或继续前，先用 MCP 的 call 读取这些看板工作项：GET /api/v1/tasks/{id}，读取直接子项，并 GET /api/v1/tasks/{id}/progress。再 GET /api/v1/tasks/{id}/attachments，以及各直接子项的附件列表；需要正文时再 GET /api/v1/tasks/{id}/attachments/{attachmentId}。不要打开附件根目录或共享区原文件。有实际进展后，POST /api/v1/tasks/{id}/progress，正文含 bodyMd，写清做了什么、做到哪一步。没有新进展不要写。子任务有自己的工作进展，写到对应那条看板工作项。只是回答人、问答回合、没有实际干活时不要写。\n",
+        );
+    }
     text.push_str(
         "\n共享区可以公共读写。后一条任务若依赖前一条，等前一条验收通过后再派，并把前一条的结果写进背景。\n\n这是小队房间。人和成员都在同一条时间线里。只有你能拉人和移出。人提出加人时，由你决定是否拉。拉人后房间会出现系统消息。不要转述成员做了什么，房间里会直接显示成员原文和你的通过或退回。\n需要人手时自己拉成员：\n加入：智能体名字\n角色：可选\n移出：智能体名字\n\n人在对话里交代的事，先建成任务：\n新建任务：标题\n描述：可选\n\n派出时在房间里艾特成员，并按这四行写，可以多组：\n派给：成员名字\n任务：任务标题\n背景：项目背景和这条任务需要的上下文\n安排：这一轮要做的事\n回复里同时写 @成员名字。\n\n验收时写：\n验收通过：任务标题\n或\n验收退回：任务标题\n原因：一句话\n\n只是回答人、还没有要调度时，直接说话，不要写上面这些行。不要把实现任务派给自己。不要艾特其他成员去互相派活。名字和标题必须与上面列出的一致。代码区只允许执行 git 命令。共享区可以公共读写。本队区本队私有读写。其它路径不允许读写。",
     );
@@ -1882,9 +1894,50 @@ fn latest_task_message(conn: &Connection, run_id: &str, task_id: &str) -> Result
     .map_err(sql_err)
 }
 
-fn member_prompt(squad_name: &str, squad_description: &str, title: &str, description: &str, background: &str, arrangement: &str) -> String {
+fn bound_board_tasks(conn: &Connection, squad_id: &str) -> Result<Vec<(String, String)>, Fail> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, title FROM tasks WHERE squad_id = ?1 AND deleted_at IS NULL ORDER BY created_at ASC, id ASC",
+        )
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params![squad_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(sql_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql_err)?;
+    Ok(rows)
+}
+
+fn squad_task_board_id(conn: &Connection, squad_task_id: &str) -> Result<Option<String>, Fail> {
+    let board_task_id: Option<String> = conn
+        .query_row(
+            "SELECT board_task_id FROM squad_tasks WHERE id = ?1",
+            params![squad_task_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?
+        .flatten();
+    Ok(board_task_id.filter(|value| !value.is_empty()))
+}
+
+fn member_prompt(
+    squad_name: &str,
+    squad_description: &str,
+    title: &str,
+    description: &str,
+    background: &str,
+    arrangement: &str,
+    board_task_id: Option<&str>,
+) -> String {
+    let progress = match board_task_id {
+        Some(task_id) => format!(
+            "对应看板工作项：{task_id}。开工前先用 MCP 的 call 请求 GET /api/v1/tasks/{task_id}，读取直接子项，并 GET /api/v1/tasks/{task_id}/progress。再 GET /api/v1/tasks/{task_id}/attachments，以及各直接子项的附件列表；需要正文时再 GET 单条附件。不要打开附件根目录或共享区原文件。有实际进展后 POST /api/v1/tasks/{task_id}/progress，正文含 bodyMd，写清做了什么、做到哪一步。没有新进展不要写。子任务有自己的工作进展。只是回答人、没有实际干活时不要写。"
+        ),
+        None => "这条小队任务没有绑定看板工作项。不要编造看板工作项 id，也不要写工作进展。".to_string(),
+    };
     format!(
-        "你在执行小队任务。先读共享区里的任务链和已有结果。做完把结果写在回复里，最终答复艾特 PM。不要自行改派，不要艾特其他成员，也不要给其他成员派活。共享区可以公共读写。若前置信息不够，不要猜测，回复里写一行：缺前置：缺什么\n\n小队：{squad_name}\n小队说明：{}\n任务：{title}\n描述：{}\n背景：{}\nPM 的安排：{}",
+        "你在执行小队任务。先读共享区里的任务链和已有结果。{progress}做完把结果写在回复里，最终答复艾特 PM。不要自行改派，不要艾特其他成员，也不要给其他成员派活。共享区可以公共读写。若前置信息不够，不要猜测，回复里写一行：缺前置：缺什么\n\n小队：{squad_name}\n小队说明：{}\n任务：{title}\n描述：{}\n背景：{}\nPM 的安排：{}",
         if squad_description.trim().is_empty() { "（无）" } else { squad_description.trim() },
         if description.trim().is_empty() { "（无）" } else { description.trim() },
         if background.trim().is_empty() { "（无）" } else { background.trim() },
@@ -2029,6 +2082,7 @@ fn claim_member(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result
     )
     .map_err(sql_err)?;
     let mounted = agents::merged_squad_mounts(conn, &auth.workspace_id, &candidate.agent_id)?;
+    let board_task_id = squad_task_board_id(conn, &candidate.task_id)?;
     Ok(Some(ClaimedTask {
         run_id: turn_id,
         task_id: candidate.task_id,
@@ -2047,6 +2101,7 @@ fn claim_member(conn: &Connection, auth: &DaemonAuth, daemon_id: &str) -> Result
             &candidate.description,
             &candidate.background,
             &candidate.arrangement,
+            board_task_id.as_deref(),
         ),
         kind: "squad".to_string(),
         api_credential: Some(crate::auth::account_credential(conn, &auth.user_id)?),
@@ -3465,7 +3520,7 @@ fn squad_name_from_title(title: &str) -> String {
 
 fn execute_instruction(task_id: &str) -> String {
     format!(
-        "请执行看板工作项 {task_id}。开工前先用 MCP 的 call 请求 GET /api/v1/tasks/{task_id}，并读取它的子项。读完再开始拆任务和派活。"
+        "请执行看板工作项 {task_id}。开工前先用 MCP 的 call 请求 GET /api/v1/tasks/{task_id}，读取它的直接子项，并 GET /api/v1/tasks/{task_id}/progress。再 GET /api/v1/tasks/{task_id}/attachments，以及各直接子项的附件列表；需要正文时再 GET 单条附件。不要打开附件根目录或共享区原文件。读完再开始拆任务和派活。有实际进展后 POST /api/v1/tasks/{task_id}/progress，正文含 bodyMd，写清做了什么、做到哪一步。没有新进展不要写。子任务有自己的工作进展。只是回答人、没有实际干活时不要写。"
     )
 }
 

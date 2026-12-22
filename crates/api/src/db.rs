@@ -16,6 +16,7 @@ pub struct Db {
     pub workspace_id: String,
     pub(crate) path: PathBuf,
     pub attachment_root: PathBuf,
+    pub task_attachment_root: PathBuf,
 }
 
 pub fn repo_root() -> PathBuf {
@@ -56,6 +57,8 @@ pub fn open(raw_path: &str) -> Result<Db, Fail> {
     ensure_schema(&conn)?;
     ensure_agent_schema(&conn)?;
     ensure_theme_schema(&conn)?;
+    ensure_progress_schema(&conn)?;
+    ensure_task_attachment_schema(&conn)?;
     ensure_squad_schema(&conn)?;
     ensure_routing_fields(&conn)?;
     crate::catalog::ensure_schema(&conn)?;
@@ -76,7 +79,14 @@ pub fn open(raw_path: &str) -> Result<Db, Fail> {
     auth::purge_expired_sessions(&conn)?;
     let attachment_root = crate::chat::attachment_dir(&path);
     crate::chat::migrate_legacy_attachments(&conn, &path, &attachment_root)?;
-    Ok(Db { conn, workspace_id, path, attachment_root })
+    let task_attachment_root = crate::chat::task_attachment_dir_from_chat_root(&attachment_root);
+    Ok(Db {
+        conn,
+        workspace_id,
+        path,
+        attachment_root,
+        task_attachment_root,
+    })
 }
 
 fn table_exists(conn: &Connection, name: &str) -> Result<bool, Fail> {
@@ -533,6 +543,45 @@ fn ensure_theme_schema(conn: &Connection) -> Result<(), Fail> {
         )
         .map_err(|err| Fail::internal(format!("主题迁移失败: {err}")))?;
     }
+    Ok(())
+}
+
+/// 已有库不会重跑 drizzle。工作进展表每次启动补齐。
+fn ensure_progress_schema(conn: &Connection) -> Result<(), Fail> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS task_progress_entries (
+            id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL,
+            entry_day TEXT NOT NULL,
+            body_md TEXT NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            deleted_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS task_progress_entries_task_day_sort_idx
+            ON task_progress_entries(task_id, entry_day, sort_order);",
+    )
+    .map_err(|err| Fail::internal(format!("工作进展迁移失败: {err}")))?;
+    Ok(())
+}
+
+/// 已有库不会重跑 drizzle。工作项附件表每次启动补齐。
+fn ensure_task_attachment_schema(conn: &Connection) -> Result<(), Fail> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS task_attachments (
+            id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            mime TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            deleted_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS task_attachments_task_created_idx
+            ON task_attachments(task_id, created_at);",
+    )
+    .map_err(|err| Fail::internal(format!("工作项附件迁移失败: {err}")))?;
     Ok(())
 }
 

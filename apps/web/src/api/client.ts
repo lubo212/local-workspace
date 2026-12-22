@@ -48,6 +48,26 @@ export type JournalEntry = {
   updatedAt: string;
 };
 
+export type TaskProgressEntry = {
+  id: string;
+  taskId: string;
+  entryDay: string;
+  bodyMd: string;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type TaskAttachment = {
+  id: string;
+  taskId: string;
+  name: string;
+  mime: string;
+  size: number;
+  createdAt: string;
+  publicUrl: string;
+};
+
 const TOKEN_KEY = "goosefs_auth_token";
 
 export function getToken(): string | null {
@@ -339,6 +359,39 @@ export const api = {
     }),
   deleteJournal: (entryId: string) =>
     request<void>(`/api/v1/journal/entries/${entryId}`, { method: "DELETE" }),
+  taskProgress: (taskId: string) =>
+    request<{ entries: TaskProgressEntry[] }>(
+      `/api/v1/tasks/${taskId}/progress`,
+    ).then((r) => r.entries),
+  createTaskProgress: (
+    taskId: string,
+    body: { bodyMd: string; entryDay?: string },
+  ) =>
+    request<TaskProgressEntry>(`/api/v1/tasks/${taskId}/progress`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  deleteTaskProgress: (taskId: string, entryId: string) =>
+    request<void>(`/api/v1/tasks/${taskId}/progress/${entryId}`, {
+      method: "DELETE",
+    }),
+  taskAttachments: (taskId: string) =>
+    request<{ attachments: TaskAttachment[] }>(
+      `/api/v1/tasks/${taskId}/attachments`,
+    ).then((r) => r.attachments ?? []),
+  uploadTaskAttachments: (taskId: string, files: File[]) => {
+    const form = new FormData();
+    for (const file of files) form.append("file", file, file.name);
+    return request<{ attachments?: TaskAttachment[] } | undefined>(
+      `/api/v1/tasks/${taskId}/attachments`,
+      { method: "POST", body: form },
+    ).then((r) => r?.attachments ?? []);
+  },
+  deleteTaskAttachment: (taskId: string, attachmentId: string) =>
+    request<void>(
+      `/api/v1/tasks/${taskId}/attachments/${attachmentId}`,
+      { method: "DELETE" },
+    ),
   activities: (taskId: string, order: "asc" | "desc" = "desc") =>
     request<{ activities: TaskActivityDto[] }>(
       `/api/v1/tasks/${taskId}/activities?order=${order}`,

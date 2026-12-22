@@ -4,7 +4,7 @@
   "info": {
     "title": "个人工作台 API",
     "version": "0.4.0",
-    "description": "个人工作台 REST（鉴权 / 项目 / 看板 / 任务筛选 / 活动 / 评论 / 标签 / 日记）。不含 /sync（Phase 8）。"
+    "description": "个人工作台 REST（鉴权 / 项目 / 看板 / 任务筛选 / 活动 / 评论 / 工作进展 / 标签 / 日记）。不含 /sync（Phase 8）。"
   },
   "components": {
     "securitySchemes": {
@@ -571,6 +571,27 @@
         },
         "required": [
           "id",
+          "entryDay",
+          "bodyMd",
+          "sortOrder",
+          "createdAt",
+          "updatedAt"
+        ]
+      },
+      "TaskProgress": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "taskId": { "type": "string" },
+          "entryDay": { "type": "string" },
+          "bodyMd": { "type": "string" },
+          "sortOrder": { "type": "integer" },
+          "createdAt": { "type": "string" },
+          "updatedAt": { "type": "string" }
+        },
+        "required": [
+          "id",
+          "taskId",
           "entryDay",
           "bodyMd",
           "sortOrder",
@@ -2317,6 +2338,130 @@
                 "schema": {
                   "$ref": "#/components/schemas/ApiError"
                 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tasks/{taskId}/progress": {
+      "get": {
+        "tags": ["工作进展"],
+        "summary": "工作项进展列表",
+        "parameters": [
+          {
+            "schema": { "type": "string" },
+            "required": true,
+            "name": "taskId",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "未删除的进展，按日期和顺序",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "entries": {
+                      "type": "array",
+                      "items": { "$ref": "#/components/schemas/TaskProgress" }
+                    }
+                  },
+                  "required": ["entries"]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "任务不存在",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": ["工作进展"],
+        "summary": "新建工作进展",
+        "parameters": [
+          {
+            "schema": { "type": "string" },
+            "required": true,
+            "name": "taskId",
+            "in": "path"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "bodyMd": { "type": "string", "minLength": 1, "maxLength": 8000 },
+                  "entryDay": { "type": "string" }
+                },
+                "required": ["bodyMd"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "已创建",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/TaskProgress" }
+              }
+            }
+          },
+          "400": {
+            "description": "空内容或超长",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "任务不存在",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tasks/{taskId}/progress/{entryId}": {
+      "delete": {
+        "tags": ["工作进展"],
+        "summary": "软删工作进展",
+        "parameters": [
+          {
+            "schema": { "type": "string" },
+            "required": true,
+            "name": "taskId",
+            "in": "path"
+          },
+          {
+            "schema": { "type": "string" },
+            "required": true,
+            "name": "entryId",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "204": { "description": "已删除" },
+          "404": {
+            "description": "不存在",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
               }
             }
           }

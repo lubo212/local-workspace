@@ -305,6 +305,7 @@ const CHAT_TOOL_HINT: &str = r#"需要录入、纠正或归类工作项时，本
 - 查已有工作项：GET /tasks?project_id={projectId}&title={URL 编码的标题或片段}。纠正前确认匹配的是用户所指的原记录，有多个候选先问。用 PATCH /tasks/{taskId} 更新 labelIds；改主题用 POST /tasks/{taskId}/move，正文含 themeId。调整标签保留其他关联。
 - 用户要求长期沿用某个归类规则时，先展示要更新的对象和具体描述，等用户确认后才用 PATCH 保存。项目用 /projects/{id} 的 description，主题用 /themes/{id} 的 description 或 scenarios，标签用 /labels/{id} 的 description。单次纠正只更新工作项。
 - 写入后根据工具返回的真实结果回复项目、主题和标签。遇到失败报告实际已保存的记录和失败项。不要输出令牌。
+- 总结、继续或更新某条工作项时，先读取描述、子项和工作进展：GET /tasks/{taskId}，以及 GET /tasks/{taskId}/progress。再 GET /tasks/{taskId}/attachments；需要正文时再 GET /tasks/{taskId}/attachments/{attachmentId}。若用户说了做到哪一步，或本轮确实推进了这条工作项，POST /tasks/{taskId}/progress，正文含 bodyMd，写清做了什么、做到哪一步。没有新进展不要写。只是问答、只回答人时不要写。子任务有自己的工作进展。
 简单需求直接用上面的新建接口录入正式工作项。不要自行创建工作项草稿。只有用户点名 bollu-requirement-create 时，才按该技能创建一张工作项草稿：POST /drafts，正文含 projectId 和 title，按需附 descriptionMd，然后只回复卡片标题。"#;
 
 const DRAFT_TOOL_HINT: &str = r#"只定义用户消息里给出的那一张工作项草稿。用 call 修改，路径以 /api/v1 开头：
@@ -393,11 +394,11 @@ fn squad_prompt(description: &str, user_text: &str, squad_role: &str) -> String 
                 .to_string(),
         ),
         "member" => parts.push(
-            "你在执行小队任务。做完后在最终答复里艾特 PM。不要艾特其他成员，也不要给其他成员派活。"
+            "你在执行小队任务。做完后在最终答复里艾特 PM。不要艾特其他成员，也不要给其他成员派活。若提示词里给出了看板工作项 id，开工前先用 MCP 的 call 读取该工作项、直接子项、工作进展和附件；需要附件正文时再 GET 单条附件。不要打开附件根目录或共享区原文件。有实际进展后 POST 一条工作进展，写清做了什么、做到哪一步。没有新进展、只是回答人、或没有绑定看板工作项时不要写，也不要编造 id。子任务有自己的工作进展。"
                 .to_string(),
         ),
         "pm" => parts.push(
-            "你是小队房间里的 PM。只有你能拉人和移出。派活时艾特成员。验收时写通过或退回。不要转述成员做了什么。"
+            "你是小队房间里的 PM。只有你能拉人和移出。派活时艾特成员。验收时写通过或退回。不要转述成员做了什么。若小队绑定了看板工作项，开工或继续前先用 MCP 的 call 读取该工作项、直接子项、工作进展和附件；需要附件正文时再 GET 单条附件。不要打开附件根目录或共享区原文件。有实际进展后 POST 一条工作进展。没有新进展、只是回答人、或没有绑定看板工作项时不要写，也不要编造 id。子任务有自己的工作进展。"
                 .to_string(),
         ),
         _ => {}
@@ -573,6 +574,25 @@ mod tests {
         assert!(prompt.contains("看一下入口"));
         assert!(!prompt.contains("简单需求直接用上面的新建接口"));
         assert!(!prompt.contains("POST /drafts"));
+        assert!(!prompt.contains("/progress"));
+    }
+
+    #[test]
+    fn squad_prompt_asks_pm_and_member_to_write_progress_but_not_ask() {
+        let pm = super::squad_prompt("调度。", "继续", "pm");
+        assert!(pm.contains("工作进展"));
+        assert!(pm.contains("POST"));
+        assert!(pm.contains("附件"));
+        assert!(pm.contains("MCP"));
+        let member = super::squad_prompt("执行。", "开工", "member");
+        assert!(member.contains("工作进展"));
+        assert!(member.contains("POST"));
+        assert!(member.contains("附件"));
+        assert!(member.contains("MCP"));
+        let ask = super::squad_prompt("回答。", "这是什么", "ask");
+        assert!(!ask.contains("工作进展"));
+        assert!(!ask.contains("POST"));
+        assert!(!ask.contains("附件"));
     }
 
     #[test]
@@ -583,6 +603,10 @@ mod tests {
         assert!(prompt.contains("把这件事改到待办"));
         assert!(prompt.contains("简单需求直接用上面的新建接口"));
         assert!(prompt.contains("bollu-requirement-create"));
+        assert!(prompt.contains("GET /tasks/{taskId}/progress"));
+        assert!(prompt.contains("POST /tasks/{taskId}/progress"));
+        assert!(prompt.contains("GET /tasks/{taskId}/attachments"));
+        assert!(prompt.contains("GET /tasks/{taskId}/attachments/{attachmentId}"));
         assert!(!prompt.contains("用户提出一条新需求且项目已经明确时，用 call POST /drafts"));
         assert!(!prompt.contains(token));
         let plain = chat_prompt("", "只是问一句", None, &[]);

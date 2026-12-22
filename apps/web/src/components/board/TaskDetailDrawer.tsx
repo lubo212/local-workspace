@@ -15,6 +15,8 @@ import { StateIcon } from "../icons/StateIcon";
 import { DateField } from "./DateField";
 import { ancestorChain, descendantCount, SubtaskSection } from "./SubtaskSection";
 import { TaskActivityComments } from "./TaskActivityComments";
+import { TaskAttachmentsSection } from "./TaskAttachmentsSection";
+import { TaskProgressSection } from "./TaskProgressSection";
 
 export type TaskDraft = {
   title: string;
@@ -582,6 +584,20 @@ export function TaskDetailDrawer({
               void patchAndRefresh(taskId, { columnId });
             }}
             onCreate={onCreateSubtask}
+          />
+        ) : null}
+
+        {!isCreate && task ? (
+          <TaskProgressSection
+            taskId={task.id}
+            onChanged={() => setCollabRefresh((n) => n + 1)}
+          />
+        ) : null}
+
+        {!isCreate && task ? (
+          <TaskAttachmentsSection
+            taskId={task.id}
+            onChanged={() => setCollabRefresh((n) => n + 1)}
           />
         ) : null}
 

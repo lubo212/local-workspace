@@ -2535,6 +2535,175 @@ button.project-chat-entry:disabled {
   background: var(--bg-surface);
 }
 
+/* —— Task progress（抽屉内，复用日记按日折叠） —— */
+.task-progress-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding-top: 0.35rem;
+  border-top: 1px solid var(--border-subtle);
+}
+.task-progress-heading {
+  margin: 0;
+  font-size: 0.8125rem;
+  font-weight: 650;
+  color: var(--text-secondary);
+}
+.task-progress-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+.task-progress-empty {
+  margin: 0;
+  font-size: 0.8125rem;
+  color: var(--text-tertiary);
+  line-height: 1.45;
+}
+.task-progress-section .journal-day-toggle {
+  padding: 0.5rem 0.65rem;
+}
+.task-progress-section .journal-day-body {
+  padding: 0 0.65rem 0.65rem;
+}
+.task-progress-section .journal-entry-text {
+  font-size: 0.8125rem;
+}
+.task-progress-composer {
+  width: 100%;
+  max-width: none;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.4rem;
+}
+.task-progress-composer textarea {
+  width: 100%;
+  min-height: 4.5rem;
+  padding: 0.5rem 0.65rem;
+  font-size: 0.8125rem;
+  border-radius: 6px;
+}
+.task-progress-composer textarea:focus {
+  outline: none;
+  border-color: var(--accent-primary);
+}
+.task-progress-composer textarea[aria-invalid="true"] {
+  border-color: var(--danger-overdue);
+}
+
+/* —— Task attachments（抽屉内） —— */
+.task-drawer .task-attachments-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding-top: 0.35rem;
+  border-top: 1px solid var(--border-subtle);
+}
+.task-drawer .task-attachments-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.task-drawer .task-attachments-heading {
+  margin: 0;
+  font-size: 0.8125rem;
+  font-weight: 650;
+  color: var(--text-secondary);
+}
+.task-drawer .task-attachments-empty {
+  margin: 0;
+  font-size: 0.8125rem;
+  color: var(--text-tertiary);
+  line-height: 1.45;
+}
+.task-drawer .task-attachments-empty-action {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  width: 100%;
+  margin: 0;
+  padding: 0.65rem 0.75rem;
+  border: 1px dashed var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 0.8125rem;
+  text-align: left;
+  cursor: pointer;
+}
+.task-drawer .task-attachments-empty-action:hover:not(:disabled) {
+  border-color: var(--accent-primary);
+  color: var(--accent-primary);
+}
+.task-drawer .task-attachments-empty-action:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+.task-drawer .task-attachments-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+.task-drawer .task-attachments-item {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.4rem 0.5rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-surface);
+}
+.task-drawer .task-attachments-link {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-width: 0;
+  flex: 1;
+  color: inherit;
+  text-decoration: none;
+}
+.task-drawer .task-attachments-link:hover .task-attachments-name {
+  color: var(--accent-primary);
+}
+.task-drawer .task-attachments-thumb {
+  display: block;
+  width: 3.25rem;
+  height: 3.25rem;
+  flex: none;
+  object-fit: cover;
+  border-radius: 6px;
+  background: var(--bg-canvas);
+}
+.task-drawer .task-attachments-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  min-width: 0;
+}
+.task-drawer .task-attachments-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.8125rem;
+  color: var(--text-primary);
+}
+.task-drawer .task-attachments-size {
+  font-size: 0.75rem;
+  color: var(--text-tertiary);
+}
+.task-drawer .task-attachments-delete {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  flex: none;
+  font-size: 0.75rem;
+}
+
 /* —— Login —— */
 .login-page {
   min-height: 100vh;

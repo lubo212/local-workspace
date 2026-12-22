@@ -114,6 +114,18 @@ pub struct JournalDto {
     pub updated_at: String,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskProgressDto {
+    pub id: String,
+    pub task_id: String,
+    pub entry_day: String,
+    pub body_md: String,
+    pub sort_order: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 struct TaskRow {
     id: String,
     project_id: String,
@@ -1394,6 +1406,7 @@ pub fn soft_delete_task(conn: &Connection, task_id: &str) -> Result<bool, Fail> 
         .map_err(sql_err)?;
         record_activity(conn, id, "deleted", None, None, None, None)?;
     }
+    crate::task_attachments::soft_delete_for_tasks(conn, &ids, &deleted_at)?;
     Ok(true)
 }
 
@@ -2051,6 +2064,121 @@ pub fn create_journal(conn: &Connection, workspace_id: &str, body_md: &str, entr
         created_at: created_at.clone(),
         updated_at: created_at,
     })
+}
+
+fn clip_progress(body: &str) -> String {
+    body.chars().take(40).collect()
+}
+
+fn read_progress(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskProgressDto> {
+    Ok(TaskProgressDto {
+        id: row.get(0)?,
+        task_id: row.get(1)?,
+        entry_day: row.get(2)?,
+        body_md: row.get(3)?,
+        sort_order: row.get(4)?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+    })
+}
+
+pub fn list_progress(conn: &Connection, task_id: &str) -> Result<Vec<TaskProgressDto>, Fail> {
+    require_task(conn, task_id)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, task_id, entry_day, body_md, sort_order, created_at, updated_at
+             FROM task_progress_entries
+             WHERE task_id = ?1 AND deleted_at IS NULL
+             ORDER BY entry_day ASC, sort_order ASC, created_at ASC",
+        )
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params![task_id], read_progress)
+        .map_err(sql_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
+}
+
+pub fn create_progress(
+    conn: &Connection,
+    task_id: &str,
+    body_md: &str,
+    entry_day: &str,
+    actor_user_id: Option<&str>,
+) -> Result<TaskProgressDto, Fail> {
+    require_task(conn, task_id)?;
+    let created_at = now_iso();
+    let id = auth::new_id();
+    let sort_order: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM task_progress_entries
+             WHERE task_id = ?1 AND entry_day = ?2 AND deleted_at IS NULL",
+            params![task_id, entry_day],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    conn.execute(
+        "INSERT INTO task_progress_entries (id, task_id, entry_day, body_md, sort_order, created_at, updated_at, deleted_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, NULL)",
+        params![id, task_id, entry_day, body_md, sort_order, created_at],
+    )
+    .map_err(sql_err)?;
+    let clipped = clip_progress(body_md);
+    record_activity(
+        conn,
+        task_id,
+        "updated",
+        Some("progress"),
+        None,
+        Some(&clipped),
+        actor_user_id,
+    )?;
+    Ok(TaskProgressDto {
+        id,
+        task_id: task_id.to_string(),
+        entry_day: entry_day.to_string(),
+        body_md: body_md.to_string(),
+        sort_order,
+        created_at: created_at.clone(),
+        updated_at: created_at,
+    })
+}
+
+pub fn delete_progress(
+    conn: &Connection,
+    task_id: &str,
+    entry_id: &str,
+    actor_user_id: Option<&str>,
+) -> Result<bool, Fail> {
+    require_task(conn, task_id)?;
+    let body: Option<String> = conn
+        .query_row(
+            "SELECT body_md FROM task_progress_entries
+             WHERE id = ?1 AND task_id = ?2 AND deleted_at IS NULL",
+            params![entry_id, task_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let Some(body) = body else {
+        return Ok(false);
+    };
+    let deleted_at = now_iso();
+    conn.execute(
+        "UPDATE task_progress_entries SET deleted_at = ?1, updated_at = ?2 WHERE id = ?3",
+        params![deleted_at, now_iso(), entry_id],
+    )
+    .map_err(sql_err)?;
+    let clipped = clip_progress(&body);
+    record_activity(
+        conn,
+        task_id,
+        "updated",
+        Some("progress"),
+        Some(&clipped),
+        Some("已删除"),
+        actor_user_id,
+    )?;
+    Ok(true)
 }
 
 pub fn delete_journal(conn: &Connection, workspace_id: &str, entry_id: &str) -> Result<bool, Fail> {

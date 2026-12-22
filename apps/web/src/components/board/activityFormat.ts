@@ -25,7 +25,7 @@ function formatFieldValue(field: string | null, value: string | null): string {
   if (field === "start_at" || field === "due_at") {
     return value.slice(0, 10);
   }
-  if (field === "description_md") {
+  if (field === "description_md" || field === "progress") {
     const trimmed = value.trim();
     if (!trimmed) return "空";
     return trimmed.length > 40 ? `${trimmed.slice(0, 40)}…` : trimmed;
@@ -47,7 +47,11 @@ export function formatActivityText(activity: TaskActivityDto): string {
     case "updated": {
       const fieldLabel =
         (activity.field && ACTIVITY_FIELD_LABELS[activity.field]) ||
-        activity.field ||
+        (activity.field === "progress"
+          ? "工作进展"
+          : activity.field === "attachment"
+            ? "附件"
+            : activity.field) ||
         "字段";
       const from = formatFieldValue(activity.field, activity.oldValue);
       const to = formatFieldValue(activity.field, activity.newValue);

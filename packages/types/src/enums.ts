@@ -83,4 +83,6 @@ export const ACTIVITY_FIELD_LABELS: Record<string, string> = {
   agent: "交给",
   theme: "主题",
   squad: "小队",
+  progress: "工作进展",
+  attachment: "附件",
 };

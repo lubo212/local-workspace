@@ -210,6 +210,40 @@ export const PatchCommentBodySchema = z.object({
 });
 export type PatchCommentBody = z.infer<typeof PatchCommentBodySchema>;
 
+export const TaskProgressDtoSchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  entryDay: z.string(),
+  bodyMd: z.string(),
+  sortOrder: z.number().int(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type TaskProgressDto = z.infer<typeof TaskProgressDtoSchema>;
+
+export const CreateTaskProgressBodySchema = z.object({
+  bodyMd: z.string().trim().min(1).max(8000),
+  entryDay: z.string().optional(),
+});
+export type CreateTaskProgressBody = z.infer<typeof CreateTaskProgressBodySchema>;
+
+export const TaskAttachmentDtoSchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  name: z.string(),
+  mime: z.string(),
+  size: z.number().int(),
+  createdAt: z.string(),
+  publicUrl: z.string(),
+});
+export type TaskAttachmentDto = z.infer<typeof TaskAttachmentDtoSchema>;
+
+export const TaskAttachmentDetailDtoSchema = TaskAttachmentDtoSchema.extend({
+  text: z.string().optional(),
+  truncated: z.boolean().optional(),
+});
+export type TaskAttachmentDetailDto = z.infer<typeof TaskAttachmentDetailDtoSchema>;
+
 export const LoginBodySchema = z.object({
   account: z.string().min(1).max(80),
   password: z.string().min(1).max(200),

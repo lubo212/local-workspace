@@ -333,6 +333,7 @@ impl IncomingFile {
 /// 与守护进程小队共享区同一默认根。可用环境变量 `SHARE_ROOT` 覆盖。
 pub const DEFAULT_SHARE_ROOT: &str = "/agentdrive/Anydev/bollu/share";
 pub const ATTACHMENT_SUBDIR: &str = "chat-attachments";
+pub const TASK_ATTACHMENT_SUBDIR: &str = "task-attachments";
 
 fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var(name)
@@ -377,6 +378,14 @@ pub fn attachment_dir(database: &Path) -> PathBuf {
         env_path("SHARE_ROOT").as_deref(),
         Path::new(DEFAULT_SHARE_ROOT),
     )
+}
+
+/// 工作项附件根：聊天附件根的兄弟目录 `task-attachments`。
+pub fn task_attachment_dir_from_chat_root(chat_root: &Path) -> PathBuf {
+    chat_root
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(TASK_ATTACHMENT_SUBDIR)
 }
 
 /// 会话目录名。主聊天固定 `qa-chat-session`。
@@ -1047,18 +1056,18 @@ fn clip_chars(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
 }
 
-const MAX_ATTACHMENTS: usize = 5;
-const MAX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_ATTACHMENTS: usize = 5;
+pub(crate) const MAX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "pdf", "txt", "md", "csv", "json", "zip", "rs", "py", "js", "ts", "tsx",
     "jsx", "go", "java", "c", "h", "cpp", "cc", "hpp", "css", "html", "xml", "yml", "yaml", "toml", "sql", "sh",
     "vue", "svelte", "kt", "swift", "rb", "php", "cs",
 ];
 
-struct PreparedFile<'a> {
-    name: String,
-    mime: String,
-    bytes: &'a [u8],
+pub(crate) struct PreparedFile<'a> {
+    pub name: String,
+    pub mime: String,
+    pub bytes: &'a [u8],
 }
 
 struct StoredFile {
@@ -1085,7 +1094,7 @@ impl Drop for PendingFiles {
     }
 }
 
-fn prepare_files(files: &[IncomingFile]) -> Result<Vec<PreparedFile<'_>>, Fail> {
+pub(crate) fn prepare_files(files: &[IncomingFile]) -> Result<Vec<PreparedFile<'_>>, Fail> {
     if files.len() > MAX_ATTACHMENTS {
         return Err(Fail::bad("一轮最多 5 个附件"));
     }

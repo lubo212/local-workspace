@@ -259,6 +259,47 @@ export const taskActivities = sqliteTable(
   ],
 );
 
+export const taskProgressEntries = sqliteTable(
+  "task_progress_entries",
+  {
+    id: text("id").primaryKey(),
+    taskId: text("task_id")
+      .notNull()
+      .references(() => tasks.id),
+    entryDay: text("entry_day").notNull(),
+    bodyMd: text("body_md").notNull(),
+    sortOrder: integer("sort_order").notNull().default(0),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+    deletedAt: text("deleted_at"),
+  },
+  (t) => [
+    index("task_progress_entries_task_day_sort_idx").on(
+      t.taskId,
+      t.entryDay,
+      t.sortOrder,
+    ),
+  ],
+);
+
+export const taskAttachments = sqliteTable(
+  "task_attachments",
+  {
+    id: text("id").primaryKey(),
+    taskId: text("task_id")
+      .notNull()
+      .references(() => tasks.id),
+    name: text("name").notNull(),
+    mime: text("mime").notNull(),
+    size: integer("size").notNull(),
+    createdAt: text("created_at").notNull(),
+    deletedAt: text("deleted_at"),
+  },
+  (t) => [
+    index("task_attachments_task_created_idx").on(t.taskId, t.createdAt),
+  ],
+);
+
 export const journalEntries = sqliteTable(
   "journal_entries",
   {

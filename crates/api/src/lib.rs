@@ -15,6 +15,7 @@ pub mod db;
 mod error;
 pub mod http;
 mod store;
+mod task_attachments;
 mod time;
 
 pub use error::Fail;

@@ -20,7 +20,7 @@ use crate::catalog_assets::{self, McpConfig, McpImport, SkillFiles, SkillImport}
 use crate::db::Db;
 use crate::error::json_error;
 use crate::store::{self, MoveTask, PatchTask};
-use crate::time::today_in_shanghai;
+use crate::time::{calendar_day_in_shanghai, today_in_shanghai};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -45,7 +45,8 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/daemon/login", post(daemon_machine_login))
         .route("/api/v1/openapi.json", get(openapi_json))
-        .route("/api/docs", get(docs));
+        .route("/api/docs", get(docs))
+        .route("/files/task-attachments/{attachment_id}", get(get_public_task_attachment));
     let protected = Router::new()
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/auth/refresh", post(refresh))
@@ -84,6 +85,24 @@ pub fn router(db: Db, web_dist: Option<PathBuf>) -> Router {
         .route(
             "/api/v1/tasks/{task_id}/comments/{comment_id}/reactions/{emoji}",
             put(add_reaction).delete(remove_reaction),
+        )
+        .route(
+            "/api/v1/tasks/{task_id}/progress",
+            get(list_progress).post(create_progress),
+        )
+        .route(
+            "/api/v1/tasks/{task_id}/progress/{entry_id}",
+            delete(delete_progress),
+        )
+        .route(
+            "/api/v1/tasks/{task_id}/attachments",
+            get(list_task_attachments)
+                .post(upload_task_attachments)
+                .layer(DefaultBodyLimit::max(42 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/tasks/{task_id}/attachments/{attachment_id}",
+            get(get_task_attachment).delete(delete_task_attachment),
         )
         .route("/api/v1/labels", get(list_labels).post(create_label))
         .route(
@@ -1125,6 +1144,120 @@ fn attachment_response(mime: String, name: String, bytes: Vec<u8>) -> Response {
         response.headers_mut().insert(header::CONTENT_DISPOSITION, value);
     }
     response
+}
+
+fn task_attachment_file_response(mime: String, name: String, bytes: Vec<u8>) -> Response {
+    let mut response = bytes.into_response();
+    if let Ok(value) = axum::http::HeaderValue::from_str(&mime) {
+        response.headers_mut().insert(header::CONTENT_TYPE, value);
+    }
+    let disposition = crate::task_attachments::content_disposition(&mime, &name);
+    if let Ok(value) = axum::http::HeaderValue::from_str(&disposition) {
+        response.headers_mut().insert(header::CONTENT_DISPOSITION, value);
+    }
+    response
+}
+
+async fn get_public_task_attachment(
+    State(state): State<AppState>,
+    AxumPath(attachment_id): AxumPath<String>,
+) -> Response {
+    let db = state.db.lock().expect("db");
+    let root = db.task_attachment_root.clone();
+    match crate::task_attachments::read_public(&db.conn, &root, &attachment_id) {
+        Ok((mime, name, bytes)) => task_attachment_file_response(mime, name, bytes),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn list_task_attachments(
+    State(state): State<AppState>,
+    AxumPath(task_id): AxumPath<String>,
+) -> Response {
+    let db = state.db.lock().expect("db");
+    match crate::task_attachments::list(&db.conn, &task_id) {
+        Ok(attachments) => Json(json!({ "attachments": attachments })).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn parse_task_attachment_multipart(
+    request: Request,
+) -> Result<Vec<crate::chat::IncomingFile>, Response> {
+    let mut multipart = Multipart::from_request(request, &())
+        .await
+        .map_err(|_| json_error(StatusCode::BAD_REQUEST, "bad_request", "附件无法读取"))?;
+    let mut files = Vec::new();
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(_) => return Err(json_error(StatusCode::BAD_REQUEST, "bad_request", "附件无法读取")),
+        };
+        match field.name().unwrap_or("") {
+            "file" | "files" => {
+                let name = field.file_name().unwrap_or("file").to_string();
+                let mime = field.content_type().unwrap_or("application/octet-stream").to_string();
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|_| json_error(StatusCode::BAD_REQUEST, "bad_request", "附件无法读取"))?
+                    .to_vec();
+                files.push(crate::chat::IncomingFile { name, mime, bytes });
+            }
+            _ => {}
+        }
+    }
+    Ok(files)
+}
+
+async fn upload_task_attachments(
+    State(state): State<AppState>,
+    axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
+    AxumPath(task_id): AxumPath<String>,
+    request: Request,
+) -> Response {
+    let files = match parse_task_attachment_multipart(request).await {
+        Ok(files) => files,
+        Err(response) => return response,
+    };
+    let db = state.db.lock().expect("db");
+    let root = db.task_attachment_root.clone();
+    match crate::task_attachments::upload(&db.conn, &root, &task_id, &files, Some(&user.id)) {
+        Ok(attachments) => (StatusCode::CREATED, Json(json!({ "attachments": attachments }))).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn get_task_attachment(
+    State(state): State<AppState>,
+    AxumPath((task_id, attachment_id)): AxumPath<(String, String)>,
+) -> Response {
+    let db = state.db.lock().expect("db");
+    let root = db.task_attachment_root.clone();
+    match crate::task_attachments::detail(&db.conn, &root, &task_id, &attachment_id) {
+        Ok(detail) => Json(detail).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct TaskAttachmentIds {
+    task_id: String,
+    attachment_id: String,
+}
+
+async fn delete_task_attachment(
+    State(state): State<AppState>,
+    axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
+    AxumPath(ids): AxumPath<TaskAttachmentIds>,
+) -> Response {
+    let db = state.db.lock().expect("db");
+    match crate::task_attachments::delete(&db.conn, &ids.task_id, &ids.attachment_id, Some(&user.id)) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "not_found", "附件不存在"),
+        Err(err) => err.into_response(),
+    }
 }
 
 async fn list_runtimes(State(state): State<AppState>) -> Response {
@@ -2270,6 +2403,76 @@ async fn delete_journal(State(state): State<AppState>, AxumPath(entry_id): AxumP
     }
 }
 
+async fn list_progress(
+    State(state): State<AppState>,
+    AxumPath(task_id): AxumPath<String>,
+) -> Response {
+    let db = state.db.lock().expect("db");
+    match store::list_progress(&db.conn, &task_id) {
+        Ok(entries) => Json(json!({ "entries": entries })).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProgressBody {
+    body_md: String,
+    entry_day: Option<String>,
+}
+
+async fn create_progress(
+    State(state): State<AppState>,
+    axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
+    AxumPath(task_id): AxumPath<String>,
+    body: Result<Json<ProgressBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "参数错误");
+    };
+    let trimmed = body.body_md.trim();
+    if trimmed.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "请填写工作进展");
+    }
+    if trimmed.chars().count() > 8000 {
+        return json_error(StatusCode::BAD_REQUEST, "bad_request", "工作进展不能超过 8000 字");
+    }
+    let day = match body.entry_day.as_deref().map(str::trim).filter(|day| !day.is_empty()) {
+        Some(raw) => {
+            let parsed = calendar_day_in_shanghai(raw);
+            if parsed.is_empty() {
+                return json_error(StatusCode::BAD_REQUEST, "bad_request", "日期不合法");
+            }
+            parsed
+        }
+        None => today_in_shanghai(),
+    };
+    let db = state.db.lock().expect("db");
+    match store::create_progress(&db.conn, &task_id, trimmed, &day, Some(&user.id)) {
+        Ok(entry) => (StatusCode::CREATED, Json(entry)).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProgressIds {
+    task_id: String,
+    entry_id: String,
+}
+
+async fn delete_progress(
+    State(state): State<AppState>,
+    axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
+    AxumPath(ids): AxumPath<ProgressIds>,
+) -> Response {
+    let db = state.db.lock().expect("db");
+    match store::delete_progress(&db.conn, &ids.task_id, &ids.entry_id, Some(&user.id)) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "not_found", "条目不存在"),
+        Err(err) => err.into_response(),
+    }
+}
+
 async fn openapi_json() -> Response {
     let yaml: serde_yml::Value = match serde_yml::from_str(include_str!("../openapi.yaml")) {
         Ok(value) => value,
@@ -2493,8 +2696,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!("goosefs-api-{}.sqlite", uuid::Uuid::new_v4()));
         let _ = std::fs::remove_file(&path);
         let mut db = crate::db::open(path.to_str().unwrap()).expect("open");
-        db.attachment_root =
+        let attach_base =
             std::env::temp_dir().join(format!("goosefs-http-attach-{}", uuid::Uuid::new_v4()));
+        db.attachment_root = attach_base.join("chat-attachments");
+        db.task_attachment_root = attach_base.join("task-attachments");
         router(db, None)
     }
 
@@ -3081,5 +3286,476 @@ mod tests {
             .unwrap();
         assert_eq!(remove.status(), StatusCode::BAD_REQUEST);
         assert_eq!(body_json(remove).await["error"]["message"], "只有 PM 能移出");
+    }
+
+    #[tokio::test]
+    async fn task_progress_create_list_reject_delete_and_missing() {
+        let app = test_app();
+        let token = login_token(&app).await;
+        let auth = format!("Bearer {token}");
+        let request = |method: &str, path: &str, body: Option<Value>| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", &auth);
+            let payload = if let Some(body) = body {
+                builder = builder.header("content-type", "application/json");
+                Body::from(body.to_string())
+            } else {
+                Body::empty()
+            };
+            app.clone().oneshot(builder.body(payload).unwrap())
+        };
+
+        let projects = body_json(request("GET", "/api/v1/projects", None).await.unwrap()).await;
+        let project_id = projects["projects"][0]["id"].as_str().unwrap();
+        let created_task = body_json(
+            request(
+                "POST",
+                &format!("/api/v1/projects/{project_id}/tasks"),
+                Some(json!({ "title": "进展任务" })),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let task_id = created_task["id"].as_str().unwrap().to_string();
+        let progress_path = format!("/api/v1/tasks/{task_id}/progress");
+
+        let empty = request("POST", &progress_path, Some(json!({ "bodyMd": "   \n" })))
+            .await
+            .unwrap();
+        assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(empty).await["error"]["message"], "请填写工作进展");
+
+        let too_long = "进".repeat(8001);
+        let rejected = request("POST", &progress_path, Some(json!({ "bodyMd": too_long })))
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body_json(rejected).await["error"]["message"],
+            "工作进展不能超过 8000 字"
+        );
+
+        let first = request(
+            "POST",
+            &progress_path,
+            Some(json!({ "bodyMd": "  先做接口  ", "entryDay": "2026-12-20" })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.status(), StatusCode::CREATED);
+        let first = body_json(first).await;
+        assert_eq!(first["taskId"], task_id);
+        assert_eq!(first["entryDay"], "2026-12-20");
+        assert_eq!(first["bodyMd"], "先做接口");
+        assert_eq!(first["sortOrder"], 0);
+
+        let second = body_json(
+            request(
+                "POST",
+                &progress_path,
+                Some(json!({ "bodyMd": "补上测试", "entryDay": "2026-12-20" })),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(second["sortOrder"], 1);
+
+        let later = body_json(
+            request(
+                "POST",
+                &progress_path,
+                Some(json!({ "bodyMd": "第二天继续", "entryDay": "2026-12-21" })),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(later["entryDay"], "2026-12-21");
+
+        let listed = body_json(request("GET", &progress_path, None).await.unwrap()).await;
+        let entries = listed["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["bodyMd"], "先做接口");
+        assert_eq!(entries[1]["bodyMd"], "补上测试");
+        assert_eq!(entries[2]["bodyMd"], "第二天继续");
+        assert_eq!(entries[0]["entryDay"], "2026-12-20");
+        assert_eq!(entries[2]["entryDay"], "2026-12-21");
+
+        let activities = body_json(
+            request(
+                "GET",
+                &format!("/api/v1/tasks/{task_id}/activities?order=asc"),
+                None,
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert!(activities["activities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["field"] == "progress" && item["newValue"] == "先做接口"));
+
+        let entry_id = first["id"].as_str().unwrap();
+        let deleted = request(
+            "DELETE",
+            &format!("{progress_path}/{entry_id}"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        let after = body_json(request("GET", &progress_path, None).await.unwrap()).await;
+        let remaining: Vec<_> = after["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert!(!remaining.contains(&entry_id));
+        assert_eq!(remaining.len(), 2);
+
+        let missing_entry = request(
+            "DELETE",
+            &format!("{progress_path}/{entry_id}"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing_entry.status(), StatusCode::NOT_FOUND);
+
+        let missing_task = request("GET", "/api/v1/tasks/missing-task/progress", None)
+            .await
+            .unwrap();
+        assert_eq!(missing_task.status(), StatusCode::NOT_FOUND);
+        let missing_create = request(
+            "POST",
+            "/api/v1/tasks/missing-task/progress",
+            Some(json!({ "bodyMd": "不该写入" })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing_create.status(), StatusCode::NOT_FOUND);
+
+        let removed_task = request("DELETE", &format!("/api/v1/tasks/{task_id}"), None)
+            .await
+            .unwrap();
+        assert_eq!(removed_task.status(), StatusCode::NO_CONTENT);
+        let gone = request("GET", &progress_path, None).await.unwrap();
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    }
+
+    fn multipart_file(field: &str, filename: &str, mime: &str, bytes: &[u8]) -> (String, Vec<u8>) {
+        let boundary = "----goosefsbound";
+        let mut body = Vec::new();
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{field}\"; filename=\"{filename}\"\r\n")
+                .as_bytes(),
+        );
+        body.extend_from_slice(format!("Content-Type: {mime}\r\n\r\n").as_bytes());
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        (format!("multipart/form-data; boundary={boundary}"), body)
+    }
+
+    async fn body_bytes(response: Response) -> Vec<u8> {
+        to_bytes(response.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    #[tokio::test]
+    async fn task_attachments_upload_list_public_and_delete() {
+        let app = test_app();
+        let token = login_token(&app).await;
+        let auth = format!("Bearer {token}");
+        let projects = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/projects")
+                        .header("authorization", &auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let project_id = projects["projects"][0]["id"].as_str().unwrap();
+        let created = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/projects/{project_id}/tasks"))
+                        .header("authorization", &auth)
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"title":"带附件的工作项"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let task_id = created["id"].as_str().unwrap().to_string();
+
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/tasks/missing-task/attachments")
+                    .header("authorization", &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let (content_type, body) = multipart_file("file", "note.txt", "text/plain", b"hello attachment");
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/tasks/{task_id}/attachments"))
+                    .header("content-type", &content_type)
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+        let uploaded = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/tasks/{task_id}/attachments"))
+                    .header("authorization", &auth)
+                    .header("content-type", &content_type)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(uploaded.status(), StatusCode::CREATED);
+        let uploaded = body_json(uploaded).await;
+        let attachment_id = uploaded["attachments"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!(uploaded["attachments"][0]["name"], "note.txt");
+        assert_eq!(
+            uploaded["attachments"][0]["publicUrl"],
+            format!("/files/task-attachments/{attachment_id}")
+        );
+
+        let listed = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/tasks/{task_id}/attachments"))
+                        .header("authorization", &auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(listed["attachments"].as_array().unwrap().len(), 1);
+
+        let public = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/files/task-attachments/{attachment_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(public.status(), StatusCode::OK);
+        let disposition = public
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(disposition.starts_with("attachment;"));
+        assert!(disposition.contains("filename=\"note.txt\""));
+        assert_eq!(body_bytes(public).await, b"hello attachment");
+
+        let text = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/tasks/{task_id}/attachments/{attachment_id}"))
+                        .header("authorization", &auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(text["text"], "hello attachment");
+        assert!(text.get("truncated").is_none());
+
+        let png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+            0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+            0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+            0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+            0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let (image_type, image_body) = multipart_file("files", "dot.png", "image/png", png);
+        let image_uploaded = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/tasks/{task_id}/attachments"))
+                        .header("authorization", &auth)
+                        .header("content-type", image_type)
+                        .body(Body::from(image_body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let image_id = image_uploaded["attachments"][0]["id"].as_str().unwrap().to_string();
+        let image_public = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/files/task-attachments/{image_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(image_public.status(), StatusCode::OK);
+        let image_disposition = image_public
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(image_disposition.starts_with("inline;"));
+        assert!(image_disposition.contains("filename=\"dot.png\""));
+        let image_detail = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/tasks/{task_id}/attachments/{image_id}"))
+                        .header("authorization", &auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(image_detail["mime"], "image/png");
+        assert_eq!(image_detail["name"], "dot.png");
+        assert!(image_detail.get("text").is_none());
+        assert!(image_detail.get("data").is_none());
+        assert!(image_detail.get("bytes").is_none());
+        assert!(image_detail.get("content").is_none());
+
+        let (bad_type, bad_body) = multipart_file("file", "run.exe", "application/octet-stream", b"MZ");
+        let rejected_type = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/tasks/{task_id}/attachments"))
+                    .header("authorization", &auth)
+                    .header("content-type", bad_type)
+                    .body(Body::from(bad_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected_type.status(), StatusCode::BAD_REQUEST);
+
+        let (big_type, big_body) = multipart_file(
+            "file",
+            "big.txt",
+            "text/plain",
+            &vec![b'a'; crate::chat::MAX_ATTACHMENT_BYTES + 1],
+        );
+        let rejected_size = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/tasks/{task_id}/attachments"))
+                    .header("authorization", &auth)
+                    .header("content-type", big_type)
+                    .body(Body::from(big_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected_size.status(), StatusCode::BAD_REQUEST);
+
+        let deleted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/tasks/{task_id}/attachments/{attachment_id}"))
+                    .header("authorization", &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        let gone = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/files/task-attachments/{attachment_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+
+        let removed_task = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/tasks/{task_id}"))
+                    .header("authorization", &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(removed_task.status(), StatusCode::NO_CONTENT);
+        let image_gone = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/files/task-attachments/{image_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(image_gone.status(), StatusCode::NOT_FOUND);
     }
 }

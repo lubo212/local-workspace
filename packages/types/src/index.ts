@@ -37,6 +37,7 @@ export const UI_COPY = {
   labels: "标签",
   activity: "活动",
   comments: "评论",
+  progress: "工作进展",
   all: "全部",
   status: "状态",
   priority: "优先级",
